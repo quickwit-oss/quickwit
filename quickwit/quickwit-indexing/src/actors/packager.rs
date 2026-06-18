@@ -154,6 +154,7 @@ impl Handler<IndexedSplitBatch> for Packager {
             PackagedSplitBatch::new(
                 packaged_splits,
                 batch.checkpoint_delta_opt,
+                batch.min_arrival_timestamp_millis_opt,
                 batch.publish_lock,
                 batch.merge_task_opt,
                 batch.batch_parent_span,
@@ -574,6 +575,7 @@ mod tests {
             .send_message(IndexedSplitBatch {
                 splits: vec![indexed_split],
                 checkpoint_delta_opt: IndexCheckpointDelta::for_test("source_id", 10..20).into(),
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock: PublishLock::default(),
                 merge_task_opt: None,
                 batch_parent_span: Span::none(),

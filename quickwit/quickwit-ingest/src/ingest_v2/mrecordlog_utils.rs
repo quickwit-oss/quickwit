@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::io;
-use std::iter::once;
 
 use bytesize::ByteSize;
 #[cfg(feature = "failpoints")]
@@ -34,7 +33,9 @@ pub(super) enum AppendDocBatchError {
     QueueNotFound(QueueId),
 }
 
-/// Appends a non-empty document batch to the WAL queue `queue_id`.
+/// Appends a non-empty document batch to the WAL queue `queue_id`, followed by an
+/// `ArrivalTimestamp` record if `arrival_timestamp_millis_opt` is set, and a `Commit` record if
+/// `force_commit` is true.
 ///
 /// # Panics
 ///
@@ -53,38 +54,30 @@ pub(super) async fn append_non_empty_doc_batch(
     mrecordlog: &mut MultiRecordLogAsync,
     queue_id: &QueueId,
     doc_batch: DocBatchV2,
+    arrival_timestamp_millis_opt: Option<i64>,
     force_commit: bool,
 ) -> Result<Position, AppendDocBatchError> {
-    let append_result = if force_commit {
-        let encoded_mrecords = doc_batch
-            .into_docs()
-            .map(|(_doc_uid, doc)| MRecord::Doc(doc).encode())
-            .chain(once(MRecord::Commit.encode()));
+    assert!(!doc_batch.is_empty(), "`doc_batch` should not be empty");
 
-        #[cfg(feature = "failpoints")]
-        fail_point!("ingester:append_records", |_| {
-            let io_error = io::Error::from(io::ErrorKind::PermissionDenied);
-            Err(AppendDocBatchError::Io(io_error))
-        });
+    // Readers rely on the arrival timestamp record following the docs it covers.
+    let arrival_timestamp_opt = arrival_timestamp_millis_opt
+        .map(|timestamp_millis| MRecord::ArrivalTimestamp { timestamp_millis }.encode());
+    let commit_opt = force_commit.then(|| MRecord::Commit.encode());
+    let encoded_mrecords = doc_batch
+        .into_docs()
+        .map(|(_doc_uid, doc)| MRecord::Doc(doc).encode())
+        .chain(arrival_timestamp_opt)
+        .chain(commit_opt);
 
-        mrecordlog
-            .append_records(queue_id, None, encoded_mrecords)
-            .await
-    } else {
-        let encoded_mrecords = doc_batch
-            .into_docs()
-            .map(|(_doc_uid, doc)| MRecord::Doc(doc).encode());
+    #[cfg(feature = "failpoints")]
+    fail_point!("ingester:append_records", |_| {
+        let io_error = io::Error::from(io::ErrorKind::PermissionDenied);
+        Err(AppendDocBatchError::Io(io_error))
+    });
 
-        #[cfg(feature = "failpoints")]
-        fail_point!("ingester:append_records", |_| {
-            let io_error = io::Error::from(io::ErrorKind::PermissionDenied);
-            Err(AppendDocBatchError::Io(io_error))
-        });
-
-        mrecordlog
-            .append_records(queue_id, None, encoded_mrecords)
-            .await
-    };
+    let append_result = mrecordlog
+        .append_records(queue_id, None, encoded_mrecords)
+        .await;
     match append_result {
         Ok(Some(offset)) => Ok(Position::offset(offset)),
         Ok(None) => panic!("`doc_batch` should not be empty"),
@@ -186,7 +179,7 @@ mod tests {
         let doc_batch = DocBatchV2::for_test(["test-doc-foo"]);
 
         let append_error =
-            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), false)
+            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), None, false)
                 .await
                 .unwrap_err();
 
@@ -198,16 +191,71 @@ mod tests {
         mrecordlog.create_queue(&queue_id).await.unwrap();
 
         let position =
-            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), false)
+            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), None, false)
                 .await
                 .unwrap();
         assert_eq!(position, Position::offset(0u64));
 
         let position =
-            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), true)
+            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), None, true)
                 .await
                 .unwrap();
         assert_eq!(position, Position::offset(2u64));
+    }
+
+    #[cfg(not(feature = "failpoints"))]
+    #[tokio::test]
+    async fn test_append_non_empty_doc_batch_with_arrival_timestamp() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut mrecordlog = MultiRecordLogAsync::open(tempdir.path()).await.unwrap();
+
+        let queue_id = "test-queue".to_string();
+        mrecordlog.create_queue(&queue_id).await.unwrap();
+
+        let doc_batch = DocBatchV2::for_test(["test-doc-foo", "test-doc-bar"]);
+        let position = append_non_empty_doc_batch(
+            &mut mrecordlog,
+            &queue_id,
+            doc_batch.clone(),
+            Some(1_764_000_000_000),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(position, Position::offset(2u64));
+
+        let position = append_non_empty_doc_batch(
+            &mut mrecordlog,
+            &queue_id,
+            doc_batch,
+            Some(1_764_000_001_000),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(position, Position::offset(6u64));
+
+        let mrecords: Vec<MRecord> = mrecordlog
+            .range(&queue_id, ..)
+            .unwrap()
+            .map(|record| MRecord::decode(&record.payload[..]).unwrap())
+            .collect();
+        assert_eq!(
+            mrecords,
+            [
+                MRecord::new_doc("test-doc-foo"),
+                MRecord::new_doc("test-doc-bar"),
+                MRecord::ArrivalTimestamp {
+                    timestamp_millis: 1_764_000_000_000
+                },
+                MRecord::new_doc("test-doc-foo"),
+                MRecord::new_doc("test-doc-bar"),
+                MRecord::ArrivalTimestamp {
+                    timestamp_millis: 1_764_000_001_000
+                },
+                MRecord::Commit,
+            ]
+        );
     }
 
     // This test should be run manually and independently of other tests with the `failpoints`
@@ -228,9 +276,10 @@ mod tests {
         mrecordlog.create_queue(&queue_id).await.unwrap();
 
         let doc_batch = DocBatchV2::for_test(["test-doc-foo"]);
-        let append_error = append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch, false)
-            .await
-            .unwrap_err();
+        let append_error =
+            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch, None, false)
+                .await
+                .unwrap_err();
 
         assert!(matches!(append_error, AppendDocBatchError::Io(..)));
 
@@ -275,7 +324,7 @@ mod tests {
         mrecordlog.create_queue(&queue_id).await.unwrap();
 
         let doc_batch = DocBatchV2::for_test(["test-doc-foo"]);
-        append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch, true)
+        append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch, None, true)
             .await
             .unwrap();
 

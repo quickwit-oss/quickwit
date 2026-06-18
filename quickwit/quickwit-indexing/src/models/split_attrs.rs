@@ -18,10 +18,10 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::time::Duration;
 
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_metastore::{SplitMaturity, SplitMetadata};
 use quickwit_proto::types::{DocMappingUid, IndexUid, NodeId, SourceId, SplitId};
 use tantivy::DateTime;
-use time::OffsetDateTime;
 
 use crate::merge_policy::MergePolicy;
 
@@ -93,7 +93,7 @@ pub fn create_split_metadata(
     tags: BTreeSet<String>,
     footer_offsets: Range<u64>,
 ) -> SplitMetadata {
-    let create_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let create_timestamp = now_unix_timestamp_secs();
 
     // We floor the min timestamp and ceil the max timestamp, so that the range in seconds
     // contains every document of the split. If we truncated the max timestamp, a split

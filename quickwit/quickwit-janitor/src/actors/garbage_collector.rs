@@ -249,6 +249,7 @@ mod tests {
     use quickwit_actors::{ActorHandle, ObservationType, Universe};
     use quickwit_common::ServiceStream;
     use quickwit_common::shared_consts::split_deletion_grace_period;
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_metastore::{
         IndexMetadata, ListSplitsRequestExt, ListSplitsResponseExt, Split, SplitMetadata,
         SplitState,
@@ -259,7 +260,6 @@ mod tests {
     };
     use quickwit_proto::types::IndexUid;
     use quickwit_storage::MockStorage;
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -333,8 +333,7 @@ mod tests {
                     }
                     SplitState::MarkedForDeletion => {
                         assert!(query.index_uids.is_none());
-                        let expected_deletion_timestamp = OffsetDateTime::now_utc()
-                            .unix_timestamp()
+                        let expected_deletion_timestamp = now_unix_timestamp_secs()
                             - split_deletion_grace_period().as_secs() as i64;
                         assert_eq!(
                             query.update_timestamp.end,

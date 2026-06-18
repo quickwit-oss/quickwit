@@ -28,6 +28,8 @@ pub struct SplitsUpdate {
     pub new_splits: Vec<SplitMetadata>,
     pub replaced_split_ids: Vec<SplitId>,
     pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
+    /// Earliest router arrival timestamp of the published docs, in milliseconds since the epoch.
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     pub publish_lock: PublishLock,
     /// A [`MergeTask`] tracked by either the `MergePlanner` or the `DeleteTaskPlanner`
     /// in the `MergePipeline` or `DeleteTaskPipeline`.

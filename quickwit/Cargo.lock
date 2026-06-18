@@ -7369,7 +7369,6 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "serde_json",
- "time",
  "tokio",
  "tokio-stream",
  "tonic 0.14.6",
@@ -7639,7 +7638,6 @@ dependencies = [
  "quickwit-proto",
  "quickwit-storage",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tracing",
 ]
@@ -7850,7 +7848,6 @@ dependencies = [
  "tantivy",
  "tempfile",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tracing",
  "utoipa",

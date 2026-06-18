@@ -572,6 +572,7 @@ pub(super) struct BatchBuilder {
     num_bytes: u64,
     checkpoint_delta: SourceCheckpointDelta,
     force_commit: bool,
+    min_arrival_timestamp_millis_opt: Option<i64>,
     gauge_guard: GaugeGuard,
 }
 
@@ -597,6 +598,7 @@ impl BatchBuilder {
             num_bytes: 0,
             checkpoint_delta: SourceCheckpointDelta::default(),
             force_commit: false,
+            min_arrival_timestamp_millis_opt: None,
             gauge_guard,
         }
     }
@@ -612,14 +614,28 @@ impl BatchBuilder {
         self.force_commit = true;
     }
 
+    pub fn record_arrival_timestamp(&mut self, timestamp_millis: i64) {
+        let min_timestamp = self
+            .min_arrival_timestamp_millis_opt
+            .unwrap_or(timestamp_millis)
+            .min(timestamp_millis);
+        self.min_arrival_timestamp_millis_opt = Some(min_timestamp);
+    }
+
     pub fn build(self) -> RawDocBatch {
-        RawDocBatch::new(self.docs, self.checkpoint_delta, self.force_commit)
+        RawDocBatch::new(
+            self.docs,
+            self.checkpoint_delta,
+            self.force_commit,
+            self.min_arrival_timestamp_millis_opt,
+        )
     }
 
     #[cfg(feature = "kafka")]
     pub fn clear(&mut self) {
         self.docs.clear();
         self.checkpoint_delta = SourceCheckpointDelta::default();
+        self.min_arrival_timestamp_millis_opt = None;
         self.gauge_guard.decrement(self.num_bytes as f64);
         self.num_bytes = 0;
     }

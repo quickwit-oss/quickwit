@@ -212,6 +212,9 @@ impl IndexedSplitBuilder {
 pub struct IndexedSplitBatch {
     pub splits: Vec<IndexedSplit>,
     pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
+    /// Earliest router arrival timestamp of the indexed docs, in milliseconds since the Unix
+    /// epoch.
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     pub publish_lock: PublishLock,
     /// A [`MergeTask`] tracked by either the `MergePlanner` or the `DeleteTaskPlanner`
     /// in the `MergePipeline` or `DeleteTaskPipeline`.
@@ -235,6 +238,7 @@ pub enum CommitTrigger {
 pub struct IndexedSplitBatchBuilder {
     pub splits: Vec<IndexedSplitBuilder>,
     pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     pub publish_lock: PublishLock,
     pub commit_trigger: CommitTrigger,
     pub batch_parent_span: Span,

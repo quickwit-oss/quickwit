@@ -96,6 +96,7 @@ impl Handler<IndexedSplitBatchBuilder> for IndexSerializer {
         let indexed_split_batch = IndexedSplitBatch {
             splits,
             checkpoint_delta_opt: batch_builder.checkpoint_delta_opt,
+            min_arrival_timestamp_millis_opt: batch_builder.min_arrival_timestamp_millis_opt,
             publish_lock: batch_builder.publish_lock,
             merge_task_opt: None,
             batch_parent_span: batch_builder.batch_parent_span,

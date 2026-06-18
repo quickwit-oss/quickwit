@@ -215,6 +215,9 @@ impl IngestSource {
                 MRecord::Commit => {
                     batch_builder.force_commit();
                 }
+                MRecord::ArrivalTimestamp { timestamp_millis } => {
+                    batch_builder.record_arrival_timestamp(timestamp_millis);
+                }
             }
         }
         batch_builder
@@ -1768,9 +1771,13 @@ mod tests {
             },
         );
 
-        // Build a batch of v1-encoded records: a `Doc` followed by a `Commit`.
+        // Build a batch of v1-encoded records: a `Doc`, an `ArrivalTimestamp`, and a `Commit`.
         let encoded_mrecords = [
             MRecord::Doc("test-doc-v1".into()).encode_v1(),
+            MRecord::ArrivalTimestamp {
+                timestamp_millis: 1_764_000_000_000,
+            }
+            .encode_v1(),
             MRecord::Commit.encode_v1(),
         ];
         let mut mrecord_buffer: Vec<u8> = Vec::new();
@@ -1791,7 +1798,7 @@ mod tests {
             shard_id: Some(ShardId::from(1)),
             mrecord_batch,
             from_position_exclusive: Some(Position::offset(11u64)),
-            to_position_inclusive: Some(Position::offset(13u64)),
+            to_position_inclusive: Some(Position::offset(14u64)),
         };
         let batch_size = fetch_payload.estimate_size();
         let fetch_message = FetchMessage::new_payload(fetch_payload);
@@ -1808,16 +1815,21 @@ mod tests {
             .await
             .unwrap();
 
-        // The v1 `Doc` is decoded into a document, and the v1 `Commit` forces a commit.
+        // The v1 `Doc` is decoded into a document, the `ArrivalTimestamp` is attached to the batch,
+        // and the v1 `Commit` forces a commit.
         assert_eq!(doc_batch.docs.len(), 1);
         assert_eq!(doc_batch.docs[0], "test-doc-v1");
         assert!(doc_batch.force_commit);
+        assert_eq!(
+            doc_batch.min_arrival_timestamp_millis_opt,
+            Some(1_764_000_000_000)
+        );
 
         let partition_deltas = doc_batch.checkpoint_delta.iter().collect::<Vec<_>>();
         assert_eq!(partition_deltas.len(), 1);
         assert_eq!(partition_deltas[0].0, 1u64.into());
         assert_eq!(partition_deltas[0].1.from, Position::offset(11u64));
-        assert_eq!(partition_deltas[0].1.to, Position::offset(13u64));
+        assert_eq!(partition_deltas[0].1.to, Position::offset(14u64));
     }
 
     #[tokio::test]

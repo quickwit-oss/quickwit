@@ -25,6 +25,7 @@ use std::ops::Bound;
 
 use itertools::Itertools;
 use quickwit_common::pretty::PrettySample;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::{
     DocMapping, IndexingSettings, IngestSettings, RetentionPolicy, SearchSettings, SourceConfig,
 };
@@ -38,7 +39,6 @@ use quickwit_proto::types::{IndexUid, PublishToken, SourceId, SplitId};
 use serde::{Deserialize, Serialize};
 use serialize::VersionedFileBackedIndex;
 use shards::Shards;
-use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use super::MutationOccurred;
@@ -254,7 +254,7 @@ impl FileBackedIndex {
             let message = "split is not staged".to_string();
             return Err(MetastoreError::FailedPrecondition { entity, message });
         }
-        let now_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let now_timestamp = now_unix_timestamp_secs();
         let split = Split {
             split_state: SplitState::Staged,
             update_timestamp: now_timestamp,
@@ -275,7 +275,7 @@ impl FileBackedIndex {
         let mut mutation_occurred = false;
         let mut split_not_found_ids = Vec::new();
         let mut non_deletable_split_ids = Vec::new();
-        let now_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let now_timestamp = now_unix_timestamp_secs();
 
         for split_id in split_ids {
             let split_id_ref = split_id.as_ref();
@@ -332,7 +332,7 @@ impl FileBackedIndex {
         let mut split_not_found_ids = Vec::new();
         let mut split_not_staged_ids = Vec::new();
 
-        let now_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let now_timestamp = now_unix_timestamp_secs();
 
         for staged_plit_id in staged_split_ids {
             let staged_split_id_ref = staged_plit_id.as_ref();
@@ -561,7 +561,7 @@ impl FileBackedIndex {
         &mut self,
         delete_query: DeleteQuery,
     ) -> MetastoreResult<DeleteTask> {
-        let now_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let now_timestamp = now_unix_timestamp_secs();
         let delete_task = DeleteTask {
             create_timestamp: now_timestamp,
             opstamp: self.stamper.stamp() as u64,

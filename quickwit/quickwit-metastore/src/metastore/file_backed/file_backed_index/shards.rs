@@ -17,6 +17,7 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 
 use itertools::Itertools;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_proto::ingest::{Shard, ShardState};
 use quickwit_proto::metastore::{
     AcquireShardsRequest, AcquireShardsResponse, DeleteShardsRequest, DeleteShardsResponse,
@@ -24,7 +25,6 @@ use quickwit_proto::metastore::{
     OpenShardSubrequest, OpenShardSubresponse, PruneShardsRequest,
 };
 use quickwit_proto::types::{IndexUid, Position, PublishToken, ShardId, SourceId, queue_id};
-use time::OffsetDateTime;
 use tracing::{error, info, warn};
 
 use crate::checkpoint::{PartitionId, SourceCheckpoint, SourceCheckpointDelta};
@@ -144,7 +144,7 @@ impl Shards {
                     doc_mapping_uid: subrequest.doc_mapping_uid,
                     publish_position_inclusive: Some(Position::Beginning),
                     publish_token: subrequest.publish_token.clone(),
-                    update_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+                    update_timestamp: now_unix_timestamp_secs(),
                 };
                 mutation_occurred = true;
                 entry.insert(shard.clone());
@@ -269,7 +269,7 @@ impl Shards {
         if let Some(max_age_secs) = request.max_age_secs {
             self.shards.retain(|_, shard| {
                 let gc_deadline = shard.update_timestamp + max_age_secs as i64;
-                let now = OffsetDateTime::now_utc().unix_timestamp();
+                let now = now_unix_timestamp_secs();
                 gc_deadline >= now
             });
         };
@@ -348,7 +348,7 @@ impl Shards {
                 shard.shard_state = ShardState::Closed as i32;
             }
             shard.publish_position_inclusive = Some(publish_position_inclusive);
-            shard.update_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+            shard.update_timestamp = now_unix_timestamp_secs();
         }
         Ok(MutationOccurred::Yes(()))
     }
@@ -698,7 +698,7 @@ mod tests {
             panic!("expected `MutationOccurred::No`");
         };
 
-        let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let current_timestamp = now_unix_timestamp_secs();
         shards.shards.insert(
             ShardId::from(0),
             Shard {

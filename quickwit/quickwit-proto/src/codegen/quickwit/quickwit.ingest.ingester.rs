@@ -43,6 +43,10 @@ pub struct PersistSubrequest {
     pub source_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "5")]
     pub doc_batch: ::core::option::Option<super::DocBatchV2>,
+    /// Time at which the router received the docs, in milliseconds since the Unix
+    /// epoch.
+    #[prost(int64, optional, tag = "6")]
+    pub arrival_timestamp_millis: ::core::option::Option<i64>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, ::prost::Message)]

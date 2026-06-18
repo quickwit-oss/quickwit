@@ -26,7 +26,7 @@ use serde::Serialize;
 use tracing::{error, info, instrument, warn};
 
 use crate::actors::MergePlanner;
-use crate::metrics::record_published_split;
+use crate::metrics::{record_published_split, record_time_to_search};
 use crate::models::{NewSplits, PublishLock, SharedPublishToken, SplitsUpdate};
 use crate::source::{SourceActor, SuggestTruncate};
 
@@ -239,6 +239,7 @@ impl Handler<SplitsUpdate> for Publisher {
             new_splits,
             replaced_split_ids,
             checkpoint_delta_opt,
+            min_arrival_timestamp_millis_opt,
             publish_lock,
             ..
         } = split_update;
@@ -297,6 +298,15 @@ impl Handler<SplitsUpdate> for Publisher {
             num_splits = new_splits.len(),
             num_docs, split_size_bytes, "publish-new-splits"
         );
+        if let Some(min_arrival_timestamp_millis) = min_arrival_timestamp_millis_opt
+            && let Some(checkpoint_delta) = &checkpoint_delta_opt
+        {
+            record_time_to_search(
+                &index_id,
+                &checkpoint_delta.source_id,
+                min_arrival_timestamp_millis,
+            );
+        }
         suggest_truncate(ctx, &self.source_mailbox_opt, checkpoint_delta_opt).await;
 
         if !new_splits.is_empty() {
@@ -386,6 +396,7 @@ mod tests {
                         source_id: "source".to_string(),
                         source_delta: SourceCheckpointDelta::from_range(1..3),
                     }),
+                    min_arrival_timestamp_millis_opt: None,
                     publish_lock: PublishLock::default(),
                     merge_task: None,
                     parent_span: tracing::Span::none(),
@@ -462,6 +473,7 @@ mod tests {
                         source_id: "source".to_string(),
                         source_delta: SourceCheckpointDelta::from_range(1..3),
                     }),
+                    min_arrival_timestamp_millis_opt: None,
                     publish_lock: PublishLock::default(),
                     merge_task: None,
                     parent_span: tracing::Span::none(),
@@ -525,6 +537,7 @@ mod tests {
                 }],
                 replaced_split_ids: vec![SplitId::from("split1"), SplitId::from("split2")],
                 checkpoint_delta_opt: None,
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock: PublishLock::default(),
                 merge_task: None,
                 parent_span: Span::none(),
@@ -567,6 +580,7 @@ mod tests {
                 new_splits: vec![SplitMetadata::for_test("test-split".into())],
                 replaced_split_ids: Vec::new(),
                 checkpoint_delta_opt: None,
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock,
                 merge_task: None,
                 parent_span: Span::none(),
@@ -618,6 +632,7 @@ mod tests {
                 }],
                 replaced_split_ids: Vec::new(),
                 checkpoint_delta_opt: None,
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock: PublishLock::default(),
                 merge_task: None,
                 parent_span: Span::none(),
@@ -662,6 +677,7 @@ mod tests {
             }],
             replaced_split_ids: Vec::new(),
             checkpoint_delta_opt: None,
+            min_arrival_timestamp_millis_opt: None,
             publish_lock: publish_lock.clone(),
             merge_task: None,
             parent_span: Span::none(),
@@ -730,6 +746,7 @@ mod tests {
                 }],
                 replaced_split_ids: Vec::new(),
                 checkpoint_delta_opt: None,
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock: publish_lock.clone(),
                 merge_task: None,
                 parent_span: Span::none(),

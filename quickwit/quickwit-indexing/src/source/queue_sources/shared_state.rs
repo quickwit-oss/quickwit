@@ -217,6 +217,7 @@ pub mod shared_state_for_tests {
     use std::sync::{Arc, Mutex};
 
     use itertools::Itertools;
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_proto::ingest::{Shard, ShardState};
     use quickwit_proto::metastore::{
         AcquireShardsResponse, MockMetastoreService, OpenShardSubresponse, OpenShardsResponse,
@@ -256,7 +257,7 @@ pub mod shared_state_for_tests {
                             .unwrap_or((
                                 publish_token.to_string(),
                                 Position::Beginning,
-                                OffsetDateTime::now_utc().unix_timestamp(),
+                                now_unix_timestamp_secs(),
                             ));
 
                         inner_state_ref.lock().unwrap().insert(
@@ -335,9 +336,9 @@ pub mod shared_state_for_tests {
             .iter()
             .map(|(pid, (token, pos, is_stale))| {
                 let update_timestamp = if *is_stale {
-                    OffsetDateTime::now_utc().unix_timestamp() - 100
+                    now_unix_timestamp_secs() - 100
                 } else {
-                    OffsetDateTime::now_utc().unix_timestamp()
+                    now_unix_timestamp_secs()
                 };
                 (pid.clone(), (token.clone(), pos.clone(), update_timestamp))
             })
@@ -361,6 +362,7 @@ mod tests {
     use std::time::Instant;
     use std::vec;
 
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_common::uri::Uri;
     use quickwit_proto::types::IndexUid;
     use shared_state_for_tests::mock_metastore;
@@ -393,7 +395,7 @@ mod tests {
             (
                 "token2".to_string(),
                 Position::eof(100usize),
-                OffsetDateTime::now_utc().unix_timestamp(),
+                now_unix_timestamp_secs(),
             ),
         )];
         let metastore = mock_metastore(init_state, Some(1), Some(0));
@@ -425,7 +427,7 @@ mod tests {
             (
                 "token2".to_string(),
                 Position::offset(100usize),
-                OffsetDateTime::now_utc().unix_timestamp(),
+                now_unix_timestamp_secs(),
             ),
         )];
         let metastore = mock_metastore(init_state, Some(1), Some(0));
@@ -457,7 +459,7 @@ mod tests {
             (
                 "token2".to_string(),
                 Position::offset(100usize),
-                OffsetDateTime::now_utc().unix_timestamp() - 100,
+                now_unix_timestamp_secs() - 100,
             ),
         )];
         let metastore = mock_metastore(init_state, Some(1), Some(1));
@@ -494,7 +496,7 @@ mod tests {
             (
                 "token2".to_string(),
                 Position::eof(100usize),
-                OffsetDateTime::now_utc().unix_timestamp(),
+                now_unix_timestamp_secs(),
             ),
         )];
         let metastore = mock_metastore(init_state, Some(1), Some(0));

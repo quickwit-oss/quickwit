@@ -35,15 +35,14 @@ pub struct MRecordBatch {
 /// version: `0x00` selects the legacy raw encoding, `0x01` is followed by a
 /// protobuf-encoded `MRecordV1` message.
 ///
-/// The format is forward and backward compatible: new fields can be added to
-/// the record messages below, and an older binary that does not know a field or
-/// a new `mrecord` variant simply ignores it. Adding per-record data (e.g. an
-/// arrival timestamp) MUST be done by adding a field to an existing message
-/// here, never by introducing a new top-level mrecord type.
+/// Forward and backward compatible: older binaries ignore unknown fields but
+/// skip records with an unknown `mrecord` variant. Add per-doc data as a new
+/// field on an existing message. Add a new variant only for records that are
+/// safe to drop, or roll it out in two phases (readers first, then writers).
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MRecordV1 {
-    #[prost(oneof = "m_record_v1::Mrecord", tags = "1, 2")]
+    #[prost(oneof = "m_record_v1::Mrecord", tags = "1, 2, 3")]
     pub mrecord: ::core::option::Option<m_record_v1::Mrecord>,
 }
 /// Nested message and enum types in `MRecordV1`.
@@ -56,6 +55,8 @@ pub mod m_record_v1 {
         Doc(super::DocMRecord),
         #[prost(message, tag = "2")]
         Commit(super::CommitMRecord),
+        #[prost(message, tag = "3")]
+        ArrivalTimestamp(super::ArrivalTimestampMRecord),
     }
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
@@ -67,6 +68,15 @@ pub struct DocMRecord {
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CommitMRecord {}
+/// Written after the docs of each persisted batch. Carries the time at which
+/// they arrived, used to measure time to search.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ArrivalTimestampMRecord {
+    /// Milliseconds since the Unix epoch.
+    #[prost(int64, tag = "1")]
+    pub timestamp_millis: i64,
+}
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Shard {

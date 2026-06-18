@@ -59,6 +59,7 @@ impl fmt::Debug for PackagedSplit {
 pub struct PackagedSplitBatch {
     pub splits: Vec<PackagedSplit>,
     pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     pub publish_lock: PublishLock,
     /// A [`MergeTask`] tracked by either the `MergePlanner` or the `DeleteTaskPlanner`
     /// in the `MergePipeline` or `DeleteTaskPipeline`.
@@ -76,6 +77,7 @@ impl PackagedSplitBatch {
     pub fn new(
         splits: Vec<PackagedSplit>,
         checkpoint_delta_opt: Option<IndexCheckpointDelta>,
+        min_arrival_timestamp_millis_opt: Option<i64>,
         publish_lock: PublishLock,
         merge_task_opt: Option<MergeTask>,
         batch_parent_span: Span,
@@ -91,6 +93,7 @@ impl PackagedSplitBatch {
         Self {
             splits,
             checkpoint_delta_opt,
+            min_arrival_timestamp_millis_opt,
             publish_lock,
             merge_task_opt,
             batch_parent_span,

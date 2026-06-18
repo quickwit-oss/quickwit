@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use quickwit_common::pubsub::EventBroker;
 use quickwit_common::rate_limited_error;
+use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_proto::control_plane::{
     GetOrCreateOpenShardsFailure, GetOrCreateOpenShardsFailureReason,
 };
@@ -32,7 +33,6 @@ use super::router::PersistRequestSummary;
 
 /// A helper struct for managing the state of the subrequests of an ingest request during multiple
 /// persist attempts.
-#[derive(Default)]
 pub(super) struct IngestWorkbench {
     pub subworkbenches: BTreeMap<SubrequestId, IngestSubworkbench>,
     pub num_successes: usize,
@@ -49,6 +49,9 @@ pub(super) struct IngestWorkbench {
     pub unavailable_ingesters: HashSet<NodeId>,
     pub closed_shards: Vec<ShardIds>,
     publish_tracker: Option<PublishTracker>,
+    /// Time at which the router received the ingest request, in milliseconds since the Unix
+    /// epoch. Shared by all persist attempts.
+    pub arrival_timestamp_millis: i64,
 }
 
 /// Returns an iterator of pending of subrequests, sorted by sub request id.
@@ -82,9 +85,13 @@ impl IngestWorkbench {
 
         Self {
             subworkbenches,
+            num_successes: 0,
+            num_attempts: 0,
             max_num_attempts,
+            unavailable_ingesters: HashSet::new(),
+            closed_shards: Vec::new(),
             publish_tracker,
-            ..Default::default()
+            arrival_timestamp_millis: now_unix_timestamp_millis(),
         }
     }
 

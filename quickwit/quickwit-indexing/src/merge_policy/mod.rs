@@ -267,6 +267,7 @@ pub mod tests {
 
     use proptest::prelude::*;
     use quickwit_actors::Universe;
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_proto::indexing::{IndexingPipelineId, MergePipelineId};
     use quickwit_proto::types::{IndexUid, NodeId, PipelineUid};
     use rand::seq::SliceRandom;
@@ -348,7 +349,7 @@ pub mod tests {
             .into_iter()
             .enumerate()
             .map(|(split_ord, (num_docs, time_range))| {
-                let create_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+                let create_timestamp = now_unix_timestamp_secs();
                 let time_to_maturity = merge_policy.split_maturity(num_docs, 0);
                 SplitMetadata {
                     split_id: format!("split_{split_ord:02}").into(),
@@ -551,7 +552,7 @@ pub mod tests {
             num_docs: num_docs as usize,
             uncompressed_docs_size_in_bytes: 256u64 * num_docs,
             time_range: Some(time_range),
-            create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+            create_timestamp: now_unix_timestamp_secs(),
             maturity,
             tags: BTreeSet::from_iter(vec!["tenant_id:1".to_string(), "tenant_id:2".to_string()]),
             footer_offsets: 0..100,
