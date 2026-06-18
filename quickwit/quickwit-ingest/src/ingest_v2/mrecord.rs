@@ -37,7 +37,7 @@ pub enum HeaderVersion {
 }
 
 /// Length of the header of a [`HeaderVersion::V0`] [`MRecord`] in bytes.
-pub(super) const MRECORD_HEADER_LEN: usize = 2;
+const MRECORD_HEADER_LEN: usize = 2;
 
 /// `Doc` header v0 composed of the header version and the `Doc = 0` record type.
 const DOC_HEADER_V0: &[u8; MRECORD_HEADER_LEN] = &[HeaderVersion::V0 as u8, 0];
@@ -47,7 +47,11 @@ const COMMIT_HEADER_V0: &[u8; MRECORD_HEADER_LEN] = &[HeaderVersion::V0 as u8, 1
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum MRecord {
-    Doc(Bytes),
+    Doc {
+        doc: Bytes,
+        /// Time at which the ingest API received the doc, used to measure time to search.
+        arrival_timestamp_millis_opt: Option<i64>,
+    },
     Commit,
 }
 
@@ -73,22 +77,36 @@ enum DecodeOutcome {
 }
 
 impl MRecord {
-    /// Encodes the record using the legacy `HeaderVersion::V0` format. This remains the default
-    /// write format: it is understood by every released binary, so emitting it keeps a rollback
-    /// safe. Switching the write path to [`Self::encode_v1`] must only happen once every binary in
-    /// the rollback window can decode v1.
+    /// Encodes `Commit` records and docs without an arrival timestamp using the legacy
+    /// `HeaderVersion::V0` format, understood by every released binary. Docs with an arrival
+    /// timestamp have no v0 representation and are encoded using v1, so writing them requires every
+    /// binary in the rollback window to decode v1 (Quickwit 0.9.0 and later).
     pub fn encode(&self) -> impl Buf + use<> {
-        match &self {
-            Self::Doc(doc) => DOC_HEADER_V0.chain(doc.clone()),
-            Self::Commit => COMMIT_HEADER_V0.chain(Bytes::new()),
-        }
+        let (header, payload): (&'static [u8], Bytes) = match self {
+            Self::Doc {
+                doc,
+                arrival_timestamp_millis_opt: None,
+            } => (DOC_HEADER_V0, doc.clone()),
+            Self::Doc {
+                arrival_timestamp_millis_opt: Some(_),
+                ..
+            } => (&[], self.encode_v1()),
+            Self::Commit => (COMMIT_HEADER_V0, Bytes::new()),
+        };
+        header.chain(payload)
     }
 
     /// Encodes the record using the extensible `HeaderVersion::V1` format (a protobuf
-    /// `MRecordV1` payload). Not yet used by the write path; see [`Self::encode`].
+    /// `MRecordV1` payload).
     pub fn encode_v1(&self) -> Bytes {
         let mrecord = match self {
-            Self::Doc(doc) => m_record_v1::Mrecord::Doc(DocMRecord { doc: doc.clone() }),
+            Self::Doc {
+                doc,
+                arrival_timestamp_millis_opt,
+            } => m_record_v1::Mrecord::Doc(DocMRecord {
+                doc: doc.clone(),
+                arrival_timestamp_millis: *arrival_timestamp_millis_opt,
+            }),
             Self::Commit => m_record_v1::Mrecord::Commit(CommitMRecord {}),
         };
         let mrecord_v1 = MRecordV1 {
@@ -133,7 +151,10 @@ impl MRecord {
         match buf.get_u8() {
             0 => {
                 let doc = buf.copy_to_bytes(buf.remaining());
-                DecodeOutcome::Decoded(Self::Doc(doc))
+                DecodeOutcome::Decoded(Self::Doc {
+                    doc,
+                    arrival_timestamp_millis_opt: None,
+                })
             }
             1 => DecodeOutcome::Decoded(Self::Commit),
             _ => DecodeOutcome::Skipped(SkipReason::UnknownRecordType),
@@ -146,9 +167,13 @@ impl MRecord {
             Err(_) => return DecodeOutcome::Skipped(SkipReason::Malformed),
         };
         match mrecord_v1.mrecord {
-            Some(m_record_v1::Mrecord::Doc(DocMRecord { doc })) => {
-                DecodeOutcome::Decoded(Self::Doc(doc))
-            }
+            Some(m_record_v1::Mrecord::Doc(DocMRecord {
+                doc,
+                arrival_timestamp_millis,
+            })) => DecodeOutcome::Decoded(Self::Doc {
+                doc,
+                arrival_timestamp_millis_opt: arrival_timestamp_millis,
+            }),
             Some(m_record_v1::Mrecord::Commit(CommitMRecord {})) => {
                 DecodeOutcome::Decoded(Self::Commit)
             }
@@ -159,7 +184,10 @@ impl MRecord {
 
     #[cfg(any(test, feature = "testsuite"))]
     pub fn new_doc(doc: impl Into<Bytes>) -> Self {
-        Self::Doc(doc.into())
+        Self::Doc {
+            doc: doc.into(),
+            arrival_timestamp_millis_opt: None,
+        }
     }
 }
 
@@ -267,30 +295,35 @@ mod tests {
     }
 
     #[test]
-    fn test_mrecord_v1_forward_compatible_unknown_field() {
-        // A `DocMRecord` written by a newer binary carrying an extra, unknown field (here field 2,
-        // a varint — e.g. a future arrival timestamp). An older binary must still recover the doc.
-        let doc_mrecord_with_unknown_field: &[u8] = &[
-            0x0A, 0x05, b'h', b'e', b'l', b'l', b'o', // field 1 (doc): len-delimited "hello"
-            0x10, 0x2A, // field 2 (unknown): varint 42
-        ];
-        let mut mrecord_v1 = vec![HeaderVersion::V1 as u8];
-        // Wrap it in the `MRecordV1` oneof as field 1 (doc), len-delimited.
-        mrecord_v1.push(0x0A);
-        mrecord_v1.push(doc_mrecord_with_unknown_field.len() as u8);
-        mrecord_v1.extend_from_slice(doc_mrecord_with_unknown_field);
+    fn test_mrecord_doc_without_arrival_timestamp_encodes_v0() {
+        let mut encoded_record = MRecord::new_doc("hello").encode();
+        let encoded_record = encoded_record.copy_to_bytes(encoded_record.remaining());
+        assert_eq!(&encoded_record[..], b"\x00\x00hello");
+    }
 
-        let decoded_record = MRecord::decode(&mrecord_v1[..]).unwrap();
-        assert_eq!(decoded_record, MRecord::new_doc("hello"));
+    #[test]
+    fn test_mrecord_doc_with_arrival_timestamp_roundtrip() {
+        for arrival_timestamp_millis in [0, 1_764_000_000_000, -1] {
+            let record = MRecord::Doc {
+                doc: Bytes::from_static(b"hello"),
+                arrival_timestamp_millis_opt: Some(arrival_timestamp_millis),
+            };
+            let mut encoded_record = record.encode();
+            let encoded_record = encoded_record.copy_to_bytes(encoded_record.remaining());
+            assert_eq!(encoded_record, record.encode_v1());
+            assert_eq!(encoded_record[0], HeaderVersion::V1 as u8);
+            let decoded_record = MRecord::decode(encoded_record).unwrap();
+            assert_eq!(record, decoded_record);
+        }
     }
 
     #[test]
     fn test_mrecord_v1_unknown_variant_is_skipped() {
-        // An `MRecordV1` whose `mrecord` oneof is set to an unknown field number (3), as a newer
+        // An `MRecordV1` whose `mrecord` oneof is set to an unknown field number (4), as a newer
         // binary minting a new record type would produce. An older binary skips it.
         let mrecord_v1: &[u8] = &[
             HeaderVersion::V1 as u8,
-            0x1A, // field 3, len-delimited
+            0x22, // field 4, len-delimited
             0x00, // length 0
         ];
         assert_eq!(

@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use quickwit_actors::{ActorHandle, Mailbox, Universe};
 use quickwit_config::{SourceInputFormat, TransformConfig};
 use quickwit_doc_mapper::DocMapper;
 use quickwit_indexing::actors::DocProcessor;
-use quickwit_indexing::models::RawDocBatch;
+use quickwit_indexing::models::{RawDoc, RawDocBatch};
 use quickwit_metastore::checkpoint::SourceCheckpointDelta;
 
 const JSON_NORMAL: &str = include_str!("data/bench_data.json");
@@ -26,7 +25,7 @@ macro_rules! bench_func {
                 || {
                     lines
                         .iter()
-                        .map(|line| Bytes::from(*line))
+                        .map(|line| RawDoc::from(*line))
                         .collect::<Vec<_>>()
                 },
                 |docs| async {

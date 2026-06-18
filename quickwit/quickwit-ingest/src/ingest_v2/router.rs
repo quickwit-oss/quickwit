@@ -392,6 +392,7 @@ impl IngestRouter {
                 index_uid: Some(ingester_node.index_uid.clone()),
                 source_id: subrequest.source_id.clone(),
                 doc_batch: subrequest.doc_batch.clone(),
+                arrival_timestamp_millis: workbench.arrival_timestamp_millis_opt,
             };
             per_ingester_persist_subrequests
                 .entry(&ingester_node.node_id)
@@ -463,6 +464,8 @@ impl IngestRouter {
         } else {
             IngestWorkbench::new(ingest_request.subrequests, max_num_attempts)
         };
+        workbench.arrival_timestamp_millis_opt = ingest_request.arrival_timestamp_millis;
+
         while !workbench.is_complete() {
             workbench.new_attempt();
             self.batch_persist(&mut workbench, commit_type).await;
@@ -656,7 +659,7 @@ mod tests {
             EventBroker::default(),
             Some(AvailabilityZone::from("test-az")),
         );
-        let mut workbench = IngestWorkbench::default();
+        let mut workbench = IngestWorkbench::new(Vec::new(), 1);
         let (get_or_create_open_shard_request_opt, rendezvous) = router
             .make_get_or_create_open_shard_request(&mut workbench, &ingester_pool)
             .await
@@ -1337,6 +1340,7 @@ mod tests {
             .returning(move |request| {
                 assert_eq!(request.ingester_id, "test-ingester-0");
                 assert_eq!(request.subrequests.len(), 1);
+                assert_eq!(request.subrequests[0].arrival_timestamp_millis, Some(1_000));
 
                 Ok(PersistResponse {
                     ingester_id: request.ingester_id,
@@ -1378,6 +1382,7 @@ mod tests {
             .returning(move |request| {
                 assert_eq!(request.ingester_id, "test-ingester-1");
                 assert_eq!(request.subrequests.len(), 1);
+                assert_eq!(request.subrequests[0].arrival_timestamp_millis, Some(1_000));
 
                 Ok(PersistResponse {
                     ingester_id: request.ingester_id,
@@ -1425,6 +1430,7 @@ mod tests {
                     },
                 ],
                 commit_type: CommitTypeV2::Auto as i32,
+                arrival_timestamp_millis: Some(1_000),
             })
             .await
             .unwrap();
@@ -1543,6 +1549,7 @@ mod tests {
                     doc_batch: Some(DocBatchV2::for_test(["test-doc-foo"])),
                 }],
                 commit_type: CommitTypeV2::Auto as i32,
+                arrival_timestamp_millis: None,
             })
             .await
             .unwrap();
@@ -1703,6 +1710,7 @@ mod tests {
                 doc_batch: Some(DocBatchV2::for_test(["test-doc-foo"])),
             }],
             commit_type: CommitTypeV2::Auto as i32,
+            arrival_timestamp_millis: None,
         };
         let ingest_response = router.ingest(ingest_request).await.unwrap();
         assert_eq!(ingest_response.successes.len(), 0);

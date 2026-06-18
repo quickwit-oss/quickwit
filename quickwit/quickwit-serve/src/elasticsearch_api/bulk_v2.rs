@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use quickwit_common::rate_limited_error;
+use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_config::{INGEST_V2_SOURCE_ID, validate_identifier};
 use quickwit_ingest::{IngestRequestV2Builder, split_ndjson_lines};
 use quickwit_proto::ingest::CommitTypeV2;
@@ -86,6 +87,7 @@ pub(crate) async fn elastic_bulk_ingest_v2(
     ingest_router: IngestRouterServiceClient,
 ) -> Result<ElasticBulkResponse, ElasticsearchError> {
     let now = Instant::now();
+    let arrival_timestamp_millis = now_unix_timestamp_millis();
     let mut ingest_request_builder = IngestRequestV2Builder::default();
     let mut lines = split_ndjson_lines(&body.content).enumerate();
     let mut per_subrequest_doc_handles: HashMap<u32, Vec<DocHandle>> = HashMap::new();
@@ -147,7 +149,8 @@ pub(crate) async fn elastic_bulk_ingest_v2(
     }
     let commit_type: CommitTypeV2 = bulk_options.refresh.into();
 
-    let ingest_request_opt = ingest_request_builder.build(INGEST_V2_SOURCE_ID, commit_type);
+    let ingest_request_opt =
+        ingest_request_builder.build(INGEST_V2_SOURCE_ID, commit_type, arrival_timestamp_millis);
 
     let Some(ingest_request) = ingest_request_opt else {
         return Ok(ElasticBulkResponse::default());

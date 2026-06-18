@@ -526,6 +526,7 @@ impl Handler<EmptySplit> for Uploader {
             replaced_split_ids: Vec::new(),
             context: SplitBatchContext {
                 checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock: empty_split.publish_lock,
                 merge_task_opt: None,
                 batch_parent_span: empty_split.batch_parent_span,

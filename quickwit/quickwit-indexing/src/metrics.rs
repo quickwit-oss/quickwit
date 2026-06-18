@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use quickwit_common::metrics::exponential_buckets;
+use quickwit_common::rate_limited_tracing::rate_limited_warn;
+use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_metastore::SplitMetadata;
 use quickwit_metrics::{
     LabelNames, LazyCounter, LazyGauge, LazyHistogram, counter, histogram, label_names,
@@ -73,6 +75,42 @@ pub(crate) static PUBLISHED_SPLIT_SIZE_BYTES: LazyHistogram = lazy_histogram!(
     subsystem: "indexing",
     buckets: exponential_buckets(1_000_000.0, 2.0, 14).unwrap(),
 );
+
+pub(crate) static TIME_TO_SEARCH_SECONDS: LazyHistogram = lazy_histogram!(
+    name: "time_to_search_seconds",
+    description: "Time elapsed between the reception of documents by the ingest API and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 only.",
+    subsystem: "indexing",
+    // Dense around typical commit timeouts (5s, 30s, 60s), sparse in the tail.
+    buckets: vec![
+        1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0, 60.0, 75.0, 90.0,
+        120.0, 180.0, 300.0, 600.0, 1800.0, 3600.0,
+    ],
+);
+
+/// Records the time to search of the earliest newly published document.
+pub(crate) fn record_time_to_search(
+    index_id: &str,
+    source_id: &str,
+    arrival_timestamp_millis: i64,
+) {
+    let now_millis = now_unix_timestamp_millis();
+    let time_to_search_millis = now_millis.saturating_sub(arrival_timestamp_millis);
+
+    if time_to_search_millis < 0 {
+        rate_limited_warn!(
+            limit_per_min = 1,
+            index_id,
+            source_id,
+            "arrival timestamp is {}ms in the future, clocks are likely skewed",
+            -time_to_search_millis
+        );
+        return;
+    }
+    let index = quickwit_common::metrics::index_label(index_id);
+    let labels = label_values!(INDEX_SOURCE => index.to_string(), source_id.to_string());
+    histogram!(parent: TIME_TO_SEARCH_SECONDS, labels: [labels])
+        .observe(time_to_search_millis as f64 / 1_000.0);
+}
 
 /// Records one split after the metastore has successfully published it.
 ///
