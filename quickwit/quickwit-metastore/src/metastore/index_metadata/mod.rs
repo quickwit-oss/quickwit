@@ -17,6 +17,7 @@ pub(crate) mod serialize;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_common::uri::Uri;
 use quickwit_config::{
     DocMapping, IndexConfig, IndexingSettings, IngestSettings, RetentionPolicy, SearchSettings,
@@ -26,7 +27,6 @@ use quickwit_proto::metastore::{EntityKind, MetastoreError, MetastoreResult};
 use quickwit_proto::types::{IndexUid, SourceId};
 use serde::{Deserialize, Serialize};
 use serialize::VersionedIndexMetadata;
-use time::OffsetDateTime;
 
 use crate::checkpoint::IndexCheckpoint;
 
@@ -60,7 +60,7 @@ impl IndexMetadata {
             index_uid,
             index_config,
             checkpoint: Default::default(),
-            create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+            create_timestamp: now_unix_timestamp_secs(),
             sources: HashMap::default(),
         }
     }

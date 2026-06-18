@@ -414,6 +414,10 @@ quickwit_indexing_split_builders:
   module: quickwit_indexing::metrics
   kind: gauge
   description: Number of existing index writer instances.
+quickwit_indexing_time_to_search_seconds:
+  module: quickwit_indexing::metrics
+  kind: histogram
+  description: Time elapsed between the reception of documents by the ingest API and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 only.
 quickwit_ingest_decommission_result_total:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter

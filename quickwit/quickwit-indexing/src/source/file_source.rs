@@ -381,7 +381,7 @@ mod tests {
         );
         let indexer_messages: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         assert_eq!(
-            indexer_messages[0].docs[0],
+            indexer_messages[0].docs[0].doc,
             Bytes::from_static(b"0000002\n")
         );
     }

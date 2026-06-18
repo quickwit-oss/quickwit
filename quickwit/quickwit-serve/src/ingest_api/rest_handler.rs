@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use bytes::Buf;
+use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_config::{INGEST_V2_SOURCE_ID, IngestApiConfig, validate_identifier};
 use quickwit_ingest::{
     CommitType, DocBatchBuilder, FetchResponse, IngestRequest, IngestService, IngestServiceClient,
@@ -194,6 +195,7 @@ async fn ingest_v2(
     ingest_options: IngestOptions,
     ingest_router: IngestRouterServiceClient,
 ) -> Result<RestIngestResponse, IngestServiceError> {
+    let arrival_timestamp_millis = now_unix_timestamp_millis();
     let doc_batch_opt = doc_batch_v2_from_ndjson(body.content);
 
     let Some(doc_batch) = doc_batch_opt else {
@@ -224,6 +226,7 @@ async fn ingest_v2(
     let request = IngestRequestV2 {
         commit_type: ingest_options.commit_type as i32,
         subrequests: vec![subrequest],
+        arrival_timestamp_millis: Some(arrival_timestamp_millis),
     };
     let response = ingest_router.ingest(request).await?;
     RestIngestResponse::from_ingest_v2(

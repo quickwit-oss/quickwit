@@ -19,10 +19,38 @@ use quickwit_common::metrics::IN_FLIGHT_DOC_PROCESSOR_MAILBOX;
 use quickwit_metastore::checkpoint::SourceCheckpointDelta;
 use quickwit_metrics::GaugeGuard;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDoc {
+    pub doc: Bytes,
+    /// Time at which the ingest API received the doc, in milliseconds since the Unix epoch.
+    pub arrival_timestamp_millis_opt: Option<i64>,
+}
+
+impl From<Bytes> for RawDoc {
+    fn from(doc: Bytes) -> Self {
+        Self {
+            doc,
+            arrival_timestamp_millis_opt: None,
+        }
+    }
+}
+
+impl From<&'static str> for RawDoc {
+    fn from(doc: &'static str) -> Self {
+        Bytes::from(doc).into()
+    }
+}
+
+impl From<Vec<u8>> for RawDoc {
+    fn from(doc: Vec<u8>) -> Self {
+        Bytes::from(doc).into()
+    }
+}
+
 pub struct RawDocBatch {
     // Do not directly append documents to this vector; otherwise, in-flight metrics will be
     // incorrect.
-    pub docs: Vec<Bytes>,
+    pub docs: Vec<RawDoc>,
     pub checkpoint_delta: SourceCheckpointDelta,
     pub force_commit: bool,
     _gauge_guard: GaugeGuard,
@@ -30,11 +58,14 @@ pub struct RawDocBatch {
 
 impl RawDocBatch {
     pub fn new(
-        docs: Vec<Bytes>,
+        docs: Vec<RawDoc>,
         checkpoint_delta: SourceCheckpointDelta,
         force_commit: bool,
     ) -> Self {
-        let delta = docs.iter().map(|doc| doc.len() as i64).sum::<i64>();
+        let delta = docs
+            .iter()
+            .map(|raw_doc| raw_doc.doc.len() as i64)
+            .sum::<i64>();
         let gauge_guard = GaugeGuard::new(&IN_FLIGHT_DOC_PROCESSOR_MAILBOX, delta as f64);
 
         Self {
@@ -47,9 +78,17 @@ impl RawDocBatch {
 
     #[cfg(test)]
     pub fn for_test(docs: &[&[u8]], range: std::ops::Range<u64>) -> Self {
-        let docs = docs.iter().map(|doc| Bytes::from(doc.to_vec())).collect();
+        let docs = docs.iter().map(|doc| RawDoc::from(doc.to_vec())).collect();
         let checkpoint_delta = SourceCheckpointDelta::from_range(range);
         Self::new(docs, checkpoint_delta, false)
+    }
+
+    #[cfg(test)]
+    pub fn docs_for_test(&self) -> Vec<Bytes> {
+        self.docs
+            .iter()
+            .map(|raw_doc| raw_doc.doc.clone())
+            .collect()
     }
 }
 

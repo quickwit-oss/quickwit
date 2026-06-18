@@ -25,6 +25,12 @@ indexer:
 
 See [full configuration example](https://github.com/quickwit-oss/quickwit/blob/main/config/quickwit.yaml).
 
+## Time to search
+
+The ingest API handlers (REST ingest, Elasticsearch bulk, OTLP) stamp each ingest request with the time they received it, and routers forward it to ingesters. Requests sent to the router directly over gRPC carry no timestamp, so ingesters use their own clock instead. When ingesters run with `QW_ENABLE_ARRIVAL_TIMESTAMPS=true`, they write that timestamp to the WAL on each doc. Indexers carry the earliest arrival time through the indexing pipeline and record how long it took for the docs to become searchable in `quickwit_indexing_time_to_search_seconds` when the split containing them is published.
+
+Stamped docs use the v1 WAL record format. Enable it only once no node runs, or may be rolled back to, a version older than Quickwit 0.9.0. Those versions skip v1 records, losing the docs, and only log an `unknown mrecord header version` warning. Quickwit 0.9.0 and later read stamped docs and ignore the timestamp if they predate it.
+
 ## Differences between ingest V1 and V2
 
 - V1 uses the `queues/` directory whereas V2 uses the `wal/` directory
