@@ -2858,8 +2858,7 @@ mod tests {
         let mut controller = IngestController::new(
             MetastoreServiceClient::from_mock(mock_metastore),
             ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
         );
         let skip_slow_ingester = FnvHashSet::from_iter([NodeId::from_str("test-slow-ingester")]);
         let skip_ingester = FnvHashSet::from_iter([NodeId::from_str("test-ingester")]);
@@ -3891,12 +3890,8 @@ mod tests {
         let metastore = MetastoreServiceClient::mocked();
         let ingester_pool = IngesterPool::default();
 
-        let controller = IngestController::new(
-            metastore,
-            ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
-        );
+        let controller =
+            IngestController::new(metastore, ingester_pool, &IngestApiConfig::default());
 
         let mut model = ControlPlaneModel::default();
 
