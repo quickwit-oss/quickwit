@@ -54,6 +54,12 @@ pub struct HumanDuration {
     duration: Duration,
 }
 
+impl HumanDuration {
+    pub fn as_duration(&self) -> Duration {
+        self.duration
+    }
+}
+
 impl TryFrom<String> for HumanDuration {
     type Error = humantime::DurationError;
 
