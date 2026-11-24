@@ -18,8 +18,8 @@ use std::sync::LazyLock;
 
 use time::error::{Format, TryFromParsed};
 use time::format_description::modifier::{
-    CalendarYearFullExtendedRange, Day, Hour24, Minute, MonthNumerical, Padding, Second, Subsecond,
-    SubsecondDigits, WeekNumberMonday, WeekdayMonday,
+    CalendarYearFullExtendedRange, Day, Hour24, IsoYearFullExtendedRange, Minute, MonthNumerical,
+    Padding, Second, Subsecond, SubsecondDigits, WeekNumberIso, WeekdayMonday,
 };
 use time::format_description::{Component, OwnedFormatItem};
 use time::parsing::Parsed;
@@ -112,6 +112,12 @@ const fn year_item() -> Option<OwnedFormatItem> {
     ))
 }
 
+const fn week_based_year_item() -> Option<OwnedFormatItem> {
+    Some(OwnedFormatItem::Component(
+        Component::IsoYearFullExtendedRange(IsoYearFullExtendedRange::default()),
+    ))
+}
+
 fn build_month_item(ptn: &str) -> Option<OwnedFormatItem> {
     let month = MonthNumerical::default().with_padding(get_padding(ptn));
     Some(OwnedFormatItem::Component(Component::MonthNumerical(month)))
@@ -130,8 +136,8 @@ fn build_day_of_week_item(_: &str) -> Option<OwnedFormatItem> {
 }
 
 fn build_week_of_year_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let week_number = WeekNumberMonday::default().with_padding(get_padding(ptn));
-    Some(OwnedFormatItem::Component(Component::WeekNumberMonday(
+    let week_number = WeekNumberIso::default().with_padding(get_padding(ptn));
+    Some(OwnedFormatItem::Component(Component::WeekNumberIso(
         week_number,
     )))
 }
@@ -233,7 +239,8 @@ fn match_java_date_format_token(
             }
 
             let format_item = match *token {
-                "yyyy" | "xxxx" => year_item(),
+                "yyyy" => year_item(),
+                "xxxx" => week_based_year_item(),
                 "MM" | "M" => build_month_item(token),
                 "dd" | "d" => build_day_item(token),
                 "HH" | "H" => build_hour_item(token),
@@ -345,17 +352,23 @@ impl StrptimeParser {
             parsed.set_second(0u8);
         }
 
-        if parsed.year().is_none() {
+        if parsed.year().is_none() && parsed.iso_year().is_none() {
             let now = OffsetDateTime::now_utc();
             let year = date_time_format::infer_year(parsed.month(), now.month(), now.year());
             parsed.set_year(year);
         }
 
-        if parsed.day().is_none() && parsed.monday_week_number().is_none() {
+        if parsed.day().is_none()
+            && parsed.monday_week_number().is_none()
+            && parsed.iso_week_number().is_none()
+        {
             parsed.set_day(NonZeroU8::try_from(1u8).unwrap());
         }
 
-        if parsed.month().is_none() && parsed.monday_week_number().is_none() {
+        if parsed.month().is_none()
+            && parsed.monday_week_number().is_none()
+            && parsed.iso_week_number().is_none()
+        {
             parsed.set_month(Month::January);
         }
 
@@ -642,6 +655,11 @@ mod tests {
             "2024W317",
             datetime!(2024-08-04 0:00:00.0 +00:00:00),
         );
+        test_parse_java_datetime_aux(
+            "basic_week_date",
+            "2019W011",
+            datetime!(2018-12-31 0:00:00.0 +00:00:00),
+        );
     }
 
     #[test]
@@ -744,15 +762,15 @@ mod tests {
 
         // Verify each token
         match &result[0] {
-            OwnedFormatItem::Component(Component::CalendarYearFullExtendedRange(_)) => {}
-            unexpected => panic!("expected Year, but found: {unexpected:?}",),
+            OwnedFormatItem::Component(Component::IsoYearFullExtendedRange(_)) => {}
+            unexpected => panic!("expected IsoYear, but found: {unexpected:?}",),
         }
         match &result[1] {
             OwnedFormatItem::StringLiteral(lit) => assert_eq!(lit.as_ref(), "W"),
             unexpected => panic!("expected literal 'W', but found: {unexpected:?}"),
         }
         match &result[2] {
-            OwnedFormatItem::Component(Component::WeekNumberMonday(_)) => {}
+            OwnedFormatItem::Component(Component::WeekNumberIso(_)) => {}
             unexpected => panic!("expected WeekNumber component, but found: {unexpected:?}"),
         }
         match &result[3] {
