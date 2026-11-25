@@ -13,16 +13,22 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::convert::Infallible;
 
 use serde::{Deserialize, Serialize};
 use tantivy::Term;
 use tantivy::query::{BooleanQuery, ConstScoreQuery};
-use tantivy::schema::IndexRecordOption;
+use tantivy::schema::{FieldType, IndexRecordOption, Schema};
 
+use super::regex_query::json_str_term_prefix;
+use super::{
+    CacheNode, CacheState, QueryAstTransformer, RegexQuery, get_or_compile_cached_fst_regex,
+};
 use crate::InvalidQuery;
 use crate::query_ast::{
     BoolQuery, BuildTantivyAst, BuildTantivyAstContext, QueryAst, TantivyQueryAst, TermQuery,
 };
+use crate::tokenizers::TokenizerManager;
 
 /// TermSetQuery matches the same document set as if it was a union of
 /// the equivalent set of TermQueries.
@@ -33,7 +39,109 @@ pub struct TermSetQuery {
     pub terms_per_field: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// Rewrites eligible string [`TermSetQuery`] nodes into [`RegexQuery`] nodes.
+///
+/// Run before [`super::PredicateCacheInjector::resolve`] so rewritten predicates share cache keys
+/// and automaton hitset warmup; already-resolved cache nodes are left intact.
+pub struct TermSetToRegexTransformer<'a> {
+    pub schema: &'a Schema,
+    pub tokenizer_manager: &'a TokenizerManager,
+}
+
+impl QueryAstTransformer for TermSetToRegexTransformer<'_> {
+    type Err = Infallible;
+
+    fn transform_term_set(
+        &mut self,
+        term_set_query: TermSetQuery,
+    ) -> Result<Option<QueryAst>, Self::Err> {
+        let context = BuildTantivyAstContext {
+            schema: self.schema,
+            tokenizer_manager: self.tokenizer_manager,
+            search_fields: &[],
+            with_validation: false,
+        };
+        if let Some(regex_query) = term_set_query.try_to_regex_query(&context) {
+            return Ok(Some(regex_query.into()));
+        }
+        Ok(Some(term_set_query.into()))
+    }
+
+    fn transform_cache_node(
+        &mut self,
+        cache_node: CacheNode,
+    ) -> Result<Option<QueryAst>, Self::Err> {
+        // Leave already-resolved cache nodes intact so we never diverge from their cache key.
+        if !matches!(cache_node.state, CacheState::Uninitialized) {
+            return Ok(Some(cache_node.into()));
+        }
+        Ok(self
+            .transform(*cache_node.inner)?
+            .map(|inner| CacheNode::new(inner).into()))
+    }
+}
+
 impl TermSetQuery {
+    /// Rewrites a single-field indexed string (or string-only JSON) term set of >=2 terms into an
+    /// equivalent [`RegexQuery`]. Returns `None` for multi-field, non-indexed, non-string or
+    /// mixed-type JSON, or <2-term sets (0 terms must match nothing; 1 term keeps direct lookup
+    /// and `required_terms` pruning), or when FST DFA compilation fails (e.g., state limit).
+    fn try_to_regex_query(&self, context: &BuildTantivyAstContext) -> Option<RegexQuery> {
+        if self.terms_per_field.len() != 1 {
+            return None;
+        }
+        let (full_path, values) = self.terms_per_field.iter().next()?;
+        if values.len() < 2 {
+            return None;
+        }
+        let (field, entry, path) =
+            super::utils::find_field_or_hit_dynamic(full_path, context.schema)?;
+        let (tokenizer_name, json_path) = match entry.field_type() {
+            FieldType::Str(opts) => (opts.get_indexing_options()?.tokenizer(), None),
+            FieldType::JsonObject(opts) => (
+                opts.get_text_indexing_options()?.tokenizer(),
+                Some(json_str_term_prefix(field, path, opts)),
+            ),
+            _ => return None,
+        };
+        let terms = self.make_term_iterator(context).ok()?;
+        let prefix = json_path.as_deref().unwrap_or_default();
+        let mut literals = Vec::with_capacity(terms.len());
+        for term in &terms {
+            // Mixed string/numeric JSON sets fail `strip_prefix` and keep the exact plan.
+            let bytes = term.serialized_value_bytes().strip_prefix(prefix)?;
+            literals.push(std::str::from_utf8(bytes).ok()?);
+        }
+        if literals.len() < 2 {
+            return None;
+        }
+        literals.sort_unstable();
+        let does_lowercasing = context
+            .tokenizer_manager
+            .tokenizer_does_lowercasing(tokenizer_name)
+            .unwrap_or(false);
+        let mut pattern = String::new();
+        if does_lowercasing {
+            // Preserve exact case-sensitive matching; `RegexQuery::to_resolved` otherwise adds
+            // `(?i)`.
+            pattern.push_str("(?-i)(");
+        }
+        for (i, literal) in literals.iter().enumerate() {
+            if i != 0 {
+                pattern.push('|');
+            }
+            regex_syntax::escape_into(literal, &mut pattern);
+        }
+        if does_lowercasing {
+            pattern.push(')');
+        }
+        get_or_compile_cached_fst_regex(&pattern)?;
+        Some(RegexQuery {
+            field: full_path.clone(),
+            regex: pattern,
+        })
+    }
+
     fn has_fast_only_field(&self, context: &BuildTantivyAstContext) -> bool {
         for full_path in self.terms_per_field.keys() {
             if let Some((_, field_entry, _)) =
@@ -202,5 +310,78 @@ mod tests {
             terms.insert(term.clone());
         });
         assert_eq!(terms.len(), 2);
+    }
+
+    #[test]
+    fn test_term_set_to_regex_transformer_ineligible_and_cache_nodes() {
+        use tantivy::schema::STRING;
+
+        use super::TermSetToRegexTransformer;
+        use crate::create_default_quickwit_tokenizer_manager;
+        use crate::query_ast::{CacheNode, HitSet, QueryAst, QueryAstTransformer, RegexQuery};
+
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field("service", STRING);
+        schema_builder.add_text_field("fast_text", FAST);
+        schema_builder.add_u64_field("status_code", INDEXED);
+        schema_builder.add_json_field("attrs", STRING);
+        let schema = schema_builder.build();
+        let tokenizer_manager = create_default_quickwit_tokenizer_manager();
+        let mut transformer = TermSetToRegexTransformer {
+            schema: &schema,
+            tokenizer_manager: &tokenizer_manager,
+        };
+
+        let term_set = |entries: &[(&str, &[&str])]| -> QueryAst {
+            TermSetQuery {
+                terms_per_field: entries
+                    .iter()
+                    .map(|(f, vs)| {
+                        (
+                            (*f).to_string(),
+                            vs.iter().map(|v| (*v).to_string()).collect(),
+                        )
+                    })
+                    .collect(),
+            }
+            .into()
+        };
+
+        // Exceeds tantivy-fst's 1_000-state DFA budget, exercising compile-failure fallback.
+        let oversized: Vec<String> = (0..200).map(|i| format!("svc-{i:03}-prod")).collect();
+        let oversized_refs: Vec<&str> = oversized.iter().map(String::as_str).collect();
+
+        // Ineligible cases must stay untouched as `TermSetQuery`.
+        for ast in [
+            term_set(&[("service", &[])]),
+            term_set(&[("service", &["api"])]),
+            term_set(&[("service", &["a", "b"]), ("attrs.env", &["prod"])]),
+            term_set(&[("fast_text", &["a", "b"])]),
+            term_set(&[("status_code", &["200", "500"])]),
+            term_set(&[("missing_field", &["a", "b"])]),
+            term_set(&[("attrs.level", &["42", "WARN"])]),
+            term_set(&[("service", &oversized_refs)]),
+        ] {
+            let Ok(out) = transformer.transform(ast.clone());
+            assert_eq!(out, Some(ast));
+        }
+
+        // Uninitialized CacheNode rewrites inner TermSet; resolved CacheNode stays intact.
+        let eligible = term_set(&[("service", &["b", "a"])]);
+        let expected_regex = QueryAst::Regex(RegexQuery {
+            field: "service".to_string(),
+            regex: "a|b".to_string(),
+        });
+        let Ok(uninit_out) = transformer.transform(CacheNode::new(eligible.clone()).into());
+        assert_eq!(uninit_out, Some(CacheNode::new(expected_regex).into()));
+
+        let mut resolved_node = CacheNode::new(eligible);
+        resolved_node.set_hits(
+            tantivy::index::SegmentId::generate_random(),
+            HitSet::empty(),
+        );
+        let resolved: QueryAst = resolved_node.into();
+        let Ok(resolved_out) = transformer.transform(resolved.clone());
+        assert_eq!(resolved_out, Some(resolved));
     }
 }

@@ -42,7 +42,8 @@ use quickwit_proto::search::{
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
     BoolQuery, CacheNode, HitSet, PredicateCache, PredicateCacheInjector, QueryAst,
-    QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
+    QueryAstTransformer, QueryFeatureCounts, RangeQuery, TermQuery, TermSetToRegexTransformer,
+    get_or_compile_cached_fst_regex,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -868,6 +869,21 @@ async fn leaf_search_single_split(
     };
     let mut query_ast_for_build = query_ast.clone();
     if !collector.requires_scoring() {
+        if QueryFeatureCounts::from_query_ast(&query_ast_for_build).term_set_count > 0 {
+            let doc_mapper = ctx.doc_mapper.clone();
+            let schema = index.schema();
+            query_ast_for_build = crate::search_thread_pool()
+                .run_cpu_intensive_with_priority(priority, move || {
+                    let Ok(rewritten) = (TermSetToRegexTransformer {
+                        schema: &schema,
+                        tokenizer_manager: doc_mapper.tokenizer_manager(),
+                    })
+                    .transform(query_ast_for_build);
+                    rewritten.unwrap_or(QueryAst::MatchAll)
+                })
+                .await
+                .map_err(|_| SearchError::Internal("term-set rewrite task panicked".to_string()))?;
+        }
         PredicateCacheInjector {
             cache: ctx.searcher_context.predicate_cache.clone(),
             split_id: split.split_id.clone(),
