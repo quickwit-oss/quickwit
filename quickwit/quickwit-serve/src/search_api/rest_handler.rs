@@ -21,7 +21,7 @@ use quickwit_proto::search::{CountHits, SortField, SortOrder};
 use quickwit_query::query_ast::query_ast_from_user_text;
 use quickwit_search::{SearchError, SearchPlanResponseRest, SearchResponseRest, SearchService};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 use tracing::info;
 use warp::{Filter, Rejection};
 
