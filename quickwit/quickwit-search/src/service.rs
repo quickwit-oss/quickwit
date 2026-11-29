@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quickwit_common::uri::Uri;
-use quickwit_config::SearcherConfig;
+use quickwit_config::{SearcherConfig, StorageCacheConfig};
 use quickwit_doc_mapper::DocMapper;
 use quickwit_proto::metastore::MetastoreServiceClient;
 use quickwit_proto::search::{
@@ -29,7 +29,8 @@ use quickwit_proto::search::{
     SearchPlanResponse, SearchRequest, SearchResponse, SnippetRequest,
 };
 use quickwit_storage::{
-    SearchSplitCache, StorageResolver, attach_storage_cache_access_trace, open_storage_cache,
+    SearchSplitCache, SplitStorageReader, Storage, StorageResolver, StreamDebouncer,
+    attach_storage_cache_access_trace, open_storage_cache,
 };
 use tantivy::aggregation::AggregationLimitsGuard;
 
@@ -414,8 +415,11 @@ pub struct SearcherContext {
     pub predicate_cache: Arc<PredicateCacheImpl>,
     /// Search split cache. `None` if no split cache is configured.
     pub split_cache_opt: Option<Arc<SearchSplitCache>>,
-    /// Cache for split byte ranges, with optional disk storage.
-    pub storage_cache_opt: Option<feuer::Cache>,
+    /// Cache for split byte ranges, with optional disk storage. Zero capacity disables caching
+    /// while preserving concurrent-miss deduplication.
+    pub storage_cache: feuer::Cache,
+    /// Node-global debouncer deduplicating concurrent stream reads across splits.
+    pub stream_debouncer: Arc<StreamDebouncer>,
     /// List fields cache. Caches the raw fields-metadata blob for a given split.
     pub list_fields_cache: ListFieldsCache,
     /// The aggregation limits are passed to limit the memory usage.
@@ -464,15 +468,17 @@ impl SearcherContext {
             searcher_config.warmup_memory_budget,
             searcher_config.effective_warmup_single_split_max_allocation(),
         );
-        let storage_cache_opt = searcher_config
+        let storage_cache_config = searcher_config
             .resolved_storage_cache()
             .expect("invalid storage_cache config")
             .filter(|config| config.disk_capacity.as_u64() == 0)
-            .map(|config| {
-                // Standalone and Lambda searchers do not run storage-cache initialization.
-                open_storage_cache(&config, &quickwit_storage::FeuerIoQueues::default())
-                    .expect("failed to initialize memory-only storage_cache")
-            });
+            .unwrap_or_else(disabled_storage_cache_config);
+        // Standalone and Lambda searchers do not run storage-cache initialization.
+        let storage_cache = open_storage_cache(
+            &storage_cache_config,
+            &quickwit_storage::FeuerIoQueues::default(),
+        )
+        .expect("failed to initialize memory-only storage_cache");
         let leaf_search_cache = LeafSearchCache::new(&searcher_config.partial_request_cache);
         let predicate_cache = PredicateCacheImpl::new(&searcher_config.predicate_cache);
         let list_fields_cache = ListFieldsCache::new(&searcher_config.partial_request_cache);
@@ -491,10 +497,28 @@ impl SearcherContext {
             leaf_search_cache,
             list_fields_cache,
             split_cache_opt,
-            storage_cache_opt,
+            storage_cache,
+            stream_debouncer: Arc::new(StreamDebouncer::default()),
             aggregation_limit,
             lambda_invoker,
         }
+    }
+
+    /// Constructs a [`SplitStorageReader`] wired with this searcher's storage cache, optional
+    /// whole-split cache, global stream debouncer, and timeout policy.
+    pub fn split_storage_reader(&self, backend: Arc<dyn Storage>) -> SplitStorageReader {
+        let mut reader = SplitStorageReader::new(
+            backend,
+            self.storage_cache.clone(),
+            self.stream_debouncer.clone(),
+        );
+        if let Some(split_cache) = &self.split_cache_opt {
+            reader = reader.with_split_cache(split_cache.clone());
+        }
+        if let Some(timeout_policy) = &self.searcher_config.storage_timeout_policy {
+            reader = reader.with_timeout_policy(timeout_policy.clone());
+        }
+        reader
     }
 
     /// Open separate storage, partial-response, and predicate caches with shared disk I/O
@@ -506,17 +530,19 @@ impl SearcherContext {
     ) -> anyhow::Result<()> {
         let config = &self.searcher_config;
         let directory = config.storage_cache_directory.as_deref();
-        let storage_cache_config = config.resolved_storage_cache()?;
+        let storage_cache_config = config
+            .resolved_storage_cache()?
+            .unwrap_or_else(disabled_storage_cache_config);
         let partial_request_cache_config = config.partial_request_cache.storage_cache(directory)?;
         let predicate_cache_config = config.predicate_cache.storage_cache(directory)?;
         // Keep synchronous disk initialization off the async executor.
-        let (storage_cache, partial_request_cache, predicate_cache) =
+        let ((storage_cache, storage_cache_config), partial_request_cache, predicate_cache) =
             tokio::task::spawn_blocking(move || {
                 let queues = quickwit_storage::FeuerIoQueues::default();
-                let storage_cache = match storage_cache_config {
-                    Some(config) => Some((open_storage_cache(&config, &queues)?, config)),
-                    None => None,
-                };
+                let storage_cache = (
+                    open_storage_cache(&storage_cache_config, &queues)?,
+                    storage_cache_config,
+                );
                 let partial_request_cache = match partial_request_cache_config {
                     Some(config) => Some(quickwit_storage::FeuerCache::open(
                         &config,
@@ -536,10 +562,9 @@ impl SearcherContext {
                 anyhow::Ok((storage_cache, partial_request_cache, predicate_cache))
             })
             .await??;
-        if let Some((cache, config)) = storage_cache {
-            self.storage_cache_opt =
-                Some(attach_storage_cache_access_trace(cache, &config, resolver).await?);
-        }
+        self.storage_cache =
+            attach_storage_cache_access_trace(storage_cache, &storage_cache_config, resolver)
+                .await?;
         if let Some(cache) = partial_request_cache {
             self.leaf_search_cache = LeafSearchCache::with_feuer_cache(cache);
         }
@@ -552,6 +577,14 @@ impl SearcherContext {
     /// Returns the shared instance to track the aggregation memory usage.
     pub fn get_aggregation_limits(&self) -> AggregationLimitsGuard {
         self.aggregation_limit.clone()
+    }
+}
+
+fn disabled_storage_cache_config() -> StorageCacheConfig {
+    StorageCacheConfig {
+        directory: None,
+        disk_capacity: bytesize::ByteSize::b(0),
+        memory_capacity: bytesize::ByteSize::b(0),
     }
 }
 
@@ -582,12 +615,18 @@ mod tests {
             (disabled, false),
         ] {
             let mut context = SearcherContext::new_without_invoker(config, None);
-            assert_eq!(context.storage_cache_opt.is_some(), enabled);
+            assert_eq!(
+                context.storage_cache.config().memory_capacity() > 0,
+                enabled
+            );
             context
                 .initialize_storage_caches(&StorageResolver::unconfigured())
                 .await
                 .unwrap();
-            assert_eq!(context.storage_cache_opt.is_some(), enabled);
+            assert_eq!(
+                context.storage_cache.config().memory_capacity() > 0,
+                enabled
+            );
             assert_eq!(context.predicate_cache.is_enabled(), enabled);
         }
     }
@@ -609,9 +648,11 @@ mod tests {
             .initialize_storage_caches(&StorageResolver::unconfigured())
             .await
             .unwrap();
-        let storage_cache = context.storage_cache_opt.as_ref().unwrap();
-        assert_eq!(storage_cache.config().disk_capacity(), 0);
-        assert_eq!(storage_cache.config().memory_capacity(), 1024 * 1024);
+        assert_eq!(context.storage_cache.config().disk_capacity(), 0);
+        assert_eq!(
+            context.storage_cache.config().memory_capacity(),
+            1024 * 1024
+        );
         assert!(context.predicate_cache.is_enabled());
     }
 

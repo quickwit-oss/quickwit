@@ -12,478 +12,389 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
-use std::hash::Hash;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use std::{fmt, io};
 
 use ahash::HashMap;
-use async_trait::async_trait;
-use futures::future::{BoxFuture, Shared, WeakShared};
-use futures::{Future, FutureExt};
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::future::BoxFuture;
 use quickwit_common::uri::Uri;
-use tantivy::directory::OwnedBytes;
 use tokio::io::AsyncRead;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::Instrument;
 
-use crate::storage::SendableAsync;
-use crate::{BulkDeleteError, ListObjectsStream, Storage, StorageResult};
+use crate::{StorageErrorKind, StorageResult};
 
-mod stream;
-use stream::StreamDebouncer;
-
-/// The AsyncDebouncer debounces inflight Futures, so that concurrent async request to the same data
-/// source can be deduplicated.
-///
-/// Since we pass the Future potentially to multiple consumer, everything needs to be cloneable. The
-/// data and the future. This is reflected on the generic type bounds for the value V: Clone.
-///
-/// Since most Futures return an Result<V, Error>, this also encompasses the error.
-pub struct AsyncDebouncer<K, V: Clone> {
-    cache: Mutex<HashMap<K, WeakShared<BoxFuture<'static, V>>>>,
-    /// Number of inserts performed since the last full garbage-collection scan.
-    ///
-    /// Used to amortize the cost of reclaiming entries left behind by cancelled futures (see
-    /// `get_or_create`).
-    inserts_since_cleanup: AtomicUsize,
-}
-
-impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
-    fn default() -> Self {
-        Self {
-            cache: Default::default(),
-            inserts_since_cleanup: AtomicUsize::new(0),
-        }
-    }
-}
-
-/// Number of inserts between two full garbage-collection scans of the cache.
-///
-/// Cancelled `get_or_create` futures leave a stale (non-upgradeable) entry behind. A stale entry
-/// is harmless on its own — the next lookup of the same key fails to upgrade and overwrites it —
-/// so we only need a periodic sweep to reclaim entries whose key is never accessed again.
 const CLEANUP_INTERVAL: usize = 1_024;
+const JOIN_WINDOW: Duration = Duration::from_millis(5);
+const CHUNK_NUM_BYTES: usize = 1024 * 1024;
+// Refcounted `Bytes` chunks are shared across readers in a group, so buffering a few chunks per
+// reader absorbs jitter without multiplying memory by the number of readers.
+const READER_CHANNEL_CAPACITY: usize = 4;
 
-impl<K: Hash + Eq + Clone, V: Clone> AsyncDebouncer<K, V> {
-    /// Returns the number of entries in the debouncing cache.
-    ///
-    /// This is always greater than the number of inflight futures, and smaller
-    /// than that number + CLEANUP_INTERVAL + 1.
-    pub fn len(&self) -> usize {
-        self.cache.lock().unwrap().len()
-    }
+type DebouncerKey = (Uri, PathBuf, Range<usize>);
 
-    /// Returns the inflight future for `key`, deduplicating concurrent calls: if a future for
-    /// `key` is already inflight, all callers await that same shared future; otherwise
-    /// `build_a_future_fast` is invoked to create one.
-    ///
-    /// # Hidden contract
-    ///
-    /// `build_a_future_fast` is invoked **while the internal cache lock is held**. It must
-    /// therefore:
-    /// - be cheap — it only *constructs* the future, it must not perform blocking work (the future
-    ///   itself is awaited later, outside the lock);
-    /// - never re-enter this `AsyncDebouncer` (e.g. call `get_or_create` on the same instance),
-    ///   which would deadlock, since the cache lock is a non-reentrant [`std::sync::Mutex`].
-    ///
-    /// Holding the lock across both the lookup and the insert is deliberate: it makes the
-    /// lookup-then-insert atomic, so two concurrent callers for the same key cannot both build
-    /// and race to insert. The lock is always released before the future is awaited.
-    fn get_or_create<T, F>(&self, key: K, build_a_future_fast: T) -> Shared<BoxFuture<'static, V>>
-    where
-        T: FnOnce() -> F,
-        F: Future<Output = V> + Send + 'static,
-    {
-        // `created` distinguishes the caller that actually built the entry (and is therefore
-        // responsible for removing it once the future resolves) from callers that merely joined
-        // an already-inflight future.
-        let mut debouncing_cache_guard = self.cache.lock().unwrap();
-
-        // A stale entry (left behind by a cancelled future) fails to upgrade and is simply
-        // overwritten by the insert below.
-        if let Some(fut) = debouncing_cache_guard
-            .get(&key)
-            .and_then(WeakShared::upgrade)
-        {
-            return fut;
-        }
-
-        // Note that we are call build_a_future_fast WHILE holding the cache lock.
-        // For this reason, it is crucial to only call this function with a cheap and simple future
-        // builder.
-        let fut = Box::pin(build_a_future_fast()) as BoxFuture<'static, V>;
-        let fut = fut.shared();
-        let weak_fut = fut.clone().downgrade().unwrap();
-        debouncing_cache_guard.insert(key.clone(), weak_fut);
-
-        // Amortized garbage collection. Running a full scan on every call would make
-        // each call O(n); instead we scan once every `CLEANUP_INTERVAL` inserts.
-        let num_inserts = self.inserts_since_cleanup.fetch_add(1, Ordering::Relaxed);
-        if num_inserts >= CLEANUP_INTERVAL {
-            self.inserts_since_cleanup.store(0, Ordering::Relaxed);
-            debouncing_cache_guard.retain(|_, weak_future| weak_future.upgrade().is_some());
-        }
-
-        fut
-    }
+/// Collects concurrent stream reads for the same `(storage_uri, path, byte_range)` for 5 ms, then
+/// shares one storage stream across those readers.
+///
+/// Only intended for immutable objects such as split files. Because keys include the storage
+/// [`Uri`], a single `StreamDebouncer` can be shared across all indices and buckets on a node.
+/// Each reader buffers up to `READER_CHANNEL_CAPACITY` chunks. A slow reader pauses the producer
+/// once its buffer fills, and dropping the last reader cancels it.
+#[derive(Default)]
+pub struct StreamDebouncer {
+    // The group map and the count of insertions since the last sweep share one lock.
+    groups: Mutex<(HashMap<DebouncerKey, Weak<StreamGroup>>, usize)>,
 }
 
-type DebouncerKey = (PathBuf, Range<usize>);
-
-/// Just to keep in mind there is a race condition on debouncing, when combined with delete
-///
-/// All on the same key
-/// start get R1
-/// start delete R2
-/// end delete R2
-/// start get R3
-/// end get R1
-/// end get R3
-///
-/// ==> R3 would return the cached result, although the resource has been deleted.
-pub(crate) struct DebouncedStorage<T> {
-    // wrap both in Arc, because the Future is stored in the cache, which has 'static lifetime
-    // associated
-    underlying: Arc<T>,
-    slice_debouncer: Arc<AsyncDebouncer<DebouncerKey, StorageResult<OwnedBytes>>>,
-    stream_debouncer: StreamDebouncer,
-}
-
-impl<T> fmt::Debug for DebouncedStorage<T> {
+impl fmt::Debug for StreamDebouncer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DebouncedStorage").finish()
+        f.debug_struct("StreamDebouncer").finish()
     }
 }
 
-impl<T: Storage> DebouncedStorage<T> {
-    pub(crate) fn new(underlying: T) -> Self {
-        Self {
-            underlying: Arc::new(underlying),
-            slice_debouncer: Arc::new(AsyncDebouncer::default()),
-            stream_debouncer: StreamDebouncer::default(),
+#[derive(Clone)]
+enum StreamItem {
+    Chunk(Bytes),
+    Eof,
+    Error(Arc<io::Error>),
+}
+
+type OpenSender = oneshot::Sender<StorageResult<mpsc::Receiver<StreamItem>>>;
+pub(crate) type OpenStreamFuture =
+    BoxFuture<'static, StorageResult<Box<dyn AsyncRead + Send + Unpin>>>;
+
+struct StreamGroup {
+    // Only callers keep the group alive. Declared first so dropping the last caller aborts the
+    // producer task before dropping the reader registration channel.
+    _producer_task: AbortOnDropHandle<()>,
+    // The producer task owns the receiver, so its termination fails callers waiting to open.
+    joining_readers: mpsc::UnboundedSender<OpenSender>,
+}
+
+impl StreamDebouncer {
+    pub(crate) async fn get_slice_stream(
+        &self,
+        uri: &Uri,
+        path: &Path,
+        range: Range<usize>,
+        open_stream: OpenStreamFuture,
+    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+        let key = (uri.clone(), path.to_owned(), range);
+        let (open_sender, open_receiver) = oneshot::channel();
+        let group = self.join_or_start_group(key, open_sender, open_stream);
+        let item_receiver = open_receiver.await.map_err(|_| {
+            StorageErrorKind::Internal.with_error(anyhow::anyhow!("stream producer stopped"))
+        })??;
+        let chunks = futures::stream::try_unfold(
+            (item_receiver, group),
+            |(mut item_receiver, group)| async {
+                match item_receiver.recv().await {
+                    Some(StreamItem::Chunk(bytes)) => Ok(Some((bytes, (item_receiver, group)))),
+                    Some(StreamItem::Eof) => Ok(None),
+                    Some(StreamItem::Error(error)) => Err(io::Error::new(error.kind(), error)),
+                    None => Err(io::Error::other("stream producer stopped")),
+                }
+            },
+        );
+        Ok(Box::new(StreamReader::new(chunks.boxed())))
+    }
+
+    fn join_or_start_group(
+        &self,
+        key: DebouncerKey,
+        mut reader: OpenSender,
+        open_stream: OpenStreamFuture,
+    ) -> Arc<StreamGroup> {
+        let mut registry = self.groups.lock().unwrap();
+        let (groups, inserts_since_cleanup) = &mut *registry;
+        if let Some(group) = groups.get(&key).and_then(Weak::upgrade) {
+            match group.joining_readers.send(reader) {
+                Ok(()) => return group,
+                // The producer closed registration.
+                Err(error) => reader = error.0,
+            }
+        }
+        let join_deadline = Instant::now() + JOIN_WINDOW;
+        let (joining_readers_sender, joining_readers_receiver) = mpsc::unbounded_channel();
+        joining_readers_sender
+            .send(reader)
+            .expect("receiver is still owned here");
+        let task = tokio::spawn(
+            share_stream(open_stream, join_deadline, joining_readers_receiver).in_current_span(),
+        );
+        let group = Arc::new(StreamGroup {
+            _producer_task: AbortOnDropHandle::new(task),
+            joining_readers: joining_readers_sender,
+        });
+        groups.insert(key, Arc::downgrade(&group));
+        // Finished and cancelled groups leave dead weak references to reclaim periodically.
+        *inserts_since_cleanup += 1;
+        if *inserts_since_cleanup > CLEANUP_INTERVAL {
+            *inserts_since_cleanup = 0;
+            groups.retain(|_, group| group.strong_count() != 0);
+        }
+        group
+    }
+}
+
+async fn share_stream(
+    open_stream: OpenStreamFuture,
+    join_deadline: Instant,
+    mut joining_readers: mpsc::UnboundedReceiver<OpenSender>,
+) {
+    tokio::time::sleep_until(join_deadline).await;
+    // Callers arriving after this point start a new stream group.
+    joining_readers.close();
+    let stream = open_stream.await;
+    let mut senders = Vec::new();
+    while let Some(open_sender) = joining_readers.recv().await {
+        match &stream {
+            Ok(_) => {
+                let (sender, receiver) = mpsc::channel(READER_CHANNEL_CAPACITY);
+                if open_sender.send(Ok(receiver)).is_ok() {
+                    senders.push(sender);
+                }
+            }
+            Err(error) => {
+                let _ = open_sender.send(Err(error.clone()));
+            }
         }
     }
-}
-
-#[async_trait]
-impl<T: Storage> Storage for DebouncedStorage<T> {
-    async fn check_connectivity(&self) -> anyhow::Result<()> {
-        self.underlying.check_connectivity().await
-    }
-
-    async fn put(
-        &self,
-        path: &Path,
-        payload: Box<dyn crate::PutPayload>,
-    ) -> crate::StorageResult<()> {
-        self.underlying.put(path, payload).await
-    }
-
-    async fn copy_to(&self, path: &Path, output: &mut dyn SendableAsync) -> StorageResult<()> {
-        self.underlying.copy_to(path, output).await
-    }
-
-    async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
-        let (debouncer, underlying) = (self.slice_debouncer.clone(), self.underlying.clone());
-        let key = (path.to_owned(), range);
-        debouncer
-            .get_or_create(key.clone(), || async move {
-                underlying.get_slice(&key.0, key.1).await
-            })
-            .await
-    }
-
-    async fn get_slice_into(
-        &self,
-        path: &Path,
-        range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        // Forward caller-owned buffers directly to preserve backend accounting and streaming.
-        self.underlying.get_slice_into(path, range, buffer).await
-    }
-
-    async fn get_slice_stream(
-        &self,
-        path: &Path,
-        range: Range<usize>,
-    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
-        self.stream_debouncer
-            .get_slice_stream(self.underlying.clone(), path, range)
-            .await
-    }
-
-    async fn delete(&self, path: &Path) -> StorageResult<()> {
-        self.underlying.delete(path).await
-    }
-
-    async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError> {
-        self.underlying.bulk_delete(paths).await
-    }
-
-    fn list(&self, prefix: &Path) -> ListObjectsStream {
-        self.underlying.list(prefix)
-    }
-
-    async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
-        let (debouncer, underlying) = (self.slice_debouncer.clone(), self.underlying.clone());
-        let key = (path.to_owned(), 0..usize::MAX);
-        debouncer
-            .get_or_create(
-                key.clone(),
-                || async move { underlying.get_all(&key.0).await },
-            )
-            .await
-    }
-
-    fn uri(&self) -> &Uri {
-        self.underlying.uri()
-    }
-
-    async fn file_num_bytes(&self, path: &Path) -> StorageResult<u64> {
-        self.underlying.file_num_bytes(path).await
+    let Ok(stream) = stream else {
+        return;
+    };
+    let mut chunks = ReaderStream::with_capacity(stream, CHUNK_NUM_BYTES);
+    loop {
+        senders.retain(|sender| !sender.is_closed());
+        if senders.is_empty() {
+            return;
+        }
+        let (item, finished) = match chunks.next().await {
+            Some(Ok(bytes)) => (StreamItem::Chunk(bytes), false),
+            Some(Err(error)) => (StreamItem::Error(Arc::new(error)), true),
+            None => (StreamItem::Eof, true),
+        };
+        // Deliver to ready readers first so a full reader does not delay other readers on the
+        // current chunk.
+        let mut full_senders = Vec::new();
+        for sender in &senders {
+            match sender.try_send(item.clone()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(item)) => full_senders.push((sender, item)),
+            }
+        }
+        for (sender, item) in full_senders {
+            // A dropped reader leaves the group. Remaining readers still receive every chunk.
+            let _ = sender.send(item).await;
+        }
+        if finished {
+            return;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-
-    use std::ops::Range;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
-
-    use tempfile::TempDir;
-    use tokio::fs::{self, File};
-    use tokio::io::AsyncWriteExt;
-    use tokio::task;
+    use futures::poll;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-
-    #[tokio::test]
-    async fn test_get_slice_into_forwards_to_backend() {
-        let mut backend = crate::MockStorage::new();
-        backend.expect_get_slice_stream().never();
-        backend
-            .expect_get_slice_into()
-            .times(1)
-            .returning(|path, range, buffer| {
-                assert_eq!(path, Path::new("object"));
-                assert_eq!(range, 2..5);
-                buffer.copy_from_slice(b"abc");
-                Ok(())
-            });
-        let storage = DebouncedStorage::new(backend);
-        let mut buffer = [0; 3];
-        storage
-            .get_slice_into(Path::new("object"), 2..5, &mut buffer)
-            .await
-            .unwrap();
-        assert_eq!(&buffer, b"abc");
-    }
+    use crate::{MockStorage, SplitStorageReader};
 
     #[test]
     fn test_sync_and_send() {
         fn is_sync<T: Sync>() {}
         fn is_send<T: Send>() {}
-        is_sync::<AsyncDebouncer<String, Result<String, String>>>();
-        is_send::<AsyncDebouncer<String, Result<String, String>>>();
+        is_sync::<StreamDebouncer>();
+        is_send::<StreamDebouncer>();
     }
 
-    #[derive(Hash, Clone, Debug, Eq, PartialEq)]
-    pub struct SliceAddress {
-        pub path: PathBuf,
-        pub byte_range: Range<usize>,
+    fn debounced_reader(backend: MockStorage, uri: &'static str) -> SplitStorageReader {
+        let mut backend = backend;
+        backend.expect_uri().return_const(Uri::for_test(uri));
+        SplitStorageReader::for_test(Arc::new(backend))
     }
 
-    async fn get_test_file(temp_dir: &TempDir) -> Arc<PathBuf> {
-        let test_filepath1 = Arc::new(temp_dir.path().join("f1"));
-
-        let mut file1 = File::create(test_filepath1.as_ref()).await.unwrap();
-        file1.write_all("nice cache dude".as_bytes()).await.unwrap();
-        test_filepath1
-    }
-
-    #[tokio::test]
-    async fn test_async_slice_cache() {
-        // test data
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let test_filepath1 = get_test_file(&temp_dir).await;
-
-        let cache: AsyncDebouncer<SliceAddress, Result<String, String>> = AsyncDebouncer::default();
-
-        let addr1 = SliceAddress {
-            path: test_filepath1.as_ref().clone(),
-            byte_range: 10..20,
-        };
-
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-
-        // Load via closure
-        let _val = cache
-            .get_or_create(addr1.clone(), || {
-                let test_filepath1 = test_filepath1.clone();
-                async move {
-                    COUNT.fetch_add(1, Ordering::SeqCst);
-                    let contents = Box::pin(fs::read_to_string(test_filepath1.as_ref().clone()))
-                        .await
-                        // to string, so that the error is cloneable
-                        .map_err(|err| err.to_string())?;
-
-                    Ok(contents)
-                }
-            })
-            .await
+    #[tokio::test(start_paused = true)]
+    async fn test_groups_by_uri_path_range_and_fixed_window() {
+        let start = Instant::now();
+        let mut backend_a = MockStorage::default();
+        backend_a
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///bucket-a"));
+        backend_a
+            .expect_get_slice_stream()
+            .times(4)
+            .returning(move |path, range| {
+                assert!(Instant::now() >= start + JOIN_WINDOW);
+                let byte = path.to_str().unwrap().as_bytes()[0] + range.start as u8;
+                Ok(Box::new(io::Cursor::new([byte])))
+            });
+        let mut backend_b = MockStorage::default();
+        backend_b
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///bucket-b"));
+        backend_b
+            .expect_get_slice_stream()
+            .times(1)
+            .returning(move |_, _| {
+                assert!(Instant::now() >= start + JOIN_WINDOW);
+                Ok(Box::new(io::Cursor::new(*b"B")))
+            });
+        let cache = feuer::Cache::builder()
+            .history_entry_limit(0)
+            .open()
             .unwrap();
-
-        // Load via function
-        let _val = cache
-            .get_or_create(addr1, || {
-                load_via_fn(test_filepath1.as_ref().clone(), &COUNT)
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(COUNT.load(Ordering::SeqCst), 2);
-
-        // Load via function, new entry
-        let addr2 = SliceAddress {
-            path: test_filepath1.as_ref().clone(),
-            byte_range: 10..30,
-        };
-
-        let _val = cache
-            .get_or_create(addr2.to_owned(), || {
-                load_via_fn(test_filepath1.as_ref().clone(), &COUNT)
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(COUNT.load(Ordering::SeqCst), 3);
-
-        let load = || load_via_fn(test_filepath1.as_ref().clone(), &COUNT);
-
-        let handles = vec![
-            cache.get_or_create(addr2.to_owned(), load),
-            cache.get_or_create(addr2.to_owned(), load),
-        ];
-
-        futures::future::join_all(handles).await;
-
-        // Count is only increased by one, because of debouncing
-        assert_eq!(COUNT.load(Ordering::SeqCst), 4);
-
-        // Quadruple debouncing
-        let handles = vec![
-            cache.get_or_create(addr2.to_owned(), load),
-            cache.get_or_create(addr2.to_owned(), load),
-            cache.get_or_create(addr2.to_owned(), load),
-            cache.get_or_create(addr2.to_owned(), load),
-        ];
-        futures::future::join_all(handles).await;
-
-        // Count is only increased by one, because of debouncing
-        assert_eq!(COUNT.load(Ordering::SeqCst), 5);
-    }
-
-    #[tokio::test]
-    async fn test_debounce() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let test_filepath1 = get_test_file(&temp_dir).await;
-
-        let cache: AsyncDebouncer<SliceAddress, Result<String, String>> = AsyncDebouncer::default();
-
-        let addr2 = SliceAddress {
-            path: test_filepath1.as_ref().clone(),
-            byte_range: 10..20,
-        };
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-
-        let load = || load_via_fn(test_filepath1.as_ref().clone(), &COUNT);
-
-        let handles = vec![
-            cache.get_or_create(addr2.to_owned(), load),
-            cache.get_or_create(addr2.to_owned(), load),
-        ];
-
-        futures::future::join_all(handles).await;
-
-        // Count is only increased by one, because of debouncing
-        assert_eq!(COUNT.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn test_cancellation_future() {
-        use tokio::time::timeout;
-        let cache: AsyncDebouncer<String, Result<String, String>> = AsyncDebouncer::default();
-
-        let load = || async {
-            timeout(Duration::from_millis(10), load_via_fn2())
-                .await
-                .map_err(|err| err.to_string())
-        };
-
-        cache
-            .get_or_create("key1".to_owned(), load)
-            .await
-            .unwrap_err();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let val = cache.get_or_create("key1".to_owned(), load).await;
-        assert!(val.is_err());
-    }
-
-    async fn load_via_fn2() -> String {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        "blub".to_string()
-    }
-
-    #[tokio::test]
-    async fn test_cancellation_task() {
-        let debouncer = Arc::new(AsyncDebouncer::default());
-        let load = || async { load_via_fn2().await };
-
-        let debouncer_clone = debouncer.clone();
-        let handle =
-            task::spawn(
-                async move { debouncer_clone.get_or_create("key0".to_owned(), load).await },
-            );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        // This will cause  the Future to be cancelled, so it will not be polled anymore.
-        // That also means the remove in the cache is not called, which is awaiting the future
-        handle.abort();
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        // The task still hangs unfinished
-        assert_eq!(debouncer.len(), 1);
-
-        // The next get clears
-        debouncer.get_or_create("key0".to_owned(), load).await;
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        // not cleaned up yet.
-        assert_eq!(debouncer.len(), 1);
-        for i in 0..2 * CLEANUP_INTERVAL {
-            let fut = debouncer.get_or_create(format!("key{}", i), load);
-            drop(fut);
-            assert!(
-                debouncer.len() <= CLEANUP_INTERVAL + 1,
-                "{}",
-                debouncer.len()
-            );
+        let debouncer = Arc::new(StreamDebouncer::default());
+        let reader_a =
+            SplitStorageReader::new(Arc::new(backend_a), cache.clone(), debouncer.clone());
+        let reader_b = SplitStorageReader::new(Arc::new(backend_b), cache, debouncer);
+        let mut first = Box::pin(reader_a.get_slice_stream(Path::new("a"), 0..1));
+        assert!(poll!(&mut first).is_pending());
+        tokio::time::advance(Duration::from_millis(4)).await;
+        let (first, second) = tokio::join!(first, reader_a.get_slice_stream(Path::new("a"), 0..1));
+        assert_eq!(Instant::now(), start + JOIN_WINDOW);
+        // Late readers and different keys (including different URIs) each open a separate stream.
+        let (late, other_path, other_range, other_uri) = tokio::join!(
+            reader_a.get_slice_stream(Path::new("a"), 0..1),
+            reader_a.get_slice_stream(Path::new("z"), 0..1),
+            reader_a.get_slice_stream(Path::new("a"), 1..2),
+            reader_b.get_slice_stream(Path::new("a"), 0..1),
+        );
+        assert_eq!(Instant::now(), start + 2 * JOIN_WINDOW);
+        drop((reader_a, reader_b));
+        for (reader, expected) in [
+            (first, b'a'),
+            (second, b'a'),
+            (other_uri, b'B'),
+            (late, b'a'),
+            (other_path, b'z'),
+            (other_range, b'b'),
+        ] {
+            let mut buf = Vec::new();
+            reader.unwrap().read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, [expected]);
         }
     }
 
-    async fn load_via_fn(path: PathBuf, cnt: &AtomicU32) -> Result<String, String> {
-        cnt.fetch_add(1, Ordering::SeqCst);
-        let contents = Box::pin(fs::read_to_string(path))
+    #[tokio::test(start_paused = true)]
+    async fn test_backpressure_and_cancellation() {
+        // Dropping the only caller during collection cancels before opening storage.
+        let (reader, mut writer) = tokio::io::duplex(CHUNK_NUM_BYTES);
+        let mut backend = MockStorage::default();
+        backend
+            .expect_get_slice_stream()
+            .once()
+            .return_once(|_, _| Ok(Box::new(reader)));
+        let storage = debounced_reader(backend, "ram:///bucket");
+        let mut cancelled = Box::pin(storage.get_slice_stream(Path::new("cancelled"), 0..3));
+        assert!(poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        tokio::time::advance(2 * JOIN_WINDOW).await;
+        tokio::task::yield_now().await;
+
+        let content = vec![7; (READER_CHANNEL_CAPACITY + 3) * CHUNK_NUM_BYTES];
+        let (slow, fast) = tokio::join!(
+            storage.get_slice_stream(Path::new("file"), 0..content.len()),
+            storage.get_slice_stream(Path::new("file"), 0..content.len()),
+        );
+        drop(storage);
+        let (slow, mut fast) = (slow.unwrap(), fast.unwrap());
+        let mut bytes = vec![0; content.len()];
+        let mut write = Box::pin(writer.write_all(&content));
+        let mut read = Box::pin(fast.read_exact(&mut bytes));
+        for _ in 0..READER_CHANNEL_CAPACITY + 6 {
+            assert!(poll!(&mut write).is_pending() && poll!(&mut read).is_pending());
+            tokio::task::yield_now().await;
+        }
+        // Dropping the slow reader releases backpressure. Dropping the last reader closes the
+        // storage stream.
+        drop(slow);
+        let (written, read) = tokio::join!(write, read);
+        written.unwrap();
+        read.unwrap();
+        assert_eq!(bytes, content);
+        drop(fast);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            writer.write_all(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_errors_and_producer_panic_reach_all_readers() {
+        let mut backend = MockStorage::default();
+        backend
+            .expect_get_slice_stream()
+            .times(4)
+            .returning(|_, range| match range.start {
+                0 => Err(StorageErrorKind::Service
+                    .with_error(anyhow::anyhow!("opening failed"))
+                    .with_retry_after(Some(JOIN_WINDOW))),
+                1 => Ok(Box::new(StreamReader::new(futures::stream::iter([
+                    Ok(Bytes::from_static(b"prefix")),
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "interrupted",
+                    )),
+                ])))),
+                2 => Ok(Box::new(StreamReader::new(futures::stream::poll_fn::<
+                    io::Result<Bytes>,
+                    _,
+                >(|_| {
+                    panic!("read panic")
+                })))),
+                _ => panic!("open panic"),
+            });
+        let storage = debounced_reader(backend, "ram:///bucket");
+        let (first, second) = tokio::join!(
+            storage.get_slice_stream(Path::new("file"), 0..10),
+            storage.get_slice_stream(Path::new("file"), 0..10),
+        );
+        for reader in [first, second] {
+            let err = reader.err().unwrap();
+            assert_eq!(
+                (err.kind(), err.retry_after),
+                (StorageErrorKind::Service, Some(JOIN_WINDOW))
+            );
+        }
+        let (first, second) = tokio::join!(
+            storage.get_slice_stream(Path::new("file"), 1..10),
+            storage.get_slice_stream(Path::new("file"), 1..10),
+        );
+        for reader in [first, second] {
+            let mut bytes = Vec::new();
+            let err = reader.unwrap().read_to_end(&mut bytes).await.unwrap_err();
+            assert_eq!(
+                (bytes.as_slice(), err.kind()),
+                (&b"prefix"[..], io::ErrorKind::ConnectionReset)
+            );
+        }
+        let mut reader = storage
+            .get_slice_stream(Path::new("file"), 2..10)
             .await
-            .map_err(|err| err.to_string())?;
-        // sleep so the requests can be reproducible debounced
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        Ok(contents)
+            .unwrap();
+        assert_eq!(
+            reader.read_u8().await.unwrap_err().to_string(),
+            "stream producer stopped"
+        );
+        assert_eq!(
+            storage
+                .get_slice_stream(Path::new("file"), 3..10)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            StorageErrorKind::Internal
+        );
     }
 }

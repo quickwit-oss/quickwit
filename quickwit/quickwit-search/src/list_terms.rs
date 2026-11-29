@@ -22,6 +22,7 @@ use futures::future::try_join_all;
 use itertools::{Either, Itertools};
 use quickwit_common::pretty::PrettySample;
 use quickwit_config::build_doc_mapper;
+use quickwit_directories::ShortLivedCache;
 use quickwit_metastore::{ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitMetadata};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
@@ -30,13 +31,13 @@ use quickwit_proto::search::{
     SplitIdAndFooterOffsets, SplitSearchError,
 };
 use quickwit_proto::types::IndexUid;
-use quickwit_storage::{ByteRangeCache, Storage};
+use quickwit_storage::Storage;
 use tantivy::schema::{Field, FieldType};
 use tantivy::{ReloadPolicy, Term};
 use tracing::{debug, error, info, instrument};
 
 use crate::cost::compute_split_query_cost;
-use crate::leaf::open_index_with_caches;
+use crate::leaf::open_split_index;
 use crate::metrics::{LEAF_LIST_TERMS_SPLITS_TOTAL, LEAF_SEARCH_SPLIT_DURATION_SECS};
 use crate::search_job_placer::group_jobs_by_index_id;
 use crate::search_permit_provider::{SearchPermit, compute_initial_memory_allocation};
@@ -221,18 +222,16 @@ async fn leaf_list_terms_single_split(
     split: SplitIdAndFooterOffsets,
     search_permit: &SearchPermit,
 ) -> crate::Result<LeafListTermsResponse> {
-    let cache = ByteRangeCache::with_infinite_capacity();
-    let (index, hot_directory) = open_index_with_caches(
-        searcher_context,
-        storage,
+    let reader = searcher_context.split_storage_reader(storage);
+    let (index, split_directory) = open_split_index(
+        reader,
         &split,
         None,
-        Some(cache),
-        Some(search_permit.warmup_memory()),
+        ShortLivedCache::Enabled(search_permit.warmup_memory()),
     )
     .await?;
     // Listing terms cannot download more than the index, so we do not need to reserve more.
-    search_permit.shrink_memory_allocation(ByteSize(hot_directory.num_bytes_without_doc_store()));
+    search_permit.shrink_memory_allocation(ByteSize(split_directory.num_bytes_without_doc_store()));
     let split_schema = index.schema();
     let reader = index
         .reader_builder()
@@ -404,7 +403,7 @@ pub async fn leaf_list_terms(
                 timer.observe_duration();
                 // Explicitly drop the permit for readability.
                 // This should always happen after the ephemeral search cache is dropped. The
-                // split's `CachingDirectory` holds the other reference to the warmup memory,
+                // split's `SplitDirectory` holds the other reference to the warmup memory,
                 // together with the ephemeral search cache, so the warmup memory is freed here.
                 std::mem::drop(leaf_split_search_permit);
 

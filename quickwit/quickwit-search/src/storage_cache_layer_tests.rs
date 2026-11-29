@@ -18,8 +18,7 @@ use std::sync::Arc;
 use quickwit_config::SearcherConfig;
 use quickwit_proto::search::SplitIdAndFooterOffsets;
 use quickwit_storage::{
-    CountingStorage, DownloadCounters, OwnedBytes, PutPayload, RamStorageBuilder,
-    SplitPayloadBuilder, Storage, StorageResolver,
+    OwnedBytes, PutPayload, RamStorageBuilder, SplitPayloadBuilder, Storage, StorageResolver,
 };
 
 use crate::SearcherContext;
@@ -30,18 +29,18 @@ const BODY_FILE: &str = "segment.fast";
 const BODY_BYTES: &[u8] = b"FASTDATA";
 const HOTCACHE_BYTES: &[u8] = b"HOT";
 
-struct SplitBundle {
+struct TestSplit {
     split_bytes: OwnedBytes,
     footer_offsets: SplitIdAndFooterOffsets,
 }
 
-async fn build_split() -> SplitBundle {
+async fn build_split() -> TestSplit {
     let mut builder = SplitPayloadBuilder::default();
     builder.add_payload(BODY_FILE.to_string(), Box::new(BODY_BYTES.to_vec()));
     let payload = builder.finalize(HOTCACHE_BYTES).unwrap();
     let footer_range = payload.footer_range.clone();
     let split_bytes = payload.read_all().await.unwrap();
-    SplitBundle {
+    TestSplit {
         split_bytes,
         footer_offsets: SplitIdAndFooterOffsets {
             split_id: SPLIT_ID.to_string(),
@@ -56,18 +55,19 @@ fn split_file_name() -> String {
     format!("{SPLIT_ID}.split")
 }
 
-fn counted_split_storage(split_bytes: &OwnedBytes) -> (Arc<dyn Storage>, Arc<DownloadCounters>) {
-    let ram = RamStorageBuilder::default()
-        .put(&split_file_name(), split_bytes.as_slice())
-        .build();
-    CountingStorage::instrument_storage(Arc::new(ram))
+fn split_storage(split_bytes: &OwnedBytes) -> Arc<dyn Storage> {
+    Arc::new(
+        RamStorageBuilder::default()
+            .put(&split_file_name(), split_bytes.as_slice())
+            .build(),
+    )
 }
 
 #[tokio::test]
 async fn test_legacy_budgets_cache_footer_and_body_without_disk() {
     let split = build_split().await;
     let offsets = &split.footer_offsets;
-    let (storage, counters) = counted_split_storage(&split.split_bytes);
+    let storage = split_storage(&split.split_bytes);
     for enabled in [false, true] {
         let config: SearcherConfig = serde_json::from_value(serde_json::json!({
             "fast_field_cache": 0,
@@ -82,22 +82,21 @@ async fn test_legacy_budgets_cache_footer_and_body_without_disk() {
                     .await
                     .unwrap();
             }
-            assert_eq!(context.storage_cache_opt.is_some(), enabled);
-            let reads_before = counters.snapshot().1;
+            assert_eq!(
+                context.storage_cache.config().memory_capacity() > 0,
+                enabled
+            );
             for num_reads in 1..=2 {
-                let (bytes_before_footer, reads_before_footer) = counters.snapshot();
-                let (hotcache, bundle) = open_split_bundle(&context, storage.clone(), offsets)
-                    .await
-                    .unwrap();
+                let reader = context.split_storage_reader(storage.clone());
+                let counters = reader.download_counters().clone();
+                let (hotcache, bundle) = open_split_bundle(reader, offsets).await.unwrap();
                 assert_eq!(hotcache.as_slice(), HOTCACHE_BYTES);
-                let expected_footer_reads = u64::from(!enabled || num_reads == 1);
+                let expected_reads = u64::from(!enabled || num_reads == 1);
                 assert_eq!(
                     counters.snapshot(),
                     (
-                        bytes_before_footer
-                            + (offsets.split_footer_end - offsets.split_footer_start)
-                                * expected_footer_reads,
-                        reads_before_footer + expected_footer_reads,
+                        (offsets.split_footer_end - offsets.split_footer_start) * expected_reads,
+                        expected_reads,
                     )
                 );
                 assert_eq!(
@@ -108,10 +107,7 @@ async fn test_legacy_budgets_cache_footer_and_body_without_disk() {
                         .as_slice(),
                     BODY_BYTES
                 );
-                assert_eq!(
-                    counters.snapshot().1 - reads_before,
-                    if enabled { 2 } else { 2 * num_reads }
-                );
+                assert_eq!(counters.snapshot().1, 2 * expected_reads);
             }
         }
     }
@@ -123,7 +119,7 @@ mod disk_tests {
 
     use bytesize::ByteSize;
     use quickwit_config::{SplitCacheLimits, StorageCacheConfig};
-    use quickwit_storage::{SearchSplitCache, open_storage_cache, wrap_storage_with_storage_cache};
+    use quickwit_storage::{SearchSplitCache, SplitStorageReader, open_storage_cache};
 
     use super::*;
 
@@ -141,7 +137,7 @@ mod disk_tests {
 
     fn context_with_storage_cache(cache: feuer::Cache) -> SearcherContext {
         let mut context = SearcherContext::new_without_invoker(SearcherConfig::default(), None);
-        context.storage_cache_opt = Some(cache);
+        context.storage_cache = cache;
         context
     }
 
@@ -151,12 +147,12 @@ mod disk_tests {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = open_cache(cache_dir.path()).await;
         let context = context_with_storage_cache(cache.clone());
-        let (counted, counters) = counted_split_storage(&split.split_bytes);
-
-        let (hotcache, bundle) =
-            open_split_bundle(&context, counted.clone(), &split.footer_offsets)
-                .await
-                .unwrap();
+        let storage = split_storage(&split.split_bytes);
+        let reader = context.split_storage_reader(storage.clone());
+        let counters = reader.download_counters().clone();
+        let (hotcache, bundle) = open_split_bundle(reader, &split.footer_offsets)
+            .await
+            .unwrap();
         assert_eq!(hotcache.as_slice(), HOTCACHE_BYTES);
         assert_eq!(
             counters.snapshot().1,
@@ -182,11 +178,13 @@ mod disk_tests {
 
         // Another searcher context shares this `storage_cache` and reuses its cached footer.
         let fresh_context = context_with_storage_cache(cache);
-        let (hotcache, _bundle) = open_split_bundle(&fresh_context, counted, &split.footer_offsets)
+        let fresh_reader = fresh_context.split_storage_reader(storage);
+        let fresh_counters = fresh_reader.download_counters().clone();
+        let (hotcache, _bundle) = open_split_bundle(fresh_reader, &split.footer_offsets)
             .await
             .unwrap();
         assert_eq!(hotcache.as_slice(), HOTCACHE_BYTES);
-        assert_eq!(counters.snapshot().1, 2);
+        assert_eq!(fresh_counters.snapshot().1, 0);
     }
 
     #[tokio::test]
@@ -214,9 +212,11 @@ mod disk_tests {
         let storage_cache = open_cache(storage_cache_dir.path()).await;
         let mut context =
             SearcherContext::new_without_invoker(SearcherConfig::default(), Some(split_cache));
-        context.storage_cache_opt = Some(storage_cache);
-        let (counted, counters) = counted_split_storage(&split.split_bytes);
-        let (_hotcache, bundle) = open_split_bundle(&context, counted, &split.footer_offsets)
+        context.storage_cache = storage_cache;
+        let storage = split_storage(&split.split_bytes);
+        let reader = context.split_storage_reader(storage);
+        let counters = reader.download_counters().clone();
+        let (_hotcache, bundle) = open_split_bundle(reader, &split.footer_offsets)
             .await
             .unwrap();
         assert_eq!(
@@ -238,16 +238,19 @@ mod disk_tests {
         let split = build_split().await;
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = open_cache(cache_dir.path()).await;
-        let (counted, counters) = counted_split_storage(&split.split_bytes);
-        let cached_storage = wrap_storage_with_storage_cache(cache.clone(), counted.clone());
-        cached_storage
+        let storage = split_storage(&split.split_bytes);
+        let cached_reader =
+            SplitStorageReader::for_test(storage.clone()).with_storage_cache(cache.clone());
+        cached_reader
             .get_slice(Path::new(&split_file_name()), 0..split.split_bytes.len())
             .await
             .unwrap();
-        assert_eq!(counters.snapshot().1, 1);
+        assert_eq!(cached_reader.download_counters().snapshot().1, 1);
 
         let context = context_with_storage_cache(cache);
-        let (_, bundle) = open_split_bundle(&context, counted, &split.footer_offsets)
+        let reader = context.split_storage_reader(storage);
+        let counters = reader.download_counters().clone();
+        let (_, bundle) = open_split_bundle(reader, &split.footer_offsets)
             .await
             .unwrap();
         assert_eq!(
@@ -260,7 +263,7 @@ mod disk_tests {
         );
         assert_eq!(
             counters.snapshot().1,
-            3,
+            2,
             "footer and body require their own exact slices despite a covering cached slice"
         );
     }

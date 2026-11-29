@@ -25,19 +25,18 @@ use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::StreamReader;
 
-use crate::metrics::{FD_CACHE_METRICS, SingleCacheMetrics};
+use crate::metrics::{CacheMetrics, FD_CACHE_METRICS};
 
 pub struct FileDescriptorCache {
     fd_cache: Mutex<lru::LruCache<SplitId, SplitFile>>,
     fd_semaphore: Arc<Semaphore>,
-    fd_cache_metrics: SingleCacheMetrics,
+    fd_cache_metrics: CacheMetrics,
 }
 
 #[derive(Clone)]
 pub struct SplitFile(Arc<SplitFileInner>);
 
 struct SplitFileInner {
-    num_bytes: u64,
     // Order matters here. We want file to be dropped (closed) before the semaphore.
     file: File,
     _fd_semaphore_guard: OwnedSemaphorePermit,
@@ -70,7 +69,7 @@ impl FileDescriptorCache {
     fn new(
         max_fd_limit: NonZeroU32,
         fd_cache_capacity: NonZeroU32,
-        fd_cache_metrics: SingleCacheMetrics,
+        fd_cache_metrics: CacheMetrics,
     ) -> FileDescriptorCache {
         assert!(max_fd_limit.get() > fd_cache_capacity.get());
         let fd_cache = Mutex::new(lru::LruCache::new(
@@ -90,7 +89,7 @@ impl FileDescriptorCache {
         Self::new(
             NonZeroU32::new(max_fd_limit).unwrap(),
             fd_cache_capacity,
-            FD_CACHE_METRICS.cache_metrics.clone(),
+            FD_CACHE_METRICS.clone(),
         )
     }
 
@@ -125,7 +124,6 @@ impl FileDescriptorCache {
         &self,
         root_path: &Path,
         split_id: SplitId,
-        num_bytes: u64,
     ) -> std::io::Result<SplitFile> {
         if let Some(split_file) = self.get_split_file(&split_id) {
             self.fd_cache_metrics.hits_num_items.inc();
@@ -143,7 +141,6 @@ impl FileDescriptorCache {
                 io::Error::other(format!("failed to open file: {join_error:?}"))
             })??;
         let split_file = SplitFile(Arc::new(SplitFileInner {
-            num_bytes,
             file,
             _fd_semaphore_guard: fd_semaphore_guard,
         }));
@@ -188,10 +185,6 @@ impl SplitFile {
             });
         StreamReader::new(Box::pin(chunks))
     }
-
-    pub async fn get_all(&self) -> io::Result<OwnedBytes> {
-        self.get_range(0..self.0.num_bytes as usize).await
-    }
 }
 
 #[cfg(test)]
@@ -211,7 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fd_cache_big_cache() {
-        let cache_metrics = CacheMetrics::for_component("fdtest").cache_metrics;
+        let cache_metrics = CacheMetrics::for_component("fdtest");
         let fd_cache = FileDescriptorCache::new(
             NonZeroU32::new(20).unwrap(),
             NonZeroU32::new(10).unwrap(),
@@ -229,19 +222,19 @@ mod tests {
         }
         for split_id in &split_ids[0..10] {
             fd_cache
-                .get_or_open_split_file(tempdir.path(), split_id.clone(), 26)
+                .get_or_open_split_file(tempdir.path(), split_id.clone())
                 .await
                 .unwrap();
         }
         for split_id in &split_ids[0..10] {
             fd_cache
-                .get_or_open_split_file(tempdir.path(), split_id.clone(), 26)
+                .get_or_open_split_file(tempdir.path(), split_id.clone())
                 .await
                 .unwrap();
         }
         for split_id in &split_ids[0..10] {
             fd_cache
-                .get_or_open_split_file(tempdir.path(), split_id.clone(), 26)
+                .get_or_open_split_file(tempdir.path(), split_id.clone())
                 .await
                 .unwrap();
         }
@@ -255,7 +248,7 @@ mod tests {
     // opening the file several times.
     #[tokio::test]
     async fn test_fd_cache_small_cache() {
-        let cache_metrics = CacheMetrics::for_component("fdtest2").cache_metrics;
+        let cache_metrics = CacheMetrics::for_component("fdtest2");
         let fd_cache = FileDescriptorCache::new(
             NonZeroU32::new(20).unwrap(),
             NonZeroU32::new(10).unwrap(),
@@ -274,7 +267,7 @@ mod tests {
         for split_id in &split_ids[0..100] {
             for _ in 0..10 {
                 fd_cache
-                    .get_or_open_split_file(tempdir.path(), split_id.clone(), 26)
+                    .get_or_open_split_file(tempdir.path(), split_id.clone())
                     .await
                     .unwrap();
             }
@@ -294,11 +287,11 @@ mod tests {
         assert_eq!(content.len(), 26);
         fs::write(split_filepath, content.as_bytes()).await.unwrap();
         let split_file = fd_cache
-            .get_or_open_split_file(tempdir.path(), split_id, 26)
+            .get_or_open_split_file(tempdir.path(), split_id)
             .await
             .unwrap();
         {
-            let bytes = split_file.get_all().await.unwrap();
+            let bytes = split_file.get_range(0..26).await.unwrap();
             assert_eq!(bytes.as_slice(), content.as_bytes());
         }
         {

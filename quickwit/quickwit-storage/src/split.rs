@@ -25,7 +25,7 @@ use hyper::body::{Bytes, Frame};
 use pin_project::pin_project;
 use quickwit_common::shared_consts::{SPLIT_FIELDS_FILE_NAME, SPLIT_RECOVERY_METADATA_FILE_NAME};
 
-use crate::bundle_storage::{BundleFileRangesVersions, serialize_split_footer_trailer};
+use crate::split_bundle::{BundleFileRangesVersions, serialize_split_footer_trailer};
 use crate::{BundleFileRanges, PutPayload, VersionedComponent};
 
 /// Payload of a split which builds the split bundle and hotcache on the fly and streams it to the

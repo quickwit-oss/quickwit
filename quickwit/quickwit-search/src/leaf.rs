@@ -31,7 +31,7 @@ use futures::stream::{self, FuturesUnordered};
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::thread_pool::with_priority::Priority;
 use quickwit_common::uri::Uri;
-use quickwit_directories::{CachingDirectory, HotDirectory, MemoryReserver, StorageDirectory};
+use quickwit_directories::{MemoryReserver, ShortLivedCache, SplitDirectory};
 use quickwit_doc_mapper::{Automaton, DocMapper, FastFieldWarmupInfo, TermRange, WarmupInfo};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::search::lambda_single_split_result::Outcome;
@@ -45,10 +45,7 @@ use quickwit_query::query_ast::{
     QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
 };
 use quickwit_query::tokenizers::TokenizerManager;
-use quickwit_storage::{
-    BundleStorage, ByteRangeCache, CountingStorage, OwnedBytes, SearchSplitCache, Storage,
-    StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
-};
+use quickwit_storage::{OwnedBytes, SplitBundle, SplitStorageReader, Storage, StorageResolver};
 use tantivy::aggregation::AggContextParams;
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
 use tantivy::collector::Collector;
@@ -128,22 +125,13 @@ fn greedy_batch_split<T>(
     batches
 }
 
-/// Returns the hotcache bytes and storage for the files inside the split.
+/// Returns the hotcache bytes and [`SplitBundle`] for the files inside the split.
 pub(crate) async fn open_split_bundle(
-    searcher_context: &SearcherContext,
-    index_storage: Arc<dyn Storage>,
+    reader: SplitStorageReader,
     split_and_footer_offsets: &SplitIdAndFooterOffsets,
-) -> anyhow::Result<(OwnedBytes, BundleStorage)> {
+) -> anyhow::Result<(OwnedBytes, SplitBundle)> {
     let split_file = PathBuf::from(format!("{}.split", split_and_footer_offsets.split_id));
-    let index_storage = match &searcher_context.split_cache_opt {
-        Some(split_cache) => SearchSplitCache::wrap_storage(split_cache.clone(), index_storage),
-        None => index_storage,
-    };
-    let cached_storage: Arc<dyn Storage> = match &searcher_context.storage_cache_opt {
-        Some(cache) => wrap_storage_with_storage_cache(cache.clone(), index_storage),
-        None => index_storage,
-    };
-    let footer_data = cached_storage
+    let footer_data = reader
         .get_slice(
             &split_file,
             split_and_footer_offsets.split_footer_start as usize
@@ -153,15 +141,15 @@ pub(crate) async fn open_split_bundle(
         .with_context(|| {
             format!(
                 "failed to fetch hotcache and footer from {} for split `{}`",
-                cached_storage.uri(),
+                reader.uri(),
                 split_and_footer_offsets.split_id
             )
         })?;
 
-    let (bundle_storage, hotcache_bytes) =
-        BundleStorage::open_from_split_bytes(cached_storage, split_file, footer_data)?;
+    let (split_bundle, hotcache_bytes) =
+        SplitBundle::open_from_split_bytes(reader, split_file, footer_data)?;
 
-    Ok((hotcache_bytes, bundle_storage))
+    Ok((hotcache_bytes, split_bundle))
 }
 
 /// Returns the process-wide expression compilation cache.
@@ -183,64 +171,19 @@ fn set_expr_compilation_cache(index: &mut Index) {
     index.set_expr_compilation_cache(GLOBAL_EXPR_COMPILATION_CACHE.clone());
 }
 
-/// Add a storage proxy to retry `get_slice` requests if they are taking too long,
-/// if configured in the searcher config.
-///
-/// The goal here is too ensure a low latency.
-fn configure_storage_retries(
-    searcher_context: &SearcherContext,
-    index_storage: Arc<dyn Storage>,
-) -> Arc<dyn Storage> {
-    if let Some(storage_timeout_policy) = &searcher_context.searcher_config.storage_timeout_policy {
-        Arc::new(TimeoutAndRetryStorage::new(
-            index_storage,
-            storage_timeout_policy.clone(),
-        ))
-    } else {
-        index_storage
-    }
-}
-
-/// Opens a `tantivy::Index` for the given split with several cache layers:
-/// - The `storage_cache` given by `SearcherContext.storage_cache_opt`, including footer bytes.
-/// - An ephemeral unbounded cache directory (whose lifetime is tied to the returned `Index` if no
-///   `ByteRangeCache` is provided).
-///
-/// If `warmup_memory` is provided, every buffered read that misses the hotcache and the ephemeral
-/// cache first reserves memory in it, and fails if the warmup memory limit would be exceeded.
-/// Streaming reads bypass the ephemeral cache and its reservations.
-pub(crate) async fn open_index_with_caches(
-    searcher_context: &SearcherContext,
-    index_storage: Arc<dyn Storage>,
+/// Opens a `tantivy::Index` for the given split over a [`SplitStorageReader`] and an explicit
+/// [`ShortLivedCache`] configuration.
+pub(crate) async fn open_split_index(
+    reader: SplitStorageReader,
     split_and_footer_offsets: &SplitIdAndFooterOffsets,
     tokenizer_manager: Option<&TokenizerManager>,
-    ephemeral_unbounded_cache: Option<ByteRangeCache>,
-    warmup_memory: Option<Arc<SplitWarmupMemory>>,
-) -> crate::Result<(Index, HotDirectory)> {
-    let index_storage_with_retry_on_timeout =
-        configure_storage_retries(searcher_context, index_storage);
+    short_lived_cache: ShortLivedCache,
+) -> crate::Result<(Index, SplitDirectory)> {
+    let (hotcache_bytes, split_bundle) =
+        open_split_bundle(reader, split_and_footer_offsets).await?;
+    let split_directory = SplitDirectory::open(split_bundle, hotcache_bytes, short_lived_cache)?;
 
-    let (hotcache_bytes, bundle_storage) = open_split_bundle(
-        searcher_context,
-        index_storage_with_retry_on_timeout,
-        split_and_footer_offsets,
-    )
-    .await?;
-
-    let directory = StorageDirectory::new(Arc::new(bundle_storage));
-
-    let hot_directory = if let Some(cache) = ephemeral_unbounded_cache {
-        let mut caching_directory = CachingDirectory::new(Arc::new(directory), cache);
-        // Storage cache hits are also kept in the ephemeral cache, so they count too.
-        if let Some(warmup_memory) = warmup_memory {
-            caching_directory = caching_directory.with_memory_reserver(warmup_memory);
-        }
-        HotDirectory::open(caching_directory, hotcache_bytes)?
-    } else {
-        HotDirectory::open(directory, hotcache_bytes)?
-    };
-
-    let mut index = Index::open(hot_directory.clone())?;
+    let mut index = Index::open(split_directory.clone())?;
     if let Some(tokenizer_manager) = tokenizer_manager {
         index.set_tokenizers(tokenizer_manager.tantivy_manager().clone());
     }
@@ -250,7 +193,7 @@ pub(crate) async fn open_index_with_caches(
             .clone(),
     );
     set_expr_compilation_cache(&mut index);
-    Ok((index, hot_directory))
+    Ok((index, split_directory))
 }
 
 /// Runs `fut`, racing it against `cancel`. If cancellation fires first, the
@@ -818,19 +761,13 @@ async fn leaf_search_single_split(
     }
 
     let split_id = split.split_id.to_string();
-    let byte_range_cache = ByteRangeCache::with_infinite_capacity();
-    // Wrap storage at request scope so we observe per-split download volume.
-    // Cache layers (`storage_cache`, `split_cache`, hotcache, short-lived cache) live
-    // ABOVE this wrapper, so reads served from cache do not contribute to the
-    // counters — that is the desired "downloaded from object storage" semantics.
-    let (storage, download_counters) = CountingStorage::instrument_storage(storage);
-    let (index, hot_directory) = open_index_with_caches(
-        &ctx.searcher_context,
-        storage,
+    let reader = ctx.searcher_context.split_storage_reader(storage);
+    let download_counters = reader.download_counters().clone();
+    let (index, split_directory) = open_split_index(
+        reader,
         &split,
         Some(ctx.doc_mapper.tokenizer_manager()),
-        Some(byte_range_cache.clone()),
-        Some(search_permit.warmup_memory()),
+        ShortLivedCache::Enabled(search_permit.warmup_memory()),
     )
     .await
     .inspect_err(|_| {
@@ -839,7 +776,7 @@ async fn leaf_search_single_split(
     })?;
 
     // The warmup cannot download more than the index, so we do not need to reserve more.
-    let index_size = ByteSize(hot_directory.num_bytes_without_doc_store());
+    let index_size = ByteSize(split_directory.num_bytes_without_doc_store());
     search_permit.shrink_memory_allocation(index_size);
 
     let searcher = index
@@ -893,7 +830,7 @@ async fn leaf_search_single_split(
     // `download_counters`: opening the index fetches the footer and hotcache through the same
     // counted storage when `storage_cache` is cold. The short-lived cache is usually
     // still empty at this point, since index-open reads are served by the hotcache above it.
-    let cache_bytes_before_warmup = byte_range_cache.get_num_bytes();
+    let cache_bytes_before_warmup = split_directory.short_lived_cache_num_bytes();
     let downloaded_bytes_before_warmup = download_counters.snapshot().0;
     leaf_search_state_guard.set_state(SplitSearchState::WarmUp);
     // Negative cache: a split is provably empty for this query if any required term has
@@ -967,8 +904,8 @@ async fn leaf_search_single_split(
         );
         warmup_span.record(
             "total_mb",
-            byte_range_cache
-                .get_num_bytes()
+            split_directory
+                .short_lived_cache_num_bytes()
                 .saturating_sub(cache_bytes_before_warmup) as f64
                 / BYTES_PER_MB,
         );
@@ -995,7 +932,7 @@ async fn leaf_search_single_split(
     }
     let warmup_end = Instant::now();
     let warmup_duration: Duration = warmup_end.duration_since(warmup_start);
-    let warmup_size = ByteSize(byte_range_cache.get_num_bytes());
+    let warmup_size = ByteSize(split_directory.short_lived_cache_num_bytes());
     LEAF_SEARCH_SINGLE_SPLIT_WARMUP_NUM_BYTES.observe(warmup_size.as_u64() as f64);
     // The memory for the warmup data was reserved while it was downloaded. We give back what the
     // reservation holds in excess.
@@ -2555,7 +2492,7 @@ async fn leaf_search_single_split_wrapper(
         .await;
     // Explicitly drop the permit for readability.
     // This should always happen after the ephemeral search cache is dropped. The split's
-    // `CachingDirectory` holds the other reference to the warmup memory, together with the
+    // `SplitDirectory` holds the other reference to the warmup memory, together with the
     // ephemeral search cache, so the warmup memory is freed here.
     std::mem::drop(search_permit);
 
@@ -2615,9 +2552,8 @@ mod tests {
             split_footer_end: 20,
             ..Default::default()
         };
-        let error = open_split_bundle(&SearcherContext::for_test(), storage.clone(), &offsets)
-            .await
-            .unwrap_err();
+        let reader = SearcherContext::for_test().split_storage_reader(storage.clone());
+        let error = open_split_bundle(reader, &offsets).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
@@ -3381,9 +3317,48 @@ mod tests {
         }
         writer.commit().unwrap();
 
-        let byte_cache = ByteRangeCache::with_infinite_capacity();
-        let caching_dir = CachingDirectory::new(Arc::new(ram_dir), byte_cache.clone());
-        let searcher = Index::open(caching_dir)
+        use quickwit_storage::PutPayload;
+        use tantivy::Directory;
+
+        let mut hotcache_bytes = Vec::new();
+        quickwit_directories::write_hotcache(ram_dir.clone(), &mut hotcache_bytes).unwrap();
+        let metas = index.load_metas().unwrap();
+        let mut file_paths: Vec<PathBuf> = metas.list_segment_files().into_iter().collect();
+        file_paths.push(PathBuf::from("meta.json"));
+        file_paths.push(PathBuf::from(".managed.json"));
+        let mut split_builder = quickwit_storage::SplitPayloadBuilder::default();
+        for path in file_paths {
+            if let Ok(bytes) = ram_dir.atomic_read(&path) {
+                split_builder.add_payload(path.to_string_lossy().into_owned(), Box::new(bytes));
+            }
+        }
+        let split_payload = split_builder.finalize(&hotcache_bytes).unwrap();
+        let split_bytes = split_payload.read_all().await.unwrap();
+        let ram_storage = Arc::new(
+            RamStorageBuilder::default()
+                .put("split", &split_bytes)
+                .build(),
+        );
+        let (bundle, hotcache) = SplitBundle::open_from_split_bytes(
+            SplitStorageReader::for_test(ram_storage),
+            PathBuf::from("split"),
+            split_bytes,
+        )
+        .unwrap();
+
+        let warmup_memory = Arc::new(SplitWarmupMemory::new(
+            crate::warmup_memory::GlobalWarmupMemory::with_limits_and_free_callback(
+                ByteSize::mb(10),
+                ByteSize::mb(10),
+                || {},
+            )
+            .try_allocate(10_000_000)
+            .unwrap(),
+        ));
+        let split_dir =
+            SplitDirectory::open(bundle, hotcache, ShortLivedCache::Enabled(warmup_memory))
+                .unwrap();
+        let searcher = Index::open(split_dir.clone())
             .unwrap()
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -3392,7 +3367,7 @@ mod tests {
             .searcher();
         // Opening the inverted index caches its metadata (termdict footer/index).
         let _ = searcher.segment_reader(0).inverted_index(body).unwrap();
-        let initial_cached_bytes = byte_cache.get_num_bytes();
+        let initial_cached_bytes = split_dir.short_lived_cache_num_bytes();
         let predicate_cache = SearcherContext::for_test().predicate_cache.clone();
         let automaton = Automaton::Regex(None, "(?i)a.*".to_string());
 
@@ -3419,7 +3394,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(byte_cache.get_num_bytes(), initial_cached_bytes);
+        assert_eq!(
+            split_dir.short_lived_cache_num_bytes(),
+            initial_cached_bytes
+        );
 
         let combined_warmup = WarmupInfo {
             automatons_grouped_by_field: HashMap::from([(
@@ -3445,7 +3423,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(byte_cache.get_num_bytes() > initial_cached_bytes);
+        assert!(split_dir.short_lived_cache_num_bytes() > initial_cached_bytes);
     }
 
     fn nz(n: usize) -> std::num::NonZeroUsize {

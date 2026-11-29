@@ -644,25 +644,6 @@ impl CacheConfig {
         self.memory_capacity.unwrap_or_default()
     }
 
-    pub fn memory_capacity_for_virtual_cache(
-        &mut self,
-        real_memory_capacity: ByteSize,
-    ) -> ByteSize {
-        let memory_capacity = self.memory_capacity.unwrap_or(real_memory_capacity);
-        self.memory_capacity = Some(memory_capacity);
-        memory_capacity
-    }
-
-    pub fn policy(&self) -> CachePolicy {
-        self.policy.unwrap_or_default()
-    }
-
-    pub fn policy_for_virtual_cache(&mut self, real_policy: CachePolicy) -> CachePolicy {
-        let policy = self.policy.unwrap_or(real_policy);
-        self.policy = Some(policy);
-        policy
-    }
-
     fn deserialize_with_default<'de, D, const DEFAULT_MEMORY_CAPACITY: u64>(
         deserializer: D,
     ) -> Result<CacheConfig, D::Error>

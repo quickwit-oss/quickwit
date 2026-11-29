@@ -12,32 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! This crate contains all of the building pieces that make quickwit's IO possible.
+//! Custom Tantivy [`tantivy::Directory`] implementations used by Quickwit.
 //!
-//! - The `StorageDirectory` just wraps a `Storage` trait to make it compatible with tantivy's
-//!   Directory API.
-//! - The `BundleDirectory` bundles multiple files into a single file.
-//! - The `HotDirectory` wraps another directory with a static cache.
-//! - The `CachingDirectory` wraps a Directory with a dynamic cache.
-//! - The `DebugDirectory` acts as a proxy to another directory to instrument it and record all of
-//!   its IO.
+//! - [`SplitDirectory`] provides a static search-path directory over a
+//!   [`quickwit_storage::SplitBundle`], consulting the hotcache first, an optional short-lived
+//!   per-split cache second, and streaming ranges directly through the bundle.
+//! - [`BundleDirectory`] reads files bundled inside a local split file (used by indexing).
+//! - [`UnionDirectory`] merges multiple read-only directories.
+
 #![warn(missing_docs)]
 #![deny(clippy::disallowed_methods)]
 
 mod bundle_directory;
-mod caching_directory;
-mod debug_proxy_directory;
-mod hot_directory;
-mod storage_directory;
+mod byte_range_cache;
+mod coalesced_range_stream;
+mod hotcache;
+mod split_directory;
 mod union_directory;
 
-pub use self::bundle_directory::{BundleDirectory, get_hotcache_from_split, read_split_footer};
-pub use self::caching_directory::{
-    CachingDirectory, MemoryReservation, MemoryReserver, OutOfMemoryError,
+pub use self::bundle_directory::{BundleDirectory, get_hotcache_from_split};
+pub use self::hotcache::write_hotcache;
+pub use self::split_directory::{
+    MemoryReservation, MemoryReserver, OutOfMemoryError, ShortLivedCache, SplitDirectory,
 };
-pub use self::debug_proxy_directory::{DebugProxyDirectory, ReadOperation};
-pub use self::hot_directory::{HotDirectory, write_hotcache};
-pub use self::storage_directory::StorageDirectory;
 pub use self::union_directory::UnionDirectory;
 
 macro_rules! read_only_directory {
