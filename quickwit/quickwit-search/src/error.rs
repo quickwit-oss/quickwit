@@ -213,9 +213,9 @@ impl From<quickwit_directories::OutOfMemoryError> for SearchError {
 /// Maps the io error kinds used to signal a split search limit to their `SearchError`.
 ///
 /// Hidden contract: in the search path,
-/// - only the `CachingDirectory` returns `io::ErrorKind::OutOfMemory`, when the split search would
-///   go over its warmup memory limit.
-/// - only the `CountingStorage` returns `io::ErrorKind::QuotaExceeded` (through
+/// - only `SplitDirectory` returns `io::ErrorKind::OutOfMemory`, when the split search would go
+///   over its warmup memory limit.
+/// - only `SplitStorageReader` returns `io::ErrorKind::QuotaExceeded` (through
 ///   `StorageErrorKind::RequestLimitExceeded`), when the split search would go over its limit of
 ///   storage read requests.
 ///
@@ -228,7 +228,6 @@ fn search_error_from_io_error_kind(io_error: &io::Error) -> SearchError {
         _ => SearchError::Internal(format!("tantivy io error: {io_error}")),
     }
 }
-
 impl From<io::Error> for SearchError {
     fn from(io_error: io::Error) -> Self {
         search_error_from_io_error_kind(&io_error)

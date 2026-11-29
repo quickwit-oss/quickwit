@@ -154,16 +154,12 @@ impl SplitTable {
             Status::Downloading { .. } => &mut self.downloading_splits,
             Status::OnDisk { num_bytes } => {
                 self.on_disk_bytes -= num_bytes;
-                SEARCHER_SPLIT_CACHE.cache_metrics.in_cache_count.dec();
+                SEARCHER_SPLIT_CACHE.in_cache_count.dec();
                 SEARCHER_SPLIT_CACHE
-                    .cache_metrics
                     .in_cache_num_bytes
                     .dec_by(num_bytes as f64);
-                SEARCHER_SPLIT_CACHE.cache_metrics.evict_num_items.inc();
-                SEARCHER_SPLIT_CACHE
-                    .cache_metrics
-                    .evict_num_bytes
-                    .inc_by(num_bytes);
+                SEARCHER_SPLIT_CACHE.evict_num_items.inc();
+                SEARCHER_SPLIT_CACHE.evict_num_bytes.inc_by(num_bytes);
                 &mut self.on_disk_splits
             }
         };
@@ -214,9 +210,8 @@ impl SplitTable {
             }
             Status::OnDisk { num_bytes } => {
                 self.on_disk_bytes += num_bytes;
-                SEARCHER_SPLIT_CACHE.cache_metrics.in_cache_count.inc();
+                SEARCHER_SPLIT_CACHE.in_cache_count.inc();
                 SEARCHER_SPLIT_CACHE
-                    .cache_metrics
                     .in_cache_num_bytes
                     .inc_by(num_bytes as f64);
                 self.on_disk_splits.insert(split_info.split_key.clone())

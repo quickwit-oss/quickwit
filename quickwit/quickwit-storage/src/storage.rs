@@ -121,8 +121,7 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
     /// Empty ranges succeed without accessing storage.
     ///
     /// Backends can use [`default_get_slice_into`] to stream directly into the buffer without
-    /// collecting a separate payload. Wrappers must preserve their caching, retry, and accounting
-    /// behavior by forwarding this method or copying from their cached reads.
+    /// collecting a separate payload.
     async fn get_slice_into(
         &self,
         path: &Path,
@@ -130,11 +129,7 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
         buffer: &mut [u8],
     ) -> StorageResult<()>;
 
-    /// Opens a reader for a file byte range. Dropping it releases this reader, and shared
-    /// storage reads stop when their last reader is dropped.
-    ///
-    /// Cache wrappers serve hits from cache and forward misses without inserting into the cache.
-    /// Buffered reads (`get_slice`, `get_slice_into`, `get_all`) retain their caching behavior.
+    /// Opens a reader for a file byte range. Dropping it releases this reader.
     ///
     /// Might panic, return an error or an empty stream if the range is empty.
     async fn get_slice_stream(

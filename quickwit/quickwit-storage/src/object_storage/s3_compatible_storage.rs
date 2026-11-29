@@ -1280,7 +1280,7 @@ mod tests {
     use quickwit_common::uri::Uri;
 
     use super::*;
-    use crate::{DebouncedStorage, MultiPartPolicy, S3CompatibleObjectStorage};
+    use crate::{MultiPartPolicy, S3CompatibleObjectStorage};
 
     #[tokio::test]
     async fn test_md5_calc() -> std::io::Result<()> {
@@ -1460,7 +1460,7 @@ mod tests {
             .http_client(client.clone())
             .credentials_provider(credentials)
             .build();
-        let storage = DebouncedStorage::new(S3CompatibleObjectStorage {
+        let storage = S3CompatibleObjectStorage {
             s3_client: S3Client::from_conf(config),
             uri: Uri::for_test("s3://bucket/indexes"),
             bucket: "bucket".to_string(),
@@ -1470,7 +1470,7 @@ mod tests {
             disable_multi_object_delete: false,
             disable_multipart_upload: false,
             checksum_algorithm: quickwit_config::ChecksumAlgorithm::Crc32c,
-        });
+        };
 
         let pages: Vec<Vec<ObjectMetadata>> =
             storage.list(Path::new("")).try_collect().await.unwrap();

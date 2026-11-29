@@ -28,7 +28,6 @@ use reqsign_google::{
 use tracing::info;
 
 use super::OpendalStorage;
-use crate::debounced_storage::DebouncedStorage;
 use crate::storage_factory::STORAGE_CACHE_CAPACITY;
 use crate::{Storage, StorageFactory, StorageResolverError};
 
@@ -39,7 +38,7 @@ const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 /// Google cloud storage resolver.
 pub struct GoogleCloudStorageFactory {
     storage_config: GoogleCloudStorageConfig,
-    storage_cache: Mutex<LruCache<Uri, Arc<DebouncedStorage<OpendalStorage>>>>,
+    storage_cache: Mutex<LruCache<Uri, Arc<OpendalStorage>>>,
 }
 
 impl GoogleCloudStorageFactory {
@@ -64,7 +63,7 @@ impl StorageFactory for GoogleCloudStorageFactory {
             if let Some(storage) = cache.get(uri) {
                 storage.clone()
             } else {
-                let storage = Arc::new(DebouncedStorage::new(from_uri(&self.storage_config, uri)?));
+                let storage = Arc::new(from_uri(&self.storage_config, uri)?);
                 cache.put(uri.clone(), storage.clone());
                 storage
             }

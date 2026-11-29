@@ -53,7 +53,7 @@ use quickwit_search::{SearchResponseRest, single_node_search};
 use quickwit_serve::{
     BodyFormat, SearchRequestQueryString, SortBy, search_request_from_api_request,
 };
-use quickwit_storage::{BundleStorage, Storage};
+use quickwit_storage::BundleFileRanges;
 use quickwit_transport::ChannelFactory;
 use thousands::Separable;
 use tracing::debug;
@@ -755,14 +755,15 @@ async fn extract_split_cli(args: ExtractSplitArgs) -> anyhow::Result<()> {
     let index_storage = storage_resolver.resolve(index_metadata.index_uri()).await?;
     let split_file = PathBuf::from(format!("{}.split", args.split_id));
     let split_bytes = index_storage.get_all(split_file.as_path()).await?;
-    let (bundle_storage, _hotcache_bytes) =
-        BundleStorage::open_from_split_bytes(index_storage, split_file, split_bytes)?;
+    let (file_ranges, _hotcache_bytes) =
+        BundleFileRanges::open_from_split_bytes(split_bytes.clone())?;
     std::fs::create_dir_all(&args.target_dir)?;
-    for path in bundle_storage.iter_files() {
+    for (path, range) in file_ranges.files {
         let mut out_path = args.target_dir.to_owned();
-        out_path.push(path);
+        out_path.push(&path);
         println!("Copying {out_path:?}");
-        bundle_storage.copy_to_file(path, &out_path).await?;
+        let file_slice = &split_bytes.as_slice()[range.start as usize..range.end as usize];
+        std::fs::write(&out_path, file_slice)?;
     }
 
     println!("{} Split successfully extracted.", "✔".color(GREEN_COLOR));
