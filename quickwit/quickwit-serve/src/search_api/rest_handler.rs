@@ -21,7 +21,7 @@ use quickwit_proto::search::{CountHits, SortField, SortOrder};
 use quickwit_query::query_ast::query_ast_from_user_text;
 use quickwit_search::{SearchError, SearchPlanResponseRest, SearchResponseRest, SearchService};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use tracing::info;
 use warp::{Filter, Rejection};
 
@@ -154,7 +154,14 @@ pub struct SearchRequestQueryString {
     /// Query text. The query language is that of tantivy.
     pub query: String,
     #[param(value_type = Object)]
-    #[schema(value_type = Object)]
+    #[schema(
+        value_type = Object,
+        example = json!({
+            "resolution": {
+                "terms": { "field": "ResolutionWidth" }
+            }
+        })
+    )]
     /// The aggregation JSON string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggs: Option<JsonValue>,
