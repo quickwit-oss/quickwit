@@ -194,6 +194,13 @@ pub struct RamStorageFactory {
     ram_storage: Arc<dyn Storage>,
 }
 
+impl RamStorageFactory {
+    /// Creates a [`RamStorageFactory`] backed by an existing [`RamStorage`] instance.
+    pub fn from_storage(ram_storage: Arc<RamStorage>) -> Self {
+        Self { ram_storage }
+    }
+}
+
 impl Default for RamStorageFactory {
     fn default() -> Self {
         RamStorageFactory {

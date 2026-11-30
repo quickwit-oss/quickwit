@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use quickwit_common::{KillSwitch, Progress, ProtectedZoneGuard};
+use quickwit_common::clock::Clock;
+use quickwit_common::rand::RngProvider;
+use quickwit_common::{KillSwitch, Progress, ProtectedZoneGuard, RuntimeEnv};
 use quickwit_metrics::Counter;
 use tokio::sync::{oneshot, watch};
 use tracing::debug;
@@ -90,6 +92,21 @@ impl<A: Actor> ActorContext<A> {
 
     pub fn spawn_ctx(&self) -> &SpawnContext {
         &self.spawn_ctx
+    }
+
+    /// Returns the injectable [`RuntimeEnv`] (wall clock + RNG) attached to this actor's universe.
+    pub fn runtime_env(&self) -> &RuntimeEnv {
+        self.spawn_ctx.runtime_env()
+    }
+
+    /// Returns the injectable wall [`Clock`] attached to this actor's universe.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        self.spawn_ctx.runtime_env().clock()
+    }
+
+    /// Returns the injectable [`RngProvider`] attached to this actor's universe.
+    pub fn rng(&self) -> &RngProvider {
+        self.spawn_ctx.runtime_env().rng()
     }
 
     /// Sleeps for a given amount of time.
