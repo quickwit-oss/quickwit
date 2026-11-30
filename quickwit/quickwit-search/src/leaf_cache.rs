@@ -92,6 +92,14 @@ impl LeafSearchCache {
             .await
     }
 
+    /// Records a miss for a split whose lookup went through [`Self::get_async_skip_miss_metrics`]
+    /// and that won't be looked up again through [`Self::get_async`] (e.g. offloaded to Lambda).
+    pub fn record_miss(&self) {
+        if let Some(metrics) = self.lookup_metrics {
+            metrics.record_get(None);
+        }
+    }
+
     async fn get_async_inner(
         &self,
         split_info: SplitIdAndFooterOffsets,

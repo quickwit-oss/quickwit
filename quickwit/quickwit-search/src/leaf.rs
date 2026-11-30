@@ -2265,6 +2265,11 @@ pub async fn single_doc_mapping_leaf_search(
     .await;
 
     let has_offloaded_tasks = !offloaded_search_tasks.is_empty();
+    // Offloaded splits skip the second partial result cache lookup done in
+    // `leaf_search_single_split`, so their miss needs to be recorded here.
+    for _ in &offloaded_search_tasks {
+        searcher_context.leaf_search_cache.record_miss();
+    }
 
     // Offload splits to Lambda.
     let run_offloaded_search_tasks_fut = run_offloaded_search_tasks(
