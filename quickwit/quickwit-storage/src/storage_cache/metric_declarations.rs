@@ -33,7 +33,6 @@ macro_rules! declare_metrics {
             static $id: quickwit_metrics::$lazy_type = quickwit_metrics::$lazy!(
                 name: $name,
                 description: $description,
-                system: "",
                 subsystem: "",
                 $(buckets: $buckets,)?
             );
@@ -41,7 +40,9 @@ macro_rules! declare_metrics {
 
         pub(super) static DECLARATIONS: &[Declaration] = &[$($(
             Declaration {
-                name: $name,
+                feuer_name: $name,
+                #[cfg(test)]
+                quickwit_name: concat!("quickwit_", $name),
                 description: $description,
                 kind: MetricKind::$kind,
                 label_names: &[$($label),*],
