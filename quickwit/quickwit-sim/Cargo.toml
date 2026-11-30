@@ -1,0 +1,39 @@
+[package]
+name = "quickwit-sim"
+description = "Deterministic Simulation Testing (DST) harness and API contracts for Quickwit"
+version.workspace = true
+edition.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chitchat = { workspace = true }
+futures = { workspace = true }
+quickwit-cluster = { workspace = true }
+quickwit-common = { workspace = true }
+quickwit-config = { workspace = true, features = ["testsuite"] }
+quickwit-metastore = { workspace = true }
+quickwit-proto = { workspace = true }
+quickwit-storage = { workspace = true }
+quickwit-transport = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+turmoil = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+quickwit-actors = { workspace = true }
+quickwit-serve = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
