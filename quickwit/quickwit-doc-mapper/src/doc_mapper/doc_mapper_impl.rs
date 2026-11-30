@@ -14,7 +14,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use fnv::FnvHashSet;
@@ -634,13 +633,25 @@ impl DocMapper {
     ///
     /// Considering schema evolution, splits within an index can have different schema
     /// over time. So `split_schema` is the schema of the split the query is targeting.
+    /// Resolve predicate-cache nodes asynchronously before calling this method to enable caching.
     pub fn query(
         &self,
         split_schema: Schema,
         query_ast: QueryAst,
         with_validation: bool,
-        cache_context: Option<(Arc<dyn quickwit_query::query_ast::PredicateCache>, String)>,
     ) -> Result<(Box<dyn Query>, WarmupInfo), QueryParserError> {
+        let (query, warmup, _) = self.query_and_ast(split_schema, query_ast, with_validation)?;
+        Ok((query, warmup))
+    }
+
+    /// Like [`Self::query`], also returns the cache-resolved AST so prepared hitsets can be
+    /// installed after warmup. Resolve predicate-cache nodes asynchronously before calling.
+    pub fn query_and_ast(
+        &self,
+        split_schema: Schema,
+        query_ast: QueryAst,
+        with_validation: bool,
+    ) -> Result<(Box<dyn Query>, WarmupInfo, QueryAst), QueryParserError> {
         build_query(
             query_ast,
             &BuildTantivyAstContext {
@@ -649,7 +660,6 @@ impl DocMapper {
                 search_fields: &self.default_search_field_names[..],
                 with_validation,
             },
-            cache_context,
         )
     }
 
@@ -2318,7 +2328,7 @@ mod tests {
             .parse_user_query(doc_mapper.default_search_fields())
             .map_err(|err| err.to_string())?;
         let (query, _) = doc_mapper
-            .query(doc_mapper.schema(), query_ast, true, None)
+            .query(doc_mapper.schema(), query_ast, true)
             .map_err(|err| err.to_string())?;
         Ok(format!("{query:?}"))
     }
