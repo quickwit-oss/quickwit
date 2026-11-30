@@ -76,9 +76,33 @@ impl LeafSearchCache {
         split_info: SplitIdAndFooterOffsets,
         search_request: SearchRequest,
     ) -> Option<LeafSearchResponse> {
+        self.get_async_inner(split_info, search_request, true).await
+    }
+
+    /// Same as [`Self::get_async`], but only records hits in the metrics.
+    ///
+    /// This is meant for an early lookup that is followed by a second lookup through
+    /// [`Self::get_async`] on miss, so that a single miss doesn't get counted twice.
+    pub async fn get_async_skip_miss_metrics(
+        &self,
+        split_info: SplitIdAndFooterOffsets,
+        search_request: SearchRequest,
+    ) -> Option<LeafSearchResponse> {
+        self.get_async_inner(split_info, search_request, false)
+            .await
+    }
+
+    async fn get_async_inner(
+        &self,
+        split_info: SplitIdAndFooterOffsets,
+        search_request: SearchRequest,
+        record_miss: bool,
+    ) -> Option<LeafSearchResponse> {
         let key = CacheKey::from_split_meta_and_request(split_info, search_request);
         let bytes = self.cache.get(&key).await;
-        if let Some(metrics) = self.lookup_metrics {
+        if let Some(metrics) = self.lookup_metrics
+            && (record_miss || bytes.is_some())
+        {
             metrics.record_get(bytes.as_ref().map(|bytes| bytes.len()));
         }
         let encoded_result = bytes?;

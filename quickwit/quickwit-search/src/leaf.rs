@@ -2433,8 +2433,10 @@ async fn process_partial_result_cache(
         Vec::with_capacity(split_with_req.len());
     let mut cached_responses = stream::iter(split_with_req)
         .map(|(split, search_request)| async move {
+            // On miss, the split gets looked up again right before being searched, which is
+            // where the miss is recorded.
             let cached_response = leaf_search_cache
-                .get_async(split.clone(), search_request.clone())
+                .get_async_skip_miss_metrics(split.clone(), search_request.clone())
                 .await;
             ((split, search_request), cached_response)
         })
