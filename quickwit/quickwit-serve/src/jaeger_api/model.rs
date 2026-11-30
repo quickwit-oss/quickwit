@@ -87,35 +87,56 @@ impl JaegerTrace {
     }
 
     /// Processes a collection of spans, updating the `process_id` field based on the unique
-    /// `service_name` values. The function uses an accumulator (`acc`) to keep track of
-    /// processed `JaegerProcess` objects and assigns a new key to each unique `service_name` value.
+    /// combination of `service_name` and process `tags` values. The function uses an accumulator
+    /// to keep track of processed `JaegerProcess` objects and assigns a new key to each unique
+    /// (service_name, tags) pair. Two spans that share a `service_name` but carry different
+    /// process tags are considered distinct processes and receive distinct process IDs.
     /// The logic has been replicated from
     /// <https://github.com/jaegertracing/jaeger/blob/995231c42cadd70bce2bbbf02579e33f6e6329c8/model/converter/json/process_hashtable.go#L37>
-    /// TODO: use also tags to identify processes.
     fn build_process_map(spans: &mut [JaegerSpan]) -> HashMap<String, JaegerProcess> {
-        let mut service_name_to_process_id: HashMap<String, String> = HashMap::new();
+        let mut process_id_by_signature: HashMap<String, String> = HashMap::new();
         let mut process_map: HashMap<String, JaegerProcess> = HashMap::new();
         let mut process_counter: i32 = 0;
         for span in spans.iter_mut() {
             let Some(current_process) = span.process.as_mut() else {
                 continue;
             };
-            if let Some(process_id) = service_name_to_process_id.get(&current_process.service_name)
-            {
+            let signature = process_signature(current_process);
+            if let Some(process_id) = process_id_by_signature.get(&signature) {
                 span.process_id = Some(process_id.clone());
             } else {
                 process_counter += 1;
                 current_process.key = format!("p{process_counter}");
                 span.process_id = Some(current_process.key.clone());
                 process_map.insert(current_process.key.clone(), current_process.clone());
-                service_name_to_process_id.insert(
-                    current_process.service_name.clone(),
-                    current_process.key.clone(),
-                );
+                process_id_by_signature.insert(signature, current_process.key.clone());
             }
         }
         process_map
     }
+}
+
+/// Builds a stable signature for a process from its `service_name` and `tags`.
+///
+/// The upstream Jaeger converter identifies processes by the full `model.Process`
+/// (service name plus the set of tags). Tag order is irrelevant, so tags are sorted
+/// by their serialized representation before being folded into the signature. This
+/// ensures two spans with the same service name but different process tags map to
+/// different process IDs, while spans with identical (service_name, tags) share one.
+fn process_signature(process: &JaegerProcess) -> String {
+    let mut tags: Vec<String> = process
+        .tags
+        .iter()
+        .map(|tag| format!("{}:{}:{}", tag.key, tag.value_type, tag.value))
+        .collect();
+    tags.sort();
+    let mut signature = String::new();
+    signature.push_str(&process.service_name);
+    for tag in tags {
+        signature.push('\u{1f}');
+        signature.push_str(&tag);
+    }
+    signature
 }
 
 #[serde_as]
@@ -342,6 +363,49 @@ mod tests {
     use quickwit_proto::jaeger::api_v2::Log;
 
     use crate::jaeger_api::model::{JaegerSpan, build_jaeger_traces};
+
+    #[test]
+    fn test_process_id_distinguishes_service_name_and_tags() {
+        use quickwit_proto::jaeger::api_v2::{KeyValue, Process, Span};
+        let make_span = |span_id: u8, service: &str, host: &str| {
+            let mut process = Process {
+                service_name: service.to_string(),
+                tags: Vec::new(),
+            };
+            if !host.is_empty() {
+                process.tags.push(KeyValue {
+                    key: "host.name".to_string(),
+                    v_type: 0,
+                    v_str: host.to_string(),
+                    ..Default::default()
+                });
+            }
+            Span {
+                trace_id: vec![1],
+                span_id: vec![span_id],
+                operation_name: "op".to_string(),
+                process: Some(process),
+                ..Default::default()
+            }
+        };
+        // Two spans, same service, different host tags -> must be distinct processes.
+        // Two spans, same service, same host tag -> must share a process.
+        let grpc_spans = vec![
+            make_span(1, "svc-a", "host-1"),
+            make_span(2, "svc-a", "host-2"),
+            make_span(3, "svc-a", "host-1"),
+        ];
+        let jaeger_spans: Vec<JaegerSpan> = grpc_spans
+            .iter()
+            .map(|span| super::JaegerSpan::try_from(span.clone()).unwrap())
+            .collect();
+        let traces = build_jaeger_traces(jaeger_spans).unwrap();
+        let spans = &traces[0].spans;
+        let pid = |idx: usize| spans[idx].process_id.clone().unwrap();
+        assert_ne!(pid(0), pid(1), "different host tags must yield distinct process IDs");
+        assert_eq!(pid(0), pid(2), "identical (service, tags) must share a process ID");
+        assert_eq!(traces[0].processes.len(), 2, "expected exactly two distinct processes");
+    }
 
     #[test]
     fn test_convert_grpc_jaeger_spans_into_jaeger_ui_model() {
