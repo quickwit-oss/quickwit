@@ -16,15 +16,16 @@ use std::collections::BTreeMap;
 use std::iter::zip;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chitchat::{Chitchat, ChitchatId, NodeState, VersionedValue};
 use futures::Future;
 use quickwit_common::pretty::PrettyDisplay;
+use quickwit_common::rand::RngProvider;
 use quickwit_proto::cluster::{ClusterService, ClusterServiceClient, FetchClusterStateRequest};
 use quickwit_transport::ChannelFactory;
-use rand::seq::IteratorRandom;
 use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::WatchStream;
 use tracing::{info, warn};
@@ -43,6 +44,7 @@ pub(crate) async fn spawn_catchup_callback_task(
     live_nodes_rx: watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
     mut catchup_callback_rx: watch::Receiver<()>,
     channel_factory: ChannelFactory,
+    rng: RngProvider,
 ) {
     let catchup_callback_future = async move {
         let mut interval = tokio::time::interval(Duration::from_mins(1));
@@ -58,6 +60,7 @@ pub(crate) async fn spawn_catchup_callback_task(
                 chitchat,
                 live_nodes_rx.clone(),
                 |socket_addr| cluster_grpc_client(socket_addr, channel_factory.clone()),
+                &rng,
             )
             .await;
 
@@ -77,6 +80,7 @@ async fn perform_grpc_gossip_rounds<ClusterServiceClientFactory, Fut>(
     chitchat: Arc<Mutex<Chitchat>>,
     live_nodes_rx: watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
     grpc_client_factory: ClusterServiceClientFactory,
+    rng: &RngProvider,
 ) where
     ClusterServiceClientFactory: Fn(SocketAddr) -> Fut,
     Fut: Future<Output = ClusterServiceClient>,
@@ -90,7 +94,7 @@ async fn perform_grpc_gossip_rounds<ClusterServiceClientFactory, Fut>(
 
     let now = Instant::now();
     let (node_ids, grpc_advertise_addrs) =
-        select_gossip_candidates(self_chitchat_id, live_nodes_rx);
+        select_gossip_candidates(self_chitchat_id, live_nodes_rx, rng);
 
     if node_ids.is_empty() {
         info!("no peer nodes to pull the cluster state from");
@@ -193,17 +197,15 @@ async fn wait_for_gossip_candidates(
 fn select_gossip_candidates(
     self_chitchat_id: &ChitchatId,
     live_nodes_rx: watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
+    rng: &RngProvider,
 ) -> (Vec<String>, Vec<SocketAddr>) {
-    live_nodes_rx
-        .borrow()
-        .values()
-        .filter_map(|node_state| {
-            find_gossip_candidate_grpc_addr(self_chitchat_id, node_state)
-                .map(|grpc_addr| (&node_state.chitchat_id().node_id, grpc_addr))
-        })
-        .sample(&mut rand::rng(), MAX_GOSSIP_PEERS)
+    let live_nodes = live_nodes_rx.borrow();
+    let candidates = live_nodes.values().filter_map(|node_state| {
+        find_gossip_candidate_grpc_addr(self_chitchat_id, node_state)
+            .map(|grpc_addr| (node_state.chitchat_id().node_id.to_string(), grpc_addr))
+    });
+    rng.sample_iter(candidates, MAX_GOSSIP_PEERS)
         .into_iter()
-        .map(|(node_id, grpc_addr)| (node_id.to_string(), grpc_addr))
         .unzip()
 }
 
@@ -340,6 +342,7 @@ mod tests {
             chitchat.clone(),
             live_nodes_rx,
             grpc_client_factory,
+            &RngProvider::seeded(42),
         )
         .await;
 
@@ -407,6 +410,7 @@ mod tests {
             chitchat.clone(),
             live_nodes_rx,
             grpc_client_factory,
+            &RngProvider::seeded(42),
         )
         .await;
 
