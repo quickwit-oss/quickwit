@@ -21,15 +21,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use quickwit_proto::search::{CalculatedField, SearchRequest};
-use tantivy::aggregation::{JitExprValueSourceProvider, ValueSourceRegistry};
+use tantivy::aggregation::{JitExprValueSourceProvider, ValueSourceProvider, ValueSourceRegistry};
 use tantivy::jitexpr::ast::{UntypedExpr, infer_types};
 
 use crate::SearchError;
 
+struct ParsedCalculatedField {
+    provider: Arc<dyn ValueSourceProvider>,
+    /// Fast fields read by the expression, extracted once during parsing.
+    input_fields: Vec<String>,
+}
+
 /// The calculated fields of a search request, parsed and type checked.
 #[derive(Default)]
 pub(crate) struct CalculatedFields {
-    expressions: HashMap<String, UntypedExpr>,
+    fields: HashMap<String, ParsedCalculatedField>,
 }
 
 impl CalculatedFields {
@@ -39,7 +45,7 @@ impl CalculatedFields {
     }
 
     fn parse(calculated_fields: &[CalculatedField]) -> crate::Result<CalculatedFields> {
-        let mut expressions: HashMap<String, UntypedExpr> =
+        let mut fields: HashMap<String, ParsedCalculatedField> =
             HashMap::with_capacity(calculated_fields.len());
         for calculated_field in calculated_fields {
             if calculated_field.name.is_empty() {
@@ -56,14 +62,32 @@ impl CalculatedFields {
                     calculated_field.name
                 ))
             })?;
-            if let Err(type_error) = infer_types(&expression) {
-                return Err(SearchError::InvalidArgument(format!(
+            let inferred_types = infer_types(&expression).map_err(|type_error| {
+                SearchError::InvalidArgument(format!(
                     "invalid expression for calculated field `{}`: {type_error}",
                     calculated_field.name
-                )));
-            }
-            if expressions
-                .insert(calculated_field.name.clone(), expression)
+                ))
+            })?;
+            let input_fields: Vec<String> = inferred_types
+                .into_keys()
+                .map(|variable_name| variable_name.to_string())
+                .collect();
+            let provider: Arc<dyn ValueSourceProvider> = Arc::new(
+                JitExprValueSourceProvider::new(expression).map_err(|type_error| {
+                    SearchError::InvalidArgument(format!(
+                        "invalid expression for calculated field `{}`: {type_error}",
+                        calculated_field.name
+                    ))
+                })?,
+            );
+            if fields
+                .insert(
+                    calculated_field.name.clone(),
+                    ParsedCalculatedField {
+                        provider,
+                        input_fields,
+                    },
+                )
                 .is_some()
             {
                 return Err(SearchError::InvalidArgument(format!(
@@ -72,25 +96,18 @@ impl CalculatedFields {
                 )));
             }
         }
-        Ok(CalculatedFields { expressions })
+        Ok(CalculatedFields { fields })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.expressions.is_empty()
+        self.fields.is_empty()
     }
 
     /// Builds the registry through which tantivy aggregations resolve calculated fields.
     pub fn value_source_registry(&self) -> crate::Result<Arc<ValueSourceRegistry>> {
         let mut registry = ValueSourceRegistry::default();
-        for (name, expression) in &self.expressions {
-            // Cannot fail in practice: the expression was type checked in `parse`.
-            let provider =
-                JitExprValueSourceProvider::new(expression.clone()).map_err(|type_error| {
-                    SearchError::InvalidArgument(format!(
-                        "invalid expression for calculated field `{name}`: {type_error}"
-                    ))
-                })?;
-            registry.register(name, Arc::new(provider));
+        for (name, field) in &self.fields {
+            registry.register(name, Arc::clone(&field.provider));
         }
         Ok(Arc::new(registry))
     }
@@ -101,19 +118,11 @@ impl CalculatedFields {
     pub fn resolve_fast_field_names(&self, field_names: HashSet<String>) -> HashSet<String> {
         let mut fast_field_names: HashSet<String> = HashSet::with_capacity(field_names.len());
         for field_name in field_names {
-            let Some(expression) = self.expressions.get(&field_name) else {
+            let Some(field) = self.fields.get(&field_name) else {
                 fast_field_names.insert(field_name);
                 continue;
             };
-            // Cannot fail: the expression was type checked in `parse`.
-            let Ok(inferred_types) = infer_types(expression) else {
-                continue;
-            };
-            fast_field_names.extend(
-                inferred_types
-                    .into_keys()
-                    .map(|variable_name| variable_name.to_string()),
-            );
+            fast_field_names.extend(field.input_fields.iter().cloned());
         }
         fast_field_names
     }
@@ -137,9 +146,9 @@ mod tests {
             calculated_field("upper", "(UPPER service)"),
         ])
         .unwrap();
-        assert!(calculated_fields.expressions.contains_key("doubled"));
-        assert!(calculated_fields.expressions.contains_key("upper"));
-        assert!(!calculated_fields.expressions.contains_key("latency"));
+        assert!(calculated_fields.fields.contains_key("doubled"));
+        assert!(calculated_fields.fields.contains_key("upper"));
+        assert!(!calculated_fields.fields.contains_key("latency"));
         calculated_fields.value_source_registry().unwrap();
     }
 
@@ -190,5 +199,26 @@ mod tests {
         ]
         .into();
         assert_eq!(fast_field_names, expected);
+    }
+
+    #[test]
+    fn test_resolve_fast_field_names_constant_expression() {
+        let calculated_fields =
+            CalculatedFields::parse(&[calculated_field("const_num", "(ADD 1i64 2i64)")]).unwrap();
+        let field_names: HashSet<String> = ["const_num".to_string()].into();
+        assert!(
+            calculated_fields
+                .resolve_fast_field_names(field_names)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_search_request_deserializes_without_calculated_fields() {
+        // Older JSON payloads without `calculated_fields` must still deserialize.
+        let mut value = serde_json::to_value(SearchRequest::default()).unwrap();
+        value.as_object_mut().unwrap().remove("calculated_fields");
+        let deserialized: SearchRequest = serde_json::from_value(value).unwrap();
+        assert!(deserialized.calculated_fields.is_empty());
     }
 }

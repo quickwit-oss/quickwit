@@ -24,8 +24,7 @@ use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
 use quickwit_indexing::TestSandbox;
 use quickwit_proto::search::{
     CalculatedField, CountHits, LeafListTermsResponse, LeafSearchResponse, ListTermsRequest,
-    SearchRequest,
-    SortByValue, SortField, SortOrder, SortValue, TraceId,
+    SearchRequest, SortByValue, SortField, SortOrder, SortValue, TraceId,
 };
 use quickwit_query::query_ast::{
     BoolQuery, HitSet, PredicateCache, QueryAst, RangeQuery, qast_helper, qast_json_helper,
