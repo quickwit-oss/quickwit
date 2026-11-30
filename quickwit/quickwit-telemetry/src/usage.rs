@@ -34,48 +34,14 @@ pub enum ApiKind {
     UiIndexPageLoad,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IndexingSourceKind {
-    File,
-    IngestV1,
-    IngestV2,
-    Kafka,
-    Kinesis,
-    Nats,
-    #[serde(rename = "pubsub")]
-    PubSub,
-    Pulsar,
-    /// Sources for tests and the CLI, such as `vec` or `stdin`.
-    Other,
-}
-
-/// Documents indexed from one type of source since the previous report, as ranges.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct IndexingUsage {
-    pub indexed_docs: String,
-    pub indexed_bytes: String,
-    pub rejected_docs: String,
-}
-
-#[derive(Default)]
-struct SourceIndexingCounts {
-    num_indexed_docs: u64,
-    num_indexed_bytes: u64,
-    num_rejected_docs: u64,
-}
-
-/// One lock keeps snapshots from splitting a batch across reports.
 struct UsageCounts {
     num_api_requests: BTreeMap<ApiKind, u64>,
-    indexing_counts: BTreeMap<IndexingSourceKind, SourceIndexingCounts>,
 }
 
 impl UsageCounts {
     const fn new() -> Self {
         Self {
             num_api_requests: BTreeMap::new(),
-            indexing_counts: BTreeMap::new(),
         }
     }
 
@@ -83,44 +49,12 @@ impl UsageCounts {
         *self.num_api_requests.entry(api_kind).or_default() += 1;
     }
 
-    fn record_indexed_batch(
-        &mut self,
-        source_kind: IndexingSourceKind,
-        num_indexed_docs: u64,
-        num_indexed_bytes: u64,
-        num_rejected_docs: u64,
-    ) {
-        if num_indexed_docs == 0 && num_rejected_docs == 0 {
-            return;
-        }
-        let source_counts = self.indexing_counts.entry(source_kind).or_default();
-        source_counts.num_indexed_docs += num_indexed_docs;
-        source_counts.num_indexed_bytes += num_indexed_bytes;
-        source_counts.num_rejected_docs += num_rejected_docs;
-    }
-
-    fn take(
-        &mut self,
-    ) -> (
-        BTreeMap<ApiKind, String>,
-        BTreeMap<IndexingSourceKind, IndexingUsage>,
-    ) {
-        let api_usage = mem::take(&mut self.num_api_requests)
+    /// Returns the bucketed counts of the APIs that received requests, and resets the counts.
+    fn take(&mut self) -> BTreeMap<ApiKind, String> {
+        mem::take(&mut self.num_api_requests)
             .into_iter()
             .map(|(api_kind, num_requests)| (api_kind, magnitude_bucket(num_requests)))
-            .collect();
-        let indexing_usage = mem::take(&mut self.indexing_counts)
-            .into_iter()
-            .map(|(source_kind, source_counts)| {
-                let source_usage = IndexingUsage {
-                    indexed_docs: magnitude_bucket(source_counts.num_indexed_docs),
-                    indexed_bytes: magnitude_bucket(source_counts.num_indexed_bytes),
-                    rejected_docs: magnitude_bucket(source_counts.num_rejected_docs),
-                };
-                (source_kind, source_usage)
-            })
-            .collect();
-        (api_usage, indexing_usage)
+            .collect()
     }
 }
 
@@ -132,27 +66,10 @@ pub fn record_api_request(api_kind: ApiKind) {
     }
 }
 
-pub fn record_indexed_batch(
-    source_kind: IndexingSourceKind,
-    num_indexed_docs: u64,
-    num_indexed_bytes: u64,
-    num_rejected_docs: u64,
-) {
-    if crate::is_telemetry_enabled() {
-        USAGE_COUNTS.lock().unwrap().record_indexed_batch(
-            source_kind,
-            num_indexed_docs,
-            num_indexed_bytes,
-            num_rejected_docs,
-        );
-    }
-}
-
 impl TelemetryEvent {
     pub fn running() -> Self {
         TelemetryEvent::Running {
             api_usage: BTreeMap::new(),
-            indexing_usage: BTreeMap::new(),
         }
     }
 
@@ -160,23 +77,15 @@ impl TelemetryEvent {
         TelemetryEvent::EndCommand {
             return_code,
             api_usage: BTreeMap::new(),
-            indexing_usage: BTreeMap::new(),
         }
     }
 
     /// Call only after enqueueing so dropped events do not discard usage counts.
     pub(crate) fn add_usage(&mut self) {
-        if let TelemetryEvent::Running {
-            api_usage,
-            indexing_usage,
-        }
-        | TelemetryEvent::EndCommand {
-            api_usage,
-            indexing_usage,
-            ..
-        } = self
+        if let TelemetryEvent::Running { api_usage }
+        | TelemetryEvent::EndCommand { api_usage, .. } = self
         {
-            (*api_usage, *indexing_usage) = USAGE_COUNTS.lock().unwrap().take();
+            *api_usage = USAGE_COUNTS.lock().unwrap().take();
         }
     }
 }
@@ -204,10 +113,7 @@ mod tests {
         for _ in 0..12 {
             usage_counts.record_api_request(ApiKind::ElasticsearchIngest);
         }
-        usage_counts.record_indexed_batch(IndexingSourceKind::Kafka, 1_500, 2_000_000, 0);
-        usage_counts.record_indexed_batch(IndexingSourceKind::Kafka, 500, 1_000_000, 3);
-        usage_counts.record_indexed_batch(IndexingSourceKind::File, 0, 0, 0);
-        let (api_usage, indexing_usage) = usage_counts.take();
+        let api_usage = usage_counts.take();
         assert_eq!(
             api_usage,
             BTreeMap::from([
@@ -215,18 +121,7 @@ mod tests {
                 (ApiKind::NativeSearch, "1-9".to_string()),
             ])
         );
-        let expected_kafka_usage = IndexingUsage {
-            indexed_docs: "1000-9999".to_string(),
-            indexed_bytes: "1000000-9999999".to_string(),
-            rejected_docs: "1-9".to_string(),
-        };
-        assert_eq!(
-            indexing_usage,
-            BTreeMap::from([(IndexingSourceKind::Kafka, expected_kafka_usage)])
-        );
-        let (api_usage, indexing_usage) = usage_counts.take();
-        assert!(api_usage.is_empty());
-        assert!(indexing_usage.is_empty());
+        assert!(usage_counts.take().is_empty());
     }
 
     #[test]

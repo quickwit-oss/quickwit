@@ -33,7 +33,7 @@ Only `quickwit run` sends telemetry. Other CLI commands never do.
 
 Each time a node starts, it sends a request right away. After that, it sends at most one request per minute, plus one last request with the pending events when it shuts down. Each request holds up to 10 events.
 
-Delivery is best effort. A request that fails isn't retried, and the last request is cancelled if it takes more than one second. The events in a lost request are lost with it, including the one-time `install` event, along with the request and document counts described below. The statistics are therefore estimates, not complete totals.
+Delivery is best effort. A request that fails isn't retried, and the last request is cancelled if it takes more than one second. The events in a lost request are lost with it, including the one-time `install` event, along with the request counts described below. The statistics are therefore estimates, not complete totals.
 
 Events, each with the time it happened, in seconds since the Unix epoch:
 
@@ -66,8 +66,6 @@ Each request also includes:
 
 `running` and `end_command` events also include how many requests each API received since the previous report, as ranges such as `10-99`: search and bulk ingestion on the Elasticsearch-compatible API, other Elasticsearch-compatible requests, search and ingestion on the native API, OTLP logs, OTLP traces, and Jaeger. Searches from the Quickwit UI count as native searches. They also include how many times the node served the Quickwit UI page, in the same ranges. Browsers request it when someone opens or reloads the UI, and so does any other client that requests a UI URL, such as an uptime check.
 
-They also include, for each type of source that sent documents to the node's indexing pipelines since the previous report, how many documents were indexed, their size in bytes, and how many the pipelines rejected, in the same ranges. The source types are file, ingest API v1, ingest API v2, Kafka, Kinesis, NATS, Google Cloud Pub/Sub, Pulsar, and other for the sources used in tests and by the CLI.
-
 Quickwit never sends index, source or field names, documents, queries, configuration values or credentials.
 
 ## Where the data goes
@@ -83,7 +81,7 @@ For nodes running in the cloud, the country and city are usually those of the da
 
 To send the data somewhere else instead, for example to a local HTTP server to see exactly what is sent, set `TELEMETRY_INGEST_API` to a URL before starting Quickwit. Nothing then goes to `telemetry.quickwit.io`, and the relay is bypassed: the receiver gets the requests as Quickwit sends them, unencrypted with an `http://` URL. This does not turn telemetry off, but a value that is not an `http://` or `https://` URL does, with a warning.
 
-Releases 0.6.0 to 0.8.x send an older version of this data to the same address: the `run_command`, `end_command` and `running` events without the API and indexing counts, and a `ui_index_page_load` event each time the node serves the Quickwit UI page, each event with its time, plus the version, services, OS, architecture, Kubernetes flag, session ID, host hash, number of dropped events, and the metastore, OTLP and Jaeger features. Their AWS Lambda indexer and searcher send `run_command` with only the `aws_lambda` feature.
+Releases 0.6.0 to 0.8.x send an older version of this data to the same address: the `run_command`, `end_command` and `running` events without the API counts, and a `ui_index_page_load` event each time the node serves the Quickwit UI page, each event with its time, plus the version, services, OS, architecture, Kubernetes flag, session ID, host hash, number of dropped events, and the metastore, OTLP and Jaeger features. Their AWS Lambda indexer and searcher send `run_command` with only the `aws_lambda` feature.
 
 Releases before 0.6.0 also send data to the same address, from every CLI command: an event when a command ends, with its exit code, and an event when an index is created, ingested into, deleted or garbage collected, or when services start, with their names (in 0.1.x, with whether peer addresses were given). Each event has its time, and each request includes the number of dropped events, the version, OS, architecture, Kubernetes flag, session ID and host hash.
 
