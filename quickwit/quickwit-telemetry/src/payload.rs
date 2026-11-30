@@ -173,8 +173,6 @@ impl Default for ClientInfo {
 
 #[cfg(test)]
 mod tests {
-    use serde_json;
-
     use super::*;
 
     #[test]
