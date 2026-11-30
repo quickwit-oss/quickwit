@@ -36,6 +36,10 @@ pub struct SpawnContext {
     pub(crate) scheduler_client: SchedulerClient,
     pub(crate) kill_switch: KillSwitch,
     pub(crate) registry: ActorRegistry,
+    /// Optional explicit Tokio runtime handle overriding `Actor::runtime_handle()` for every
+    /// actor spawned in this context (and its children). Used in DST (for example `turmoil`) so
+    /// all actors of a simulated host execute inside that host's single-threaded runtime.
+    pub(crate) runtime_handle_override: Option<tokio::runtime::Handle>,
 }
 
 impl SpawnContext {
@@ -44,6 +48,19 @@ impl SpawnContext {
             scheduler_client,
             kill_switch: Default::default(),
             registry: ActorRegistry::default(),
+            runtime_handle_override: None,
+        }
+    }
+
+    pub fn with_runtime_handle(
+        scheduler_client: SchedulerClient,
+        runtime_handle: tokio::runtime::Handle,
+    ) -> Self {
+        SpawnContext {
+            scheduler_client,
+            kill_switch: Default::default(),
+            registry: ActorRegistry::default(),
+            runtime_handle_override: Some(runtime_handle),
         }
     }
 
@@ -68,6 +85,7 @@ impl SpawnContext {
             scheduler_client: self.scheduler_client.clone(),
             kill_switch: self.kill_switch.child(),
             registry: self.registry.clone(),
+            runtime_handle_override: self.runtime_handle_override.clone(),
         }
     }
 
@@ -168,7 +186,11 @@ impl<A: Actor> SpawnBuilder<A> {
     pub fn spawn(self, actor: A) -> (Mailbox<A>, ActorHandle<A>) {
         // We prevent fast forward of the scheduler during  initialization.
         let no_advance_time_guard = self.spawn_ctx.scheduler_client.no_advance_time_guard();
-        let runtime_handle = actor.runtime_handle();
+        let runtime_handle = self
+            .spawn_ctx
+            .runtime_handle_override
+            .clone()
+            .unwrap_or_else(|| actor.runtime_handle());
         let task_label = actor.task_metrics_label();
         let monitor = task_monitor(task_label, &runtime_handle);
         let (ctx, inbox, state_rx) = self.create_actor_context_and_inbox(&actor);

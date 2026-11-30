@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chitchat::ChitchatEnvelope;
-pub use chitchat::transport::ChannelTransport as ChitchatTransport;
+pub use chitchat::transport::{
+    ChannelTransport as ChitchatTransport, Transport as GossipTransport,
+};
 use chitchat::transport::{RecvOutcome, SendOutcome, Socket, Transport, UdpSocket};
 pub use chitchat::{FailureDetectorConfig, KeyChangeEvent, ListenerHandle};
 pub use grpc_service::cluster_grpc_server;
@@ -112,7 +114,23 @@ impl Transport for CountingUdpTransport {
     }
 }
 
+/// Returns the default production UDP Chitchat transport with Prometheus byte/message counters.
+pub fn default_gossip_transport() -> Box<dyn GossipTransport> {
+    Box::new(CountingUdpTransport)
+}
+
 pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<Cluster> {
+    let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
+    start_cluster_service_with_transport(node_config, &CountingUdpTransport, channel_factory).await
+}
+
+/// Starts the cluster gossip service with an injected Chitchat [`Transport`] and gRPC
+/// [`ChannelFactory`] (used by Deterministic Simulation Testing).
+pub async fn start_cluster_service_with_transport(
+    node_config: &NodeConfig,
+    transport: &dyn Transport,
+    channel_factory: ChannelFactory,
+) -> anyhow::Result<Cluster> {
     let cluster_id = node_config.cluster_id.clone();
     let gossip_listen_addr = node_config.gossip_listen_addr;
     let peer_seed_addrs = node_config.peer_seed_addrs().await?;
@@ -143,7 +161,6 @@ pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<C
         dead_node_grace_period: Duration::from_mins(15),
         ..Default::default()
     };
-    let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
     let cluster = Cluster::join(
         cluster_id,
         node_config.extra_cluster_ids.iter().cloned().collect(),
@@ -153,7 +170,7 @@ pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<C
         node_config.gossip_interval,
         node_config.gossip_protocol_version,
         failure_detector_config,
-        &CountingUdpTransport,
+        transport,
         channel_factory,
     )
     .await?;

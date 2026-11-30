@@ -47,6 +47,18 @@ impl Universe {
         }
     }
 
+    /// Creates a new universe whose actors all execute on `runtime_handle` instead of the
+    /// process-global `quickwit_common::runtimes` pool.
+    ///
+    /// Useful for Deterministic Simulation Testing (for example `turmoil`), where each simulated
+    /// node runs on its own single-threaded Tokio runtime.
+    pub fn with_runtime_handle(runtime_handle: tokio::runtime::Handle) -> Universe {
+        let scheduler_client = start_scheduler();
+        Universe {
+            spawn_ctx: SpawnContext::with_runtime_handle(scheduler_client, runtime_handle),
+        }
+    }
+
     /// Creates a universe were time is accelerated.
     ///
     /// Time is accelerated in a way to exhibit a behavior as close as possible

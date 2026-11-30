@@ -36,7 +36,9 @@ pub use debouncer::AsyncDebouncer;
 pub(crate) use debouncer::DebouncedStorage;
 
 pub use self::payload::PutPayload;
-pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
+pub use self::storage::{
+    ListObjectsStream, ObjectMetadata, SendableAsync, Storage, default_get_slice_into,
+};
 
 mod bundle_storage;
 mod error;
@@ -85,7 +87,7 @@ pub use self::object_storage::{
 pub use self::opendal_storage::GoogleCloudStorageFactory;
 #[cfg(all(feature = "gcs", feature = "integration-testsuite"))]
 pub use self::opendal_storage::test_config_helpers;
-pub use self::ram_storage::{RamStorage, RamStorageBuilder};
+pub use self::ram_storage::{RamStorage, RamStorageBuilder, RamStorageFactory};
 pub use self::split::{SplitPayload, SplitPayloadBuilder};
 #[cfg(any(test, feature = "testsuite"))]
 pub use self::storage::MockStorage;
