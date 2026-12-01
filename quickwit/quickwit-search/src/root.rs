@@ -808,8 +808,8 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
             .leaf_num_calls_including_retries
             .load(Ordering::Relaxed),
         num_failed_splits = progress.num_failed_splits,
-        sum_leaf_response_bytes = progress.sum_leaf_response_bytes,
-        max_leaf_response_bytes = progress.max_leaf_response_bytes,
+        leaf_response_bytes_sum = progress.leaf_response_bytes_sum,
+        leaf_response_bytes_max = progress.leaf_response_bytes_max,
         leaf_wall_times_microsecs_avg,
         leaf_wall_times_microsecs_second_slowest,
         wleaf_wall_time_microsecs = leaf_worst.map(|lw| lw.wall_time_microsecs),
@@ -912,8 +912,8 @@ pub(crate) struct RootSearchProgress {
     num_successful_splits: u64,
     num_failed_splits: u64,
     // Protobuf encoded sizes of observed leaf responses
-    sum_leaf_response_bytes: u64,
-    max_leaf_response_bytes: u64,
+    leaf_response_bytes_sum: u64,
+    leaf_response_bytes_max: u64,
 }
 
 impl RootSearchProgress {
@@ -937,8 +937,8 @@ impl RootSearchProgress {
             // Track bytes here, not in record_response, which also receives synthetic
             // metadata-count responses.
             let response_bytes = response.encoded_len() as u64;
-            self.sum_leaf_response_bytes += response_bytes;
-            self.max_leaf_response_bytes = self.max_leaf_response_bytes.max(response_bytes);
+            self.leaf_response_bytes_sum += response_bytes;
+            self.leaf_response_bytes_max = self.leaf_response_bytes_max.max(response_bytes);
             self.record_response(&response);
             completed.push(response);
         }
@@ -2199,8 +2199,8 @@ mod tests {
                 drop(search);
             }
             assert_eq!(progress.num_successful_splits, 3);
-            assert_eq!(progress.sum_leaf_response_bytes, response_bytes);
-            assert_eq!(progress.max_leaf_response_bytes, response_bytes);
+            assert_eq!(progress.leaf_response_bytes_sum, response_bytes);
+            assert_eq!(progress.leaf_response_bytes_max, response_bytes);
             let stats = progress.resource_stats().unwrap();
             assert_eq!(stats.leaf_wall_times_microsecs, vec![41]);
             assert_eq!(stats.leaf_resources_sum.unwrap().localexec_num_docs, 17);
@@ -2235,8 +2235,8 @@ mod tests {
             .collect_responses(futures::stream::iter(responses.into_iter().map(Ok)))
             .await
             .unwrap();
-        assert_eq!(progress.sum_leaf_response_bytes, total_bytes);
-        assert_eq!(progress.max_leaf_response_bytes, max_bytes);
+        assert_eq!(progress.leaf_response_bytes_sum, total_bytes);
+        assert_eq!(progress.leaf_response_bytes_max, max_bytes);
     }
 
     #[track_caller]
