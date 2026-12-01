@@ -36,6 +36,7 @@ members = [
   "quickwit-rest-client",
   "quickwit-search",
   "quickwit-serve",
+  "quickwit-sim",
   "quickwit-storage",
   "quickwit-telemetry-exporters",
   "quickwit-transport",
@@ -290,6 +291,7 @@ tracing-subscriber = { version = "0.3", features = [
   "time",
 ] }
 ttl_cache = "0.5"
+turmoil = "0.7"
 typetag = "0.2"
 ulid = "3.0"
 ureq = "3"
