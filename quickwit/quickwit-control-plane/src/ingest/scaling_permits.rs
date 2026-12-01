@@ -26,18 +26,6 @@ struct ScalingRateLimiters {
     scaling_down: RateLimiter,
 }
 
-impl ScalingRateLimiters {
-    fn new(
-        scaling_up_rate_limiter_settings: RateLimiterSettings,
-        scaling_down_rate_limiter_settings: RateLimiterSettings,
-    ) -> Self {
-        Self {
-            scaling_up: RateLimiter::from_settings(scaling_up_rate_limiter_settings),
-            scaling_down: RateLimiter::from_settings(scaling_down_rate_limiter_settings),
-        }
-    }
-}
-
 /// Rate limits the scale up and scale down operations of each source. Each direction allows a
 /// burst of operations back to back, then one operation per interval.
 pub(crate) struct ScalingPermits {
@@ -96,11 +84,9 @@ impl ScalingPermits {
         // unique, so worst case they sit in memory unused until the next control plane restart.
         self.scaling_rate_limiters
             .entry(source_uid.clone())
-            .or_insert_with(|| {
-                ScalingRateLimiters::new(
-                    self.scaling_up_rate_limiter_settings,
-                    self.scaling_down_rate_limiter_settings,
-                )
+            .or_insert_with(|| ScalingRateLimiters {
+                scaling_up: RateLimiter::from_settings(self.scaling_up_rate_limiter_settings),
+                scaling_down: RateLimiter::from_settings(self.scaling_down_rate_limiter_settings),
             })
     }
 }

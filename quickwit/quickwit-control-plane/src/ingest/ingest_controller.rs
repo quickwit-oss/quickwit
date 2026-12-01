@@ -1090,13 +1090,21 @@ impl IngestController {
         if shard_stats.num_open_shards <= min_shards.get() {
             return Ok(());
         }
+        // Attempting to close shards past min_shards should not be possible (the previous step
+        // should guarantee this).
+        let new_num_open_shards = shard_stats
+            .num_open_shards
+            .saturating_sub(num_shards_to_close);
+        assert!(
+            new_num_open_shards >= min_shards.get(),
+            "scaling down below min_shards"
+        );
         if !self
             .scaling_permits
             .acquire(&source_uid, ScalingMode::Down(num_shards_to_close))
         {
             return Ok(());
         }
-        let new_num_open_shards = shard_stats.num_open_shards - num_shards_to_close;
 
         info!(
             index_id=%source_uid.index_uid.index_id,
@@ -1563,12 +1571,12 @@ pub(crate) struct RebalanceShardsCallback {
     pub rebalance_permit: OwnedSemaphorePermit,
 }
 
-/// Finds up to `num_shards` open shards for this source, picking each one at random from the
-/// ingester with the highest number of remaining open shards so closures spread across ingesters.
+/// Finds up to `num_shards_to_close` open shards of the source, taking each at random from the
+/// ingester with the most remaining open shards so closures spread across ingesters.
 fn find_scale_down_candidates(
     source_uid: &SourceUid,
     model: &ControlPlaneModel,
-    num_shards: usize,
+    num_shards_to_close: usize,
 ) -> Vec<Shard> {
     let mut shard_entries_by_ingester_id: HashMap<NodeId, Vec<&ShardEntry>> = HashMap::new();
     let mut rng = rng();
@@ -1588,13 +1596,13 @@ fn find_scale_down_candidates(
         shard_entries.shuffle(&mut rng);
     }
     let num_open_shards: usize = shard_entries_by_ingester_id.values().map(Vec::len).sum();
-    let num_candidates = num_shards.min(num_open_shards);
-    let mut scale_down_candidates = Vec::with_capacity(num_candidates);
+    let num_scale_down_candidates = num_shards_to_close.min(num_open_shards);
+    let mut scale_down_candidates = Vec::with_capacity(num_scale_down_candidates);
 
-    for _ in 0..num_candidates {
+    for _ in 0..num_scale_down_candidates {
         let shard_entries = shard_entries_by_ingester_id
             .values_mut()
-            // We use a random number to break ties... The HashMap is randomly seeded so this is
+            // We use a random number to break ties... The HashMap is randomly seeded so this
             // should not make much difference, but we might want to be as explicit as possible.
             .max_by_key(|shard_entries| (shard_entries.len(), rng.next_u32()))
             .expect("there should be at least one ingester with open shards");

@@ -961,6 +961,7 @@ pub struct IngestApiConfig {
     #[doc(hidden)]
     pub shard_scale_down_burst: NonZeroU64,
     /// (hidden) Maximum number of shards closed by a single scale down operation
+    #[doc(hidden)]
     pub shard_scale_down_step: NonZeroUsize,
     #[serde(default)]
     pub grpc_compression_algorithm: Option<CompressionAlgorithm>,
