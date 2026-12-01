@@ -462,7 +462,7 @@ mod tests {
             .snapshot()
             .into_vec()
             .into_iter()
-            .filter(|(key, _, _, _)| key.key().name() == "feuer_memory_capacity_bytes")
+            .filter(|(key, _, _, _)| key.key().name() == "quickwit_feuer_memory_capacity_bytes")
             .filter_map(|(key, _, _, value)| {
                 let Some(cache_label) = key.key().labels().find(|label| label.key() == "cache")
                 else {

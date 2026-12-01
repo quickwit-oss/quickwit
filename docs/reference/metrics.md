@@ -26,42 +26,42 @@ Quickwit exposes metrics for several cache components, including `fastfields`, `
 the cache is using memory only because disk initialization failed. A value of `0`
 means no fallback occurred. Disabled caches do not emit this metric.
 
-The `feuer_*` metrics use a `cache` label to identify the instance: `storage`, `partial_request`, `predicate`, or `list_fields`. The table lists all metric families. Labels shown are additional to `cache`; disk metrics depend on the platform and enabled tiers.
+The `quickwit_feuer_*` metrics use a `cache` label to identify the instance: `storage`, `partial_request`, `predicate`, or `list_fields`. The table lists all metric families. Labels shown are additional to `cache`; disk metrics depend on the platform and enabled tiers.
 
 | Metric | Type | Additional labels and values | Description |
 | --- | --- | --- | --- |
-| `feuer_lookup_total` | counter | `outcome`: `memory_hit`, `disk_hit`, `callback`, `callback_error`, `miss` | Completed lookups. Lookup-only misses use `miss`. |
-| `feuer_lookup_bytes_total` | counter | `source`: `memory`, `disk`, `callback` | Payload bytes returned by successful lookups. |
-| `feuer_lookup_duration_seconds` | histogram | `outcome`: `disk_hit`, `callback`; `size_range`: `lt_100kib`, `lt_1mib`, `lt_10mib`, `lt_32mib`, `gte_32mib` | Successful lookup duration after a memory miss, including callback work. Payload-size ranges are mutually exclusive. |
-| `feuer_admission_filter_total` | counter | `tier`: `memory`, `disk`; `outcome`: `accepted`, `rejected` | Completed caller-supplied admission filter decisions. |
-| `feuer_memory_operations_total` | counter | `operation`: `insert`, `redundant`, `remove` | Internal memory-tier operations. |
-| `feuer_memory_eviction_triggering_insertions_total` | counter | — | Insertion attempts that evicted at least one entry under capacity pressure. |
-| `feuer_memory_used_bytes` | gauge | — | Cached allocation charges plus idle allocation capacity. |
-| `feuer_memory_capacity_bytes` | gauge | — | Configured memory capacity. |
-| `feuer_memory_entries` | gauge | — | Cached objects in memory. |
-| `feuer_io_buffer_pool_bytes` | gauge | `bucket`: `32 KiB`, `256 KiB`, `512 KiB`, `1 MiB`, `2 MiB`, `4 MiB`, `8 MiB`, `16 MiB`, `32 MiB`, `64 MiB`, `>64 MiB`; `status`: `idle`, `used` | Allocation bytes by size and status. |
-| `feuer_disk_lookup_total` | counter | `outcome`: `hit`, `absent`, `io_error`, `checksum_failed`, `fallthrough` | Disk-tier lookups, including buffered entries. Errors become misses. |
-| `feuer_disk_lookup_duration_seconds` | histogram | — | Successful disk-tier hit duration, including buffered copies or verified reads. |
-| `feuer_disk_chunks` | gauge | `state`: `free`, `allocated` | 1-MiB chunks. Allocated chunks include payloads, metadata, and unfinished writes. |
-| `feuer_disk_payload_bytes` | gauge | — | Indexed payload bytes, excluding metadata and padding. |
-| `feuer_disk_entries` | gauge | — | Indexed disk entries. |
-| `feuer_disk_recovered_chunks` | gauge | — | Allocated chunks restored by recovery and still reserved. |
-| `feuer_disk_eviction_triggering_insertions_total` | counter | — | Insertion attempts that evicted at least one entry under capacity pressure. |
-| `feuer_disk_batch_bytes_total` | counter | `kind`: `payload`, `chunk` | Payload and payload-chunk bytes in successfully written regions before publication. |
-| `feuer_disk_io_total` | counter | `operation`: `read`, `write`; `outcome`: `success`, `error` | Completed data-file operations. |
-| `feuer_disk_io_bytes_total` | counter | `operation`: `read`, `write` | Bytes completed by data-file operations. |
-| `feuer_disk_io_duration_seconds` | histogram | `operation`: `read`, `write`; `outcome`: `success` | Successful data-file operation duration. |
-| `feuer_disk_read_size_bytes` | histogram | — | Requested bytes per successful data-file read, excluding alignment padding. |
-| `feuer_disk_read_queue_waiters` | gauge | — | Read-piece requests waiting for I/O channel capacity. |
-| `feuer_disk_read_queue_wait_duration_seconds` | histogram | — | Channel-capacity waits ending in admission, cancellation, or queue closure. |
-| `feuer_disk_write_queue_total` | counter | `outcome`: `queued`, `queue_full`, `queue_closed`, `canceled`, `already_covered`, `redundant` | Write-queue admissions, rejections, and pre-write discards. |
-| `feuer_disk_write_queued_entries` | gauge | — | Entries waiting to start disk writes. |
-| `feuer_disk_write_pending_bytes` | gauge | — | Logical payload bytes queued, prepared, or being written. |
-| `feuer_disk_write_queue_duration_seconds` | histogram | — | Time from queue admission to dequeue. |
-| `feuer_disk_write_entries_total` | counter | `outcome`: `published`, `already_covered`, `no_capacity`, `failed`, `canceled` | Terminal outcomes of entries handled by the disk writer. |
-| `feuer_disk_written_entries_total` | counter | — | Entries in successfully written payload regions, whether published or discarded. |
+| `quickwit_feuer_lookup_total` | counter | `outcome`: `memory_hit`, `disk_hit`, `callback`, `callback_error`, `miss` | Completed lookups. Lookup-only misses use `miss`. |
+| `quickwit_feuer_lookup_bytes_total` | counter | `source`: `memory`, `disk`, `callback` | Payload bytes returned by successful lookups. |
+| `quickwit_feuer_lookup_duration_seconds` | histogram | `outcome`: `disk_hit`, `callback`; `size_range`: `lt_100kib`, `lt_1mib`, `lt_10mib`, `lt_32mib`, `gte_32mib` | Successful lookup duration after a memory miss, including callback work. Payload-size ranges are mutually exclusive. |
+| `quickwit_feuer_admission_filter_total` | counter | `tier`: `memory`, `disk`; `outcome`: `accepted`, `rejected` | Completed caller-supplied admission filter decisions. |
+| `quickwit_feuer_memory_operations_total` | counter | `operation`: `insert`, `redundant`, `remove` | Internal memory-tier operations. |
+| `quickwit_feuer_memory_eviction_triggering_insertions_total` | counter | — | Insertion attempts that evicted at least one entry under capacity pressure. |
+| `quickwit_feuer_memory_used_bytes` | gauge | — | Cached allocation charges plus idle allocation capacity. |
+| `quickwit_feuer_memory_capacity_bytes` | gauge | — | Configured memory capacity. |
+| `quickwit_feuer_memory_entries` | gauge | — | Cached objects in memory. |
+| `quickwit_feuer_io_buffer_pool_bytes` | gauge | `bucket`: `32 KiB`, `256 KiB`, `512 KiB`, `1 MiB`, `2 MiB`, `4 MiB`, `8 MiB`, `16 MiB`, `32 MiB`, `64 MiB`, `>64 MiB`; `status`: `idle`, `used` | Allocation bytes by size and status. |
+| `quickwit_feuer_disk_lookup_total` | counter | `outcome`: `hit`, `absent`, `io_error`, `checksum_failed`, `fallthrough` | Disk-tier lookups, including buffered entries. Errors become misses. |
+| `quickwit_feuer_disk_lookup_duration_seconds` | histogram | — | Successful disk-tier hit duration, including buffered copies or verified reads. |
+| `quickwit_feuer_disk_chunks` | gauge | `state`: `free`, `allocated` | 1-MiB chunks. Allocated chunks include payloads, metadata, and unfinished writes. |
+| `quickwit_feuer_disk_payload_bytes` | gauge | — | Indexed payload bytes, excluding metadata and padding. |
+| `quickwit_feuer_disk_entries` | gauge | — | Indexed disk entries. |
+| `quickwit_feuer_disk_recovered_chunks` | gauge | — | Allocated chunks restored by recovery and still reserved. |
+| `quickwit_feuer_disk_eviction_triggering_insertions_total` | counter | — | Insertion attempts that evicted at least one entry under capacity pressure. |
+| `quickwit_feuer_disk_batch_bytes_total` | counter | `kind`: `payload`, `chunk` | Payload and payload-chunk bytes in successfully written regions before publication. |
+| `quickwit_feuer_disk_io_total` | counter | `operation`: `read`, `write`; `outcome`: `success`, `error` | Completed data-file operations. |
+| `quickwit_feuer_disk_io_bytes_total` | counter | `operation`: `read`, `write` | Bytes completed by data-file operations. |
+| `quickwit_feuer_disk_io_duration_seconds` | histogram | `operation`: `read`, `write`; `outcome`: `success` | Successful data-file operation duration. |
+| `quickwit_feuer_disk_read_size_bytes` | histogram | — | Requested bytes per successful data-file read, excluding alignment padding. |
+| `quickwit_feuer_disk_read_queue_waiters` | gauge | — | Read-piece requests waiting for I/O channel capacity. |
+| `quickwit_feuer_disk_read_queue_wait_duration_seconds` | histogram | — | Channel-capacity waits ending in admission, cancellation, or queue closure. |
+| `quickwit_feuer_disk_write_queue_total` | counter | `outcome`: `queued`, `queue_full`, `queue_closed`, `canceled`, `already_covered`, `redundant` | Write-queue admissions, rejections, and pre-write discards. |
+| `quickwit_feuer_disk_write_queued_entries` | gauge | — | Entries waiting to start disk writes. |
+| `quickwit_feuer_disk_write_pending_bytes` | gauge | — | Logical payload bytes queued, prepared, or being written. |
+| `quickwit_feuer_disk_write_queue_duration_seconds` | histogram | — | Time from queue admission to dequeue. |
+| `quickwit_feuer_disk_write_entries_total` | counter | `outcome`: `published`, `already_covered`, `no_capacity`, `failed`, `canceled` | Terminal outcomes of entries handled by the disk writer. |
+| `quickwit_feuer_disk_written_entries_total` | counter | — | Entries in successfully written payload regions, whether published or discarded. |
 
-Concurrent lookups for the same exact key can share one fetch, so `feuer_lookup_total{outcome="callback"}` counts completed callers. Use object-storage GET counters to measure remote requests. The eviction counters count insertion attempts that trigger eviction, rather than the number of evicted entries.
+Concurrent lookups for the same exact key can share one fetch, so `quickwit_feuer_lookup_total{outcome="callback"}` counts completed callers. Use object-storage GET counters to measure remote requests. The eviction counters count insertion attempts that trigger eviction, rather than the number of evicted entries.
 
 See [Feuer's metric inventory](https://github.com/PSeitz/feuer/blob/main/metrics.md) for further interpretation and query examples.
 
