@@ -35,7 +35,7 @@ use tantivy::fastfield::Column;
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
 
-use crate::calculated_fields::CalculatedFields;
+use crate::calculated_fields::parse_calculated_fields;
 use crate::find_trace_ids_collector::{FindTraceIdsCollector, FindTraceIdsSegmentCollector, Span};
 use crate::top_k_collector::{QuickwitSegmentTopKCollector, specialized_top_k_segment_collector};
 use crate::{GlobalDocAddress, add_leaf_stats, merge_leaf_stats_it};
@@ -718,9 +718,6 @@ pub(crate) struct QuickwitCollector {
     pub sort_by: SortByPair,
     pub aggregation: Option<QuickwitAggregations>,
     pub agg_context_params: AggContextParams,
-    /// Calculated fields the aggregations can refer to. Their value sources are registered in
-    /// `agg_context_params`.
-    calculated_fields: Arc<CalculatedFields>,
     search_after: Option<PartialHit>,
 }
 
@@ -747,7 +744,8 @@ impl QuickwitCollector {
             // Calculated fields are not columns: we need the fast fields their expressions read.
             let agg_field_names = aggregations.fast_field_names();
             fast_field_names.extend(
-                self.calculated_fields
+                self.agg_context_params
+                    .value_sources
                     .resolve_fast_field_names(agg_field_names),
             );
         }
@@ -1052,10 +1050,11 @@ pub(crate) fn make_collector_for_split(
         Some(aggregation) => Some(serde_json::from_str(aggregation)?),
         None => None,
     };
-    let calculated_fields = CalculatedFields::parse(&search_request.calculated_fields)?;
-    let agg_context_params = match calculated_fields.value_source_registry() {
-        Some(registry) => agg_context_params.with_value_sources(registry),
-        None => agg_context_params,
+    let value_sources = parse_calculated_fields(&search_request.calculated_fields)?;
+    let agg_context_params = if value_sources.is_empty() {
+        agg_context_params
+    } else {
+        agg_context_params.with_value_sources(Arc::new(value_sources))
     };
     let sort_by = sort_by_from_request(search_request);
     Ok(QuickwitCollector {
@@ -1065,7 +1064,6 @@ pub(crate) fn make_collector_for_split(
         sort_by,
         aggregation,
         agg_context_params,
-        calculated_fields: Arc::new(calculated_fields),
         search_after: search_request.search_after.clone(),
     })
 }
@@ -1091,8 +1089,6 @@ pub(crate) fn make_merge_collector(
         sort_by,
         aggregation,
         agg_context_params,
-        // Merging intermediate results does not read any columns.
-        calculated_fields: Arc::new(CalculatedFields::new()),
         search_after: search_request.search_after.clone(),
     })
 }
