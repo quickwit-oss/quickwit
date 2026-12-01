@@ -27,6 +27,8 @@ use tantivy::jitexpr::ast::{UntypedExpr, infer_types};
 
 use crate::SearchError;
 
+type CalculatedFieldName = String;
+
 struct ParsedCalculatedField {
     provider: Arc<dyn ValueSourceProvider>,
     /// Fast fields read by the expression.
@@ -35,7 +37,7 @@ struct ParsedCalculatedField {
 
 /// The calculated fields of a search request, parsed and type-checked.
 pub(crate) struct CalculatedFields {
-    fields: HashMap<String, ParsedCalculatedField>,
+    fields: HashMap<CalculatedFieldName, ParsedCalculatedField>,
 }
 
 impl CalculatedFields {
@@ -47,7 +49,7 @@ impl CalculatedFields {
 
     /// Parses and type-checks `calculated_fields`.
     pub fn parse(calculated_fields: &[CalculatedField]) -> crate::Result<CalculatedFields> {
-        let mut fields: HashMap<String, ParsedCalculatedField> =
+        let mut fields: HashMap<CalculatedFieldName, ParsedCalculatedField> =
             HashMap::with_capacity(calculated_fields.len());
         for calculated_field in calculated_fields {
             if calculated_field.name.is_empty() {
