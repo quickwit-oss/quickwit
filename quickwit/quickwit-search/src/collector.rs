@@ -610,27 +610,12 @@ pub enum QuickwitAggregations {
 }
 
 impl QuickwitAggregations {
-    /// Returns the list of fast fields that should be loaded for the aggregation.
-    pub fn fast_field_names(&self) -> HashSet<String> {
-        match self {
-            QuickwitAggregations::FindTraceIdsAggregation(collector) => {
-                collector.fast_field_names()
-            }
-            QuickwitAggregations::TantivyAggregations(aggregations) => {
-                get_fast_field_names(aggregations)
-            }
-        }
-    }
-
-    /// Returns the physical fast fields required by this aggregation.
+    /// Returns the physical fast fields that should be loaded for the aggregation.
     ///
     /// Calculated fields are resolved only for `TantivyAggregations`, because
     /// `FindTraceIdsAggregation` reads its trace-ID and timestamp columns directly and
     /// never consults `value_sources`.
-    pub(crate) fn resolved_fast_field_names(
-        &self,
-        value_sources: &ValueSourceRegistry,
-    ) -> HashSet<String> {
+    pub fn fast_field_names(&self, value_sources: &ValueSourceRegistry) -> HashSet<String> {
         match self {
             QuickwitAggregations::FindTraceIdsAggregation(collector) => {
                 collector.fast_field_names()
@@ -762,9 +747,8 @@ impl QuickwitCollector {
             sort_by_second.add_fast_field(&mut fast_field_names);
         }
         if let Some(aggregations) = &self.aggregation {
-            fast_field_names.extend(
-                aggregations.resolved_fast_field_names(&self.agg_context_params.value_sources),
-            );
+            fast_field_names
+                .extend(aggregations.fast_field_names(&self.agg_context_params.value_sources));
         }
         fast_field_names
     }

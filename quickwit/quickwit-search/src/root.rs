@@ -532,7 +532,7 @@ fn validate_request(
 
         // ensure that the required fast fields are indeed configured as fast fields.
         // Calculated fields are resolved only for Tantivy aggregations.
-        let fast_field_names = aggs.resolved_fast_field_names(&value_sources);
+        let fast_field_names = aggs.fast_field_names(&value_sources);
         let dynamic_field = schema.get_field(DYNAMIC_FIELD_NAME).ok();
         for fast_field_name in &fast_field_names {
             check_is_fast_field(schema, fast_field_name, dynamic_field)?;
