@@ -28,7 +28,9 @@ use quickwit_proto::types::SplitId;
 use serde::Deserialize;
 use tantivy::aggregation::agg_req::{Aggregations, get_fast_field_names};
 use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
-use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, AggregationSegmentCollector};
+use tantivy::aggregation::{
+    AggContextParams, AggregationLimitsGuard, AggregationSegmentCollector, ValueSourceRegistry,
+};
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::{ColumnType, MonotonicallyMappableToU64};
 use tantivy::fastfield::Column;
@@ -620,6 +622,25 @@ impl QuickwitAggregations {
         }
     }
 
+    /// Returns the physical fast fields required by this aggregation.
+    ///
+    /// Calculated fields are resolved only for `TantivyAggregations`, because
+    /// `FindTraceIdsAggregation` reads its trace-ID and timestamp columns directly and
+    /// never consults `value_sources`.
+    pub(crate) fn resolved_fast_field_names(
+        &self,
+        value_sources: &ValueSourceRegistry,
+    ) -> HashSet<String> {
+        match self {
+            QuickwitAggregations::FindTraceIdsAggregation(collector) => {
+                collector.fast_field_names()
+            }
+            QuickwitAggregations::TantivyAggregations(aggregations) => {
+                resolve_fast_field_names(value_sources, get_fast_field_names(aggregations))
+            }
+        }
+    }
+
     fn maybe_incremental_aggregator(&self) -> QuickwitIncrementalAggregations {
         match self {
             QuickwitAggregations::FindTraceIdsAggregation(aggreg) => {
@@ -741,12 +762,9 @@ impl QuickwitCollector {
             sort_by_second.add_fast_field(&mut fast_field_names);
         }
         if let Some(aggregations) = &self.aggregation {
-            // Calculated fields are not columns: we need the fast fields their expressions read.
-            let agg_field_names = aggregations.fast_field_names();
-            fast_field_names.extend(resolve_fast_field_names(
-                &self.agg_context_params.value_sources,
-                agg_field_names,
-            ));
+            fast_field_names.extend(
+                aggregations.resolved_fast_field_names(&self.agg_context_params.value_sources),
+            );
         }
         fast_field_names
     }
@@ -2234,6 +2252,50 @@ mod tests {
                 .to_string()
                 .contains("invalid expression for calculated field `#bad`"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn test_warmup_info_does_not_resolve_calculated_fields_for_find_trace_ids() {
+        let trace_collector = super::FindTraceIdsCollector {
+            num_traces: 10,
+            trace_id_field_name: "trace_id".to_string(),
+            span_timestamp_field_name: "span_start_timestamp_nanos".to_string(),
+        };
+        let request = SearchRequest {
+            max_hits: 0,
+            aggregation_request: Some(serde_json::to_string(&trace_collector).unwrap()),
+            calculated_fields: vec![
+                CalculatedField {
+                    name: "trace_id".to_string(),
+                    expression: "(UPPER other_trace_field)".to_string(),
+                },
+                CalculatedField {
+                    name: "span_start_timestamp_nanos".to_string(),
+                    expression: "(ADD a b)".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let collector = super::make_collector_for_split(
+            SplitId::from("fake_split_id"),
+            &request,
+            Default::default(),
+        )
+        .unwrap();
+        let mut warmed_up_fields: Vec<String> = collector
+            .warmup_info()
+            .fast_fields
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        warmed_up_fields.sort();
+        assert_eq!(
+            warmed_up_fields,
+            vec![
+                "span_start_timestamp_nanos".to_string(),
+                "trace_id".to_string(),
+            ]
         );
     }
 }

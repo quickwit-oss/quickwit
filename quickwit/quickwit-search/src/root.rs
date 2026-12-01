@@ -51,7 +51,7 @@ use tantivy::schema::{Field, FieldEntry, FieldType, Schema};
 use tracing::{Span, debug, error, info, info_span, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::calculated_fields::{parse_calculated_fields, resolve_fast_field_names};
+use crate::calculated_fields::parse_calculated_fields;
 use crate::cluster_client::ClusterClient;
 use crate::collector::{QuickwitAggregations, make_merge_collector};
 use crate::cost::{compute_query_complexity_factor, compute_split_query_cost};
@@ -531,8 +531,8 @@ fn validate_request(
         })?;
 
         // ensure that the required fast fields are indeed configured as fast fields.
-        // Calculated fields are replaced by the fast fields their expressions read.
-        let fast_field_names = resolve_fast_field_names(&value_sources, aggs.fast_field_names());
+        // Calculated fields are resolved only for Tantivy aggregations.
+        let fast_field_names = aggs.resolved_fast_field_names(&value_sources);
         let dynamic_field = schema.get_field(DYNAMIC_FIELD_NAME).ok();
         for fast_field_name in &fast_field_names {
             check_is_fast_field(schema, fast_field_name, dynamic_field)?;
