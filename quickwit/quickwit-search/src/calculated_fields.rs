@@ -28,11 +28,12 @@ use tantivy::jitexpr::ast::{UntypedExpr, infer_types};
 use crate::SearchError;
 
 type CalculatedFieldName = String;
+pub(crate) type FastFieldName = String;
 
 struct ParsedCalculatedField {
     provider: Arc<dyn ValueSourceProvider>,
     /// Fast fields read by the expression.
-    input_fields: Vec<String>,
+    input_fields: Vec<FastFieldName>,
 }
 
 /// The calculated fields of a search request, parsed and type-checked.
@@ -84,11 +85,12 @@ impl CalculatedFields {
 
     /// Replaces calculated field names in `field_names` with the fast fields their expressions
     /// read.
-    pub fn resolve_fast_field_names(&self, field_names: HashSet<String>) -> HashSet<String> {
+    pub fn resolve_fast_field_names(&self, field_names: HashSet<String>) -> HashSet<FastFieldName> {
         if self.fields.is_empty() {
             return field_names;
         }
-        let mut fast_field_names: HashSet<String> = HashSet::with_capacity(field_names.len());
+        let mut fast_field_names: HashSet<FastFieldName> =
+            HashSet::with_capacity(field_names.len());
         for field_name in field_names {
             let Some(field) = self.fields.get(&field_name) else {
                 fast_field_names.insert(field_name);
@@ -115,7 +117,7 @@ fn parse_calculated_field(
     // via `infer_types` before moving `expression` into the provider.
     let inferred_types =
         infer_types(&expression).map_err(|type_error| invalid_expression_error(&type_error))?;
-    let input_fields: Vec<String> = inferred_types
+    let input_fields: Vec<FastFieldName> = inferred_types
         .into_keys()
         .map(|variable_name| variable_name.to_string())
         .collect();
