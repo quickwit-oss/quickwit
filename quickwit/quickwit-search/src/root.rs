@@ -51,6 +51,7 @@ use tantivy::schema::{Field, FieldEntry, FieldType, Schema};
 use tracing::{Span, debug, error, info, info_span, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::calculated_fields::parse_calculated_fields;
 use crate::cluster_client::ClusterClient;
 use crate::collector::{QuickwitAggregations, make_merge_collector};
 use crate::cost::{compute_query_complexity_factor, compute_split_query_cost};
@@ -362,6 +363,9 @@ fn simplify_search_request_for_scroll_api(req: &SearchRequest) -> crate::Result<
         // We remove all aggregation request.
         // The aggregation will not be computed for each scroll request.
         aggregation_request: None,
+        // Calculated fields are not needed for scroll requests since aggregations are stripped
+        // above.
+        calculated_fields: Vec::new(),
         // We remove the snippet fields. This feature is not supported for scroll requests.
         snippet_fields: Vec::new(),
         // We remove the scroll ttl parameter. It is irrelevant to process later request
@@ -516,6 +520,9 @@ fn validate_request(
 
     validate_requested_snippet_fields(schema, &search_request.snippet_fields)?;
 
+    // Rejects invalid calculated fields before the request reaches the leaves.
+    let value_sources = parse_calculated_fields(&search_request.calculated_fields)?;
+
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         let aggs: QuickwitAggregations = serde_json::from_str(agg).map_err(|_err| {
             let err = serde_json::from_str::<tantivy::aggregation::agg_req::Aggregations>(agg)
@@ -524,7 +531,8 @@ fn validate_request(
         })?;
 
         // ensure that the required fast fields are indeed configured as fast fields.
-        let fast_field_names = aggs.fast_field_names();
+        // Calculated fields are resolved only for Tantivy aggregations.
+        let fast_field_names = aggs.fast_field_names(&value_sources);
         let dynamic_field = schema.get_field(DYNAMIC_FIELD_NAME).ok();
         for fast_field_name in &fast_field_names {
             check_is_fast_field(schema, fast_field_name, dynamic_field)?;

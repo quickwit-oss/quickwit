@@ -294,6 +294,19 @@ message SearchRequest {
   // Caller-provided name of the application or feature that originated the query.
   // Used for root search and resource usage logging. Empty when unspecified.
   string query_source = 23;
+
+  // Fields computed from fast fields using a jitexpr expression.
+  // Aggregations can reference them by name.
+  repeated CalculatedField calculated_fields = 24;
+}
+
+message CalculatedField {
+  // Name of the calculated field, as used in the aggregation request.
+  // A calculated field shadows a fast field with the same name.
+  string name = 1;
+  // Jitexpr expression, serialized as a string. For example: `(MULTIPLY price stock)`.
+  // Variables refer to fast fields.
+  string expression = 2;
 }
 
 enum CountHits {

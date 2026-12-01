@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use itertools::Itertools;
 use quickwit_common::binary_heap::{SortKeyMapper, TopK};
@@ -27,13 +28,16 @@ use quickwit_proto::types::SplitId;
 use serde::Deserialize;
 use tantivy::aggregation::agg_req::{Aggregations, get_fast_field_names};
 use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
-use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, AggregationSegmentCollector};
+use tantivy::aggregation::{
+    AggContextParams, AggregationLimitsGuard, AggregationSegmentCollector, ValueSourceRegistry,
+};
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::{ColumnType, MonotonicallyMappableToU64};
 use tantivy::fastfield::Column;
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
 
+use crate::calculated_fields::{parse_calculated_fields, resolve_fast_field_names};
 use crate::find_trace_ids_collector::{FindTraceIdsCollector, FindTraceIdsSegmentCollector, Span};
 use crate::top_k_collector::{QuickwitSegmentTopKCollector, specialized_top_k_segment_collector};
 use crate::{GlobalDocAddress, add_leaf_stats, merge_leaf_stats_it};
@@ -606,14 +610,18 @@ pub enum QuickwitAggregations {
 }
 
 impl QuickwitAggregations {
-    /// Returns the list of fast fields that should be loaded for the aggregation.
-    pub fn fast_field_names(&self) -> HashSet<String> {
+    /// Returns the physical fast fields that should be loaded for the aggregation.
+    ///
+    /// Calculated fields are resolved only for `TantivyAggregations`, because
+    /// `FindTraceIdsAggregation` reads its trace-ID and timestamp columns directly and
+    /// never consults `value_sources`.
+    pub fn fast_field_names(&self, value_sources: &ValueSourceRegistry) -> HashSet<String> {
         match self {
             QuickwitAggregations::FindTraceIdsAggregation(collector) => {
                 collector.fast_field_names()
             }
             QuickwitAggregations::TantivyAggregations(aggregations) => {
-                get_fast_field_names(aggregations)
+                resolve_fast_field_names(value_sources, get_fast_field_names(aggregations))
             }
         }
     }
@@ -739,7 +747,8 @@ impl QuickwitCollector {
             sort_by_second.add_fast_field(&mut fast_field_names);
         }
         if let Some(aggregations) = &self.aggregation {
-            fast_field_names.extend(aggregations.fast_field_names());
+            fast_field_names
+                .extend(aggregations.fast_field_names(&self.agg_context_params.value_sources));
         }
         fast_field_names
     }
@@ -1042,6 +1051,12 @@ pub(crate) fn make_collector_for_split(
         Some(aggregation) => Some(serde_json::from_str(aggregation)?),
         None => None,
     };
+    let value_sources = parse_calculated_fields(&search_request.calculated_fields)?;
+    let agg_context_params = if value_sources.is_empty() {
+        agg_context_params
+    } else {
+        agg_context_params.with_value_sources(Arc::new(value_sources))
+    };
     let sort_by = sort_by_from_request(search_request);
     Ok(QuickwitCollector {
         split_id,
@@ -1317,8 +1332,8 @@ mod tests {
     use std::cmp::Ordering;
 
     use quickwit_proto::search::{
-        LeafResourceStats, LeafSearchResponse, PartialHit, SearchRequest, SortByValue, SortField,
-        SortOrder, SortValue, SplitResourceStats, SplitSearchError,
+        CalculatedField, LeafResourceStats, LeafSearchResponse, PartialHit, SearchRequest,
+        SortByValue, SortField, SortOrder, SortValue, SplitResourceStats, SplitSearchError,
     };
     use quickwit_proto::types::SplitId;
     use tantivy::TantivyDocument;
@@ -2143,5 +2158,128 @@ mod tests {
         // Intermediate mode preserves more candidates than the final size (2), while bounding the
         // merged response to segment_size (4).
         assert_eq!(buckets.entries().len(), 4);
+    }
+
+    #[test]
+    fn test_warmup_info_resolves_calculated_fields() {
+        let request = SearchRequest {
+            max_hits: 0,
+            aggregation_request: Some(
+                r##"{
+                    "by_level": {
+                        "terms": { "field": "#upper_level" },
+                        "aggs": { "total": { "sum": { "field": "#ratio" } } }
+                    },
+                    "by_host": { "terms": { "field": "host" } }
+                }"##
+                .to_string(),
+            ),
+            calculated_fields: vec![
+                CalculatedField {
+                    name: "#upper_level".to_string(),
+                    expression: "(UPPER level)".to_string(),
+                },
+                CalculatedField {
+                    name: "#ratio".to_string(),
+                    expression: "(DIVIDE latency duration)".to_string(),
+                },
+                // Not used by the aggregations: its input must not be warmed up.
+                CalculatedField {
+                    name: "#unused".to_string(),
+                    expression: "(UPPER unused_input)".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let collector = super::make_collector_for_split(
+            SplitId::from("fake_split_id"),
+            &request,
+            Default::default(),
+        )
+        .unwrap();
+        let mut warmed_up_fields: Vec<(String, bool)> = collector
+            .warmup_info()
+            .fast_fields
+            .into_iter()
+            .map(|fast_field| (fast_field.name, fast_field.with_subfields))
+            .collect();
+        warmed_up_fields.sort();
+        assert_eq!(
+            warmed_up_fields,
+            vec![
+                ("duration".to_string(), false),
+                ("host".to_string(), false),
+                ("latency".to_string(), false),
+                ("level".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_make_collector_rejects_invalid_calculated_field() {
+        let request = SearchRequest {
+            calculated_fields: vec![CalculatedField {
+                name: "#bad".to_string(),
+                expression: "(UPPER level".to_string(),
+            }],
+            ..Default::default()
+        };
+        let Err(error) = super::make_collector_for_split(
+            SplitId::from("fake_split_id"),
+            &request,
+            Default::default(),
+        ) else {
+            panic!("expected an error");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("invalid expression for calculated field `#bad`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_warmup_info_does_not_resolve_calculated_fields_for_find_trace_ids() {
+        let trace_collector = super::FindTraceIdsCollector {
+            num_traces: 10,
+            trace_id_field_name: "trace_id".to_string(),
+            span_timestamp_field_name: "span_start_timestamp_nanos".to_string(),
+        };
+        let request = SearchRequest {
+            max_hits: 0,
+            aggregation_request: Some(serde_json::to_string(&trace_collector).unwrap()),
+            calculated_fields: vec![
+                CalculatedField {
+                    name: "trace_id".to_string(),
+                    expression: "(UPPER other_trace_field)".to_string(),
+                },
+                CalculatedField {
+                    name: "span_start_timestamp_nanos".to_string(),
+                    expression: "(ADD a b)".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let collector = super::make_collector_for_split(
+            SplitId::from("fake_split_id"),
+            &request,
+            Default::default(),
+        )
+        .unwrap();
+        let mut warmed_up_fields: Vec<String> = collector
+            .warmup_info()
+            .fast_fields
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        warmed_up_fields.sort();
+        assert_eq!(
+            warmed_up_fields,
+            vec![
+                "span_start_timestamp_nanos".to_string(),
+                "trace_id".to_string(),
+            ]
+        );
     }
 }
