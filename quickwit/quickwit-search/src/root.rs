@@ -810,6 +810,7 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
         elapsed_time_micros = resource_log.start.elapsed().as_micros() as u64,
         success = resource_log.success,
         num_targeted_splits = progress.num_targeted_splits,
+        query_complexity_factor = progress.query_complexity_factor,
         num_successful_splits = progress.num_successful_splits,
         leaf_num_calls = progress.leaf_num_calls,
         leaf_num_calls_including_retries = progress
@@ -922,6 +923,7 @@ pub(crate) struct RootSearchProgress {
     // Protobuf encoded sizes of observed leaf responses
     leaf_response_bytes_sum: u64,
     leaf_response_bytes_max: u64,
+    query_complexity_factor: Option<f32>,
 }
 
 impl RootSearchProgress {
@@ -1034,6 +1036,7 @@ pub(crate) async fn search_partial_hits_phase(
             responses
         } else {
             let query_complexity_factor = compute_query_complexity_factor(search_request)?;
+            progress.query_complexity_factor = Some(query_complexity_factor);
             let jobs: Vec<SearchJob> = split_metadatas
                 .iter()
                 .map(|split_metadata| SearchJob::new(split_metadata, query_complexity_factor))
