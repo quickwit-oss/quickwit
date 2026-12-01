@@ -1052,11 +1052,10 @@ pub(crate) fn make_collector_for_split(
         Some(aggregation) => Some(serde_json::from_str(aggregation)?),
         None => None,
     };
-    let calculated_fields = CalculatedFields::from_search_request(search_request)?;
-    let agg_context_params = if calculated_fields.is_empty() {
-        agg_context_params
-    } else {
-        agg_context_params.with_value_sources(calculated_fields.value_source_registry()?)
+    let calculated_fields = CalculatedFields::parse(&search_request.calculated_fields)?;
+    let agg_context_params = match calculated_fields.value_source_registry() {
+        Some(registry) => agg_context_params.with_value_sources(registry),
+        None => agg_context_params,
     };
     let sort_by = sort_by_from_request(search_request);
     Ok(QuickwitCollector {
@@ -1092,8 +1091,8 @@ pub(crate) fn make_merge_collector(
         sort_by,
         aggregation,
         agg_context_params,
-        // Merging intermediate results does not read any column.
-        calculated_fields: Arc::default(),
+        // Merging intermediate results does not read any columns.
+        calculated_fields: Arc::new(CalculatedFields::new()),
         search_after: search_request.search_after.clone(),
     })
 }

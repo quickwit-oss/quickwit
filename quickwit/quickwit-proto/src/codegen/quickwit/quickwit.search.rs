@@ -229,8 +229,8 @@ pub struct SearchRequest {
     #[prost(string, tag = "23")]
     #[serde(default)]
     pub query_source: ::prost::alloc::string::String,
-    /// Calculated fields: fields computed from fast fields with a jitexpr expression.
-    /// Aggregations can use them as field names.
+    /// Fields computed from fast fields using a jitexpr expression.
+    /// Aggregations can reference them by name.
     #[prost(message, repeated, tag = "24")]
     #[serde(default)]
     pub calculated_fields: ::prost::alloc::vec::Vec<CalculatedField>,

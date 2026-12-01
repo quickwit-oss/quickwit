@@ -520,7 +520,7 @@ fn validate_request(
     validate_requested_snippet_fields(schema, &search_request.snippet_fields)?;
 
     // Rejects invalid calculated fields before the request reaches the leaves.
-    let calculated_fields = CalculatedFields::from_search_request(search_request)?;
+    let calculated_fields = CalculatedFields::parse(&search_request.calculated_fields)?;
 
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         let aggs: QuickwitAggregations = serde_json::from_str(agg).map_err(|_err| {

@@ -295,8 +295,8 @@ message SearchRequest {
   // Used for root search and resource usage logging. Empty when unspecified.
   string query_source = 23;
 
-  // Calculated fields: fields computed from fast fields with a jitexpr expression.
-  // Aggregations can use them as field names.
+  // Fields computed from fast fields using a jitexpr expression.
+  // Aggregations can reference them by name.
   repeated CalculatedField calculated_fields = 24;
 }
 

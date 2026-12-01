@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Calculated fields: fields computed from fast fields with a jitexpr expression.
+//! Fields computed from fast fields using jitexpr expressions.
 //!
-//! They are defined in [`SearchRequest::calculated_fields`] and can be used as field names in
-//! the aggregation request. A calculated field shadows a fast field with the same name.
+//! They are defined in [`quickwit_proto::search::SearchRequest::calculated_fields`] and can be
+//! referenced by name in aggregation requests. A calculated field shadows a fast field with the
+//! same name; expression variables always refer to fast fields, never to other calculated fields.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use quickwit_proto::search::{CalculatedField, SearchRequest};
+use quickwit_proto::search::CalculatedField;
 use tantivy::aggregation::{JitExprValueSourceProvider, ValueSourceProvider, ValueSourceRegistry};
 use tantivy::jitexpr::ast::{UntypedExpr, infer_types};
 
@@ -28,23 +29,24 @@ use crate::SearchError;
 
 struct ParsedCalculatedField {
     provider: Arc<dyn ValueSourceProvider>,
-    /// Fast fields read by the expression, extracted once during parsing.
+    /// Fast fields read by the expression.
     input_fields: Vec<String>,
 }
 
-/// The calculated fields of a search request, parsed and type checked.
-#[derive(Default)]
+/// The calculated fields of a search request, parsed and type-checked.
 pub(crate) struct CalculatedFields {
     fields: HashMap<String, ParsedCalculatedField>,
 }
 
 impl CalculatedFields {
-    /// Parses and type checks the calculated fields of `search_request`.
-    pub fn from_search_request(search_request: &SearchRequest) -> crate::Result<CalculatedFields> {
-        Self::parse(&search_request.calculated_fields)
+    pub fn new() -> CalculatedFields {
+        CalculatedFields {
+            fields: HashMap::new(),
+        }
     }
 
-    fn parse(calculated_fields: &[CalculatedField]) -> crate::Result<CalculatedFields> {
+    /// Parses and type-checks `calculated_fields`.
+    pub fn parse(calculated_fields: &[CalculatedField]) -> crate::Result<CalculatedFields> {
         let mut fields: HashMap<String, ParsedCalculatedField> =
             HashMap::with_capacity(calculated_fields.len());
         for calculated_field in calculated_fields {
@@ -53,69 +55,37 @@ impl CalculatedFields {
                     "calculated field name must not be empty".to_string(),
                 ));
             }
-            let expression: UntypedExpr = tantivy::jitexpr::ast::deserialize(
-                &calculated_field.expression,
-            )
-            .map_err(|deserialize_error| {
-                SearchError::InvalidArgument(format!(
-                    "invalid expression for calculated field `{}`: {deserialize_error}",
-                    calculated_field.name
-                ))
-            })?;
-            let inferred_types = infer_types(&expression).map_err(|type_error| {
-                SearchError::InvalidArgument(format!(
-                    "invalid expression for calculated field `{}`: {type_error}",
-                    calculated_field.name
-                ))
-            })?;
-            let input_fields: Vec<String> = inferred_types
-                .into_keys()
-                .map(|variable_name| variable_name.to_string())
-                .collect();
-            let provider: Arc<dyn ValueSourceProvider> = Arc::new(
-                JitExprValueSourceProvider::new(expression).map_err(|type_error| {
-                    SearchError::InvalidArgument(format!(
-                        "invalid expression for calculated field `{}`: {type_error}",
-                        calculated_field.name
-                    ))
-                })?,
-            );
-            if fields
-                .insert(
-                    calculated_field.name.clone(),
-                    ParsedCalculatedField {
-                        provider,
-                        input_fields,
-                    },
-                )
-                .is_some()
-            {
+            if fields.contains_key(&calculated_field.name) {
                 return Err(SearchError::InvalidArgument(format!(
-                    "calculated field `{}` is defined several times",
+                    "calculated field `{}` is defined multiple times",
                     calculated_field.name
                 )));
             }
+            let parsed_field = parse_calculated_field(calculated_field)?;
+            fields.insert(calculated_field.name.clone(), parsed_field);
         }
         Ok(CalculatedFields { fields })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
-    }
-
     /// Builds the registry through which tantivy aggregations resolve calculated fields.
-    pub fn value_source_registry(&self) -> crate::Result<Arc<ValueSourceRegistry>> {
+    /// Returns `None` when no calculated fields are defined.
+    pub fn value_source_registry(&self) -> Option<Arc<ValueSourceRegistry>> {
+        if self.fields.is_empty() {
+            return None;
+        }
         let mut registry = ValueSourceRegistry::default();
         for (name, field) in &self.fields {
             registry.register(name, Arc::clone(&field.provider));
         }
-        Ok(Arc::new(registry))
+        Some(Arc::new(registry))
     }
 
-    /// Replaces the calculated fields of `field_names` by the fast fields their expressions read.
-    ///
-    /// Used to warm up the columns actually read by aggregations.
+    /// Replaces calculated field names in `field_names` with the fast fields their expressions
+    /// read.
     pub fn resolve_fast_field_names(&self, field_names: HashSet<String>) -> HashSet<String> {
+        if self.fields.is_empty() {
+            return field_names;
+        }
         let mut fast_field_names: HashSet<String> = HashSet::with_capacity(field_names.len());
         for field_name in field_names {
             let Some(field) = self.fields.get(&field_name) else {
@@ -128,8 +98,39 @@ impl CalculatedFields {
     }
 }
 
+fn parse_calculated_field(
+    calculated_field: &CalculatedField,
+) -> crate::Result<ParsedCalculatedField> {
+    let invalid_expression_error = |error: &dyn std::fmt::Display| {
+        SearchError::InvalidArgument(format!(
+            "invalid expression for calculated field `{}`: {error}",
+            calculated_field.name
+        ))
+    };
+    let expression: UntypedExpr = tantivy::jitexpr::ast::deserialize(&calculated_field.expression)
+        .map_err(|deserialize_error| invalid_expression_error(&deserialize_error))?;
+    // `JitExprValueSourceProvider` does not expose the referenced variables, so extract them
+    // via `infer_types` before moving `expression` into the provider.
+    let inferred_types =
+        infer_types(&expression).map_err(|type_error| invalid_expression_error(&type_error))?;
+    let input_fields: Vec<String> = inferred_types
+        .into_keys()
+        .map(|variable_name| variable_name.to_string())
+        .collect();
+    let provider: Arc<dyn ValueSourceProvider> = Arc::new(
+        JitExprValueSourceProvider::new(expression)
+            .map_err(|type_error| invalid_expression_error(&type_error))?,
+    );
+    Ok(ParsedCalculatedField {
+        provider,
+        input_fields,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use quickwit_proto::search::SearchRequest;
+
     use super::*;
 
     fn calculated_field(name: &str, expression: &str) -> CalculatedField {
@@ -149,7 +150,8 @@ mod tests {
         assert!(calculated_fields.fields.contains_key("doubled"));
         assert!(calculated_fields.fields.contains_key("upper"));
         assert!(!calculated_fields.fields.contains_key("latency"));
-        calculated_fields.value_source_registry().unwrap();
+        assert!(calculated_fields.value_source_registry().is_some());
+        assert!(CalculatedFields::new().value_source_registry().is_none());
     }
 
     #[test]
@@ -172,7 +174,7 @@ mod tests {
                     calculated_field("twice", "(UPPER service)"),
                     calculated_field("twice", "(LOWER service)"),
                 ],
-                "defined several times",
+                "defined multiple times",
             ),
         ] {
             let Err(error) = CalculatedFields::parse(&calculated_fields) else {
