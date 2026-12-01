@@ -19,7 +19,7 @@
 //! simulator (e.g. `turmoil`) remains swappable and production crates depend
 //! only on narrow provider seams:
 //!
-//! 1. [`env`] & [`turmoil_net`]: Pluggable providers ([`SimClock`], [`SimNetwork`],
+//! 1. [`mod@env`] & [`turmoil_net`]: Pluggable providers ([`SimClock`], [`SimNetwork`],
 //!    [`TurmoilNetwork`], [`SimRng`]) and [`NodeEnvironment`].
 //! 2. [`faults`] & [`faulty_metastore`]: Seeded fault injectors and I/O counters for object storage
 //!    ([`FaultyStorage`]) and metastore ([`FaultyMetastore`]).

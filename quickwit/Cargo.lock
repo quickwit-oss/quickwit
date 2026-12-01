@@ -8246,7 +8246,6 @@ dependencies = [
  "hyper 1.12.0",
  "hyper-util",
  "quickwit-actors",
- "quickwit-cluster",
  "quickwit-common",
  "quickwit-config",
  "quickwit-metastore",
