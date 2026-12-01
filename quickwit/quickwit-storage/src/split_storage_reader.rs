@@ -37,6 +37,11 @@ use crate::{SearchSplitCache, Storage, StorageErrorKind, StorageResult};
 /// `max_num_read_requests`). Cache hits (`storage_cache`, `split_cache`, hotcache, short-lived
 /// cache) return before reaching the backend, so the counters measure downloads from object
 /// storage.
+///
+/// When concurrent readers coalesce onto a single in-flight backend read (via `storage_cache`
+/// for `get_slice` or `stream_debouncer` for `get_slice_stream`), only the leader reader that
+/// initiates the backend call records the download. If the leader cancels mid-flight while a
+/// waiter finishes the shared read, the download remains attributed to the leader's counters.
 #[derive(Debug, Default)]
 pub struct DownloadCounters {
     bytes: AtomicU64,
@@ -304,7 +309,7 @@ impl SplitStorageReader {
         let open_stream = Box::pin(async move {
             // Only opening the stream is timed and retried. Mid-body stalls rely on outer
             // deadlines.
-            with_retry_on_timeout(
+            let stream = with_retry_on_timeout(
                 backend.as_ref(),
                 timeout_policy.as_ref(),
                 &path_owned,
@@ -320,17 +325,16 @@ impl SplitStorageReader {
                     })
                 },
             )
-            .await
-        });
-        let stream = self
-            .stream_debouncer
-            .get_slice_stream(self.backend.uri(), path, range, open_stream)
             .await?;
-        // We approximate the bytes by the requested range length on success.
-        // The stream may yield fewer bytes if the caller drops it early, but
-        // that is rare and the over-count is bounded by the requested range.
-        self.download_counters.record_downloaded_bytes(range_len);
-        Ok(stream)
+            // We approximate the bytes by the requested range length on success.
+            // The stream may yield fewer bytes if the caller drops it early, but
+            // that is rare and the over-count is bounded by the requested range.
+            download_counters.record_downloaded_bytes(range_len);
+            Ok(stream)
+        });
+        self.stream_debouncer
+            .get_slice_stream(self.backend.uri(), path, range, open_stream)
+            .await
     }
 }
 
@@ -430,5 +434,37 @@ mod tests {
         let storage_error = reader.get_slice(Path::new("foo"), 0..5).await.unwrap_err();
         let io_error = std::io::Error::from(storage_error);
         assert_eq!(io_error.kind(), std::io::ErrorKind::QuotaExceeded);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_download_counters_count_coalesced_stream_once() {
+        let backend = Arc::new(
+            RamStorageBuilder::default()
+                .put("foo", b"hello world")
+                .build(),
+        );
+        let cache = feuer::Cache::builder()
+            .history_entry_limit(0)
+            .open()
+            .unwrap();
+        let debouncer = Arc::new(StreamDebouncer::default());
+        let leader = SplitStorageReader::new(backend.clone(), cache.clone(), debouncer.clone());
+        let waiter = SplitStorageReader::new(backend, cache, debouncer);
+
+        let mut leader_future = Box::pin(leader.get_slice_stream(Path::new("foo"), 0..5));
+        tokio::select! {
+            _ = &mut leader_future => panic!("stream debouncer should wait for the join window"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let (leader_stream, waiter_stream) = tokio::join!(
+            leader_future,
+            waiter.get_slice_stream(Path::new("foo"), 0..5)
+        );
+        assert!(leader_stream.is_ok());
+        assert!(waiter_stream.is_ok());
+
+        assert_eq!(leader.download_counters().snapshot(), (5, 1));
+        assert_eq!(waiter.download_counters().snapshot(), (0, 0));
     }
 }
