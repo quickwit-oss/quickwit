@@ -35,7 +35,7 @@ use tantivy::fastfield::Column;
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
 
-use crate::calculated_fields::parse_calculated_fields;
+use crate::calculated_fields::{parse_calculated_fields, resolve_fast_field_names};
 use crate::find_trace_ids_collector::{FindTraceIdsCollector, FindTraceIdsSegmentCollector, Span};
 use crate::top_k_collector::{QuickwitSegmentTopKCollector, specialized_top_k_segment_collector};
 use crate::{GlobalDocAddress, add_leaf_stats, merge_leaf_stats_it};
@@ -743,11 +743,10 @@ impl QuickwitCollector {
         if let Some(aggregations) = &self.aggregation {
             // Calculated fields are not columns: we need the fast fields their expressions read.
             let agg_field_names = aggregations.fast_field_names();
-            fast_field_names.extend(
-                self.agg_context_params
-                    .value_sources
-                    .resolve_fast_field_names(agg_field_names),
-            );
+            fast_field_names.extend(resolve_fast_field_names(
+                &self.agg_context_params.value_sources,
+                agg_field_names,
+            ));
         }
         fast_field_names
     }

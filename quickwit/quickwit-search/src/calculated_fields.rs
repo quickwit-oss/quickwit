@@ -18,6 +18,7 @@
 //! referenced by name in aggregation requests. A calculated field shadows a fast field with the
 //! same name; expression variables always refer to fast fields, never to other calculated fields.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use quickwit_proto::search::CalculatedField;
@@ -64,10 +65,30 @@ fn parse_calculated_field(
         .map_err(|type_error| invalid_expression_error(&type_error))
 }
 
+/// Replaces calculated field names in `field_names` with the fast fields their expressions read.
+///
+/// Assumes every provider in `value_sources` shadows any physical fast field of the same name
+/// (as guaranteed by [`JitExprValueSourceProvider`]).
+pub(crate) fn resolve_fast_field_names(
+    value_sources: &ValueSourceRegistry,
+    field_names: HashSet<String>,
+) -> HashSet<String> {
+    if value_sources.is_empty() {
+        return field_names;
+    }
+    let mut fast_field_names: HashSet<String> = HashSet::with_capacity(field_names.len());
+    for field_name in field_names {
+        let Some(provider) = value_sources.get(&field_name) else {
+            fast_field_names.insert(field_name);
+            continue;
+        };
+        fast_field_names.extend(provider.fast_field_names().iter().cloned());
+    }
+    fast_field_names
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use quickwit_proto::search::SearchRequest;
 
     use super::*;
@@ -131,7 +152,7 @@ mod tests {
             parse_calculated_fields(&[calculated_field("ratio", "(DIVIDE latency duration)")])
                 .unwrap();
         let field_names: HashSet<String> = ["ratio".to_string(), "service".to_string()].into();
-        let fast_field_names = registry.resolve_fast_field_names(field_names);
+        let fast_field_names = resolve_fast_field_names(&registry, field_names);
         let expected: HashSet<String> = [
             "latency".to_string(),
             "duration".to_string(),
@@ -146,7 +167,7 @@ mod tests {
         let registry =
             parse_calculated_fields(&[calculated_field("const_num", "(ADD 1i64 2i64)")]).unwrap();
         let field_names: HashSet<String> = ["const_num".to_string()].into();
-        assert!(registry.resolve_fast_field_names(field_names).is_empty());
+        assert!(resolve_fast_field_names(&registry, field_names).is_empty());
     }
 
     #[test]
