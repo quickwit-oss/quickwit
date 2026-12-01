@@ -12,6 +12,7 @@ on:
     paths:
       - "quickwit/**"
       - "!quickwit/quickwit-ui/**"
+      - ".github/workflows/ci.yml"
 
 permissions:
   contents: read
@@ -105,6 +106,9 @@ jobs:
           workspaces: "./quickwit -> target"
           shared-key: "quickwit-cargo"
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == '1/2' }}
+      - name: Setup sccache
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Install nextest
         if: steps.modified.outputs.rust_src == 'true'
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
@@ -112,13 +116,27 @@ jobs:
           tool: cargo-nextest
       - name: cargo nextest (${{ matrix.partition }})
         if: steps.modified.outputs.rust_src == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
         run: cargo nextest run --features=postgres --profile ci --partition hash:${{ matrix.partition }}
         working-directory: ./quickwit
+      - name: Show sccache stats
+        if: always() && steps.modified.outputs.rust_src == 'true'
+        run: sccache --show-stats
 
   rest-api-tests:
-    name: REST API tests
+    name: REST API tests (${{ matrix.shard }})
     runs-on: "ubuntu-24.04"
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: es-compat
+            args: --test scenarii/es_compatibility/
+          - shard: other
+            args: --exclude scenarii/es_compatibility/
     env:
       RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
     permissions:
@@ -159,19 +177,28 @@ jobs:
           workspaces: "./quickwit -> target"
           shared-key: "quickwit-cargo"
           save-if: "false"
+      - name: Setup sccache
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Build quickwit binary
         if: steps.modified.outputs.rust_src == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
         run: cargo build --features=postgres --bin quickwit
         working-directory: ./quickwit
+      - name: Show sccache stats
+        if: always() && steps.modified.outputs.rust_src == 'true'
+        run: sccache --show-stats
       - name: Install python packages
         if: steps.modified.outputs.rust_src == 'true'
         run: |
           pip install --user --require-hashes -r ${{ github.workspace }}/.github/workflows/requirements.txt
           pipenv install --deploy --ignore-pipfile
         working-directory: ./quickwit/rest-api-tests
-      - name: Run REST API tests
+      - name: Run REST API tests (${{ matrix.shard }})
         if: steps.modified.outputs.rust_src == 'true'
-        run: pipenv run python3 ./run_tests.py --binary ../target/debug/quickwit
+        run: pipenv run python3 ./run_tests.py --binary ../target/debug/quickwit ${{ matrix.args }}
         working-directory: ./quickwit/rest-api-tests
 
   tests:
