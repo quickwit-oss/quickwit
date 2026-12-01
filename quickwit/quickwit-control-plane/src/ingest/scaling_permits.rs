@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use quickwit_common::rate_limiter::{RateLimiter, RateLimiterSettings};
 use quickwit_common::tower::ConstantRate;
@@ -37,9 +36,8 @@ pub(crate) struct ScalingPermits {
 
 impl ScalingPermits {
     pub fn new(ingest_api_config: &IngestApiConfig) -> Self {
-        let scaling_up_interval = Duration::from(ingest_api_config.shard_scale_up_interval.clone());
-        let scaling_down_interval =
-            Duration::from(ingest_api_config.shard_scale_down_interval.clone());
+        let scaling_up_interval = ingest_api_config.shard_scale_up_interval.as_duration();
+        let scaling_down_interval = ingest_api_config.shard_scale_down_interval.as_duration();
         Self {
             scaling_up_rate_limiter_settings: RateLimiterSettings {
                 burst_limit: ingest_api_config.shard_scale_up_burst.get(),
@@ -75,6 +73,8 @@ impl ScalingPermits {
     ) -> &mut RateLimiter {
         let scaling_up_rate_limiter_settings = self.scaling_up_rate_limiter_settings;
         let scaling_down_rate_limiter_settings = self.scaling_down_rate_limiter_settings;
+        // rate limiters are never removed; they're keyed by source_uid, which is guaranteed to be
+        // unique, so worst case they sit in memory unused until the next control plane restart.
         let scaling_rate_limiters = self
             .scaling_rate_limiters
             .entry(source_uid.clone())
@@ -92,6 +92,7 @@ impl ScalingPermits {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
+    use std::time::Duration;
 
     use quickwit_common::tower::Rate;
     use quickwit_proto::types::IndexUid;

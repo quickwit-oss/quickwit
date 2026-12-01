@@ -95,8 +95,7 @@ pub const DEFAULT_SHARD_SCALE_UP_LONG_TERM_RATIO: f32 = 0.3;
 
 pub const DEFAULT_SHARD_SCALE_DOWN_RATIO: f32 = 0.2;
 
-pub const DEFAULT_SHARD_SCALE_UP_BURST: NonZeroU64 = NonZeroU64::new(5).unwrap();
-
+pub const DEFAULT_SHARD_SCALE_UP_BURST: NonZeroU64 = NonZeroU64::new(5).expect("`5` is non-zero");
 pub const DEFAULT_SHARD_SCALE_DOWN_BURST: NonZeroU64 = NonZeroU64::MIN;
 
 // (Just a reexport).

@@ -57,50 +57,6 @@ impl From<Shard> for ShardEntry {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ShardTableEntry {
-    shard_entries: FnvHashMap<ShardId, ShardEntry>,
-}
-
-impl ShardTableEntry {
-    fn is_empty(&self) -> bool {
-        self.shard_entries.is_empty()
-    }
-
-    fn shards_stats(&self) -> ShardStats {
-        let mut num_open_shards = 0;
-        let mut num_closed_shards = 0;
-        let mut short_term_ingestion_rate_sum = 0;
-        let mut long_term_ingestion_rate_sum = 0;
-
-        for shard_entry in self.shard_entries.values() {
-            if shard_entry.is_open() {
-                num_open_shards += 1;
-                short_term_ingestion_rate_sum += shard_entry.short_term_ingestion_rate.0 as usize;
-                long_term_ingestion_rate_sum += shard_entry.long_term_ingestion_rate.0 as usize;
-            } else if shard_entry.is_closed() {
-                num_closed_shards += 1;
-            }
-        }
-        let avg_short_term_ingestion_rate = if num_open_shards > 0 {
-            short_term_ingestion_rate_sum as f32 / num_open_shards as f32
-        } else {
-            0.0
-        };
-        let avg_long_term_ingestion_rate = if num_open_shards > 0 {
-            long_term_ingestion_rate_sum as f32 / num_open_shards as f32
-        } else {
-            0.0
-        };
-        ShardStats {
-            num_open_shards,
-            num_closed_shards,
-            avg_short_term_ingestion_rate,
-            avg_long_term_ingestion_rate,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct ShardLocations<'a> {
     shard_locations: HashMap<&'a ShardId, smallvec::SmallVec<[&'a NodeId; 2]>>,
@@ -132,7 +88,7 @@ impl<'a> ShardLocations<'a> {
 // (All mutable methods must maintain these two invariants.)
 #[derive(Debug, Default)]
 pub(crate) struct ShardTable {
-    table_entries: FnvHashMap<SourceUid, ShardTableEntry>,
+    table_entries: FnvHashMap<SourceUid, FnvHashMap<ShardId, ShardEntry>>,
     ingester_shards: FnvHashMap<NodeId, FnvHashMap<SourceUid, BTreeSet<ShardId>>>,
 }
 
@@ -180,9 +136,8 @@ impl ShardTable {
             .table_entries
             .iter()
             .filter(|(source_uid, _)| source_uid.index_uid.index_id == index_id)
-            .flat_map(|(source_uid, shard_table_entry)| {
-                shard_table_entry
-                    .shard_entries
+            .flat_map(|(source_uid, shard_entries)| {
+                shard_entries
                     .values()
                     .map(move |shard_entry: &ShardEntry| (source_uid, &shard_entry.shard))
             });
@@ -204,8 +159,8 @@ impl ShardTable {
             return;
         };
         let mut shard_sets_in_shard_table = FnvHashSet::default();
-        for (source_uid, shard_table_entry) in &self.table_entries {
-            for (shard_id, shard_entry) in &shard_table_entry.shard_entries {
+        for (source_uid, shard_entries) in &self.table_entries {
+            for (shard_id, shard_entry) in shard_entries {
                 debug_assert_eq!(shard_id, shard_entry.shard.shard_id());
                 debug_assert_eq!(&source_uid.index_uid, shard_entry.shard.index_uid());
                 let ingester_id = NodeIdRef::from_str(&shard_entry.shard.ingester_id);
@@ -215,8 +170,8 @@ impl ShardTable {
         for (node, ingester_shards) in &self.ingester_shards {
             for (source_uid, shard_ids) in ingester_shards {
                 for shard_id in shard_ids {
-                    let shard_table_entry = self.table_entries.get(source_uid).unwrap();
-                    debug_assert!(shard_table_entry.shard_entries.contains_key(shard_id));
+                    let shard_entries = self.table_entries.get(source_uid).unwrap();
+                    debug_assert!(shard_entries.contains_key(shard_id));
                     debug_assert!(shard_sets_in_shard_table.remove(&(node, source_uid, shard_id)));
                 }
             }
@@ -238,7 +193,7 @@ impl ShardTable {
         self.table_entries
             .iter()
             .filter(move |(source_uid, _)| source_uid.index_uid == *index_uid)
-            .flat_map(|(_, shard_table_entry)| shard_table_entry.shard_entries.values())
+            .flat_map(|(_, shard_entries)| shard_entries.values())
     }
 
     pub fn num_sources(&self) -> usize {
@@ -249,7 +204,7 @@ impl ShardTable {
     pub fn num_shards(&self) -> usize {
         self.table_entries
             .values()
-            .map(|shard_table_entry| shard_table_entry.shard_entries.len())
+            .map(|shard_entries| shard_entries.len())
             .sum()
     }
 
@@ -261,8 +216,7 @@ impl ShardTable {
             index_uid: index_uid.clone(),
             source_id: source_id.clone(),
         };
-        let table_entry = ShardTableEntry::default();
-        let previous_table_entry_opt = self.table_entries.insert(source_uid, table_entry);
+        let previous_table_entry_opt = self.table_entries.insert(source_uid, FnvHashMap::default());
         if let Some(previous_table_entry) = previous_table_entry_opt
             && !previous_table_entry.is_empty()
         {
@@ -279,10 +233,10 @@ impl ShardTable {
             index_uid: index_uid.clone(),
             source_id: source_id.clone(),
         };
-        let Some(shard_table_entry) = self.table_entries.remove(&source_uid) else {
+        let Some(shard_entries) = self.table_entries.remove(&source_uid) else {
             return;
         };
-        for shard_entry in shard_table_entry.shard_entries.values() {
+        for shard_entry in shard_entries.values() {
             remove_shard_from_ingesters_internal(
                 &source_uid,
                 &shard_entry.shard,
@@ -295,7 +249,7 @@ impl ShardTable {
     pub(crate) fn all_shards(&self) -> impl Iterator<Item = &ShardEntry> + '_ {
         self.table_entries
             .values()
-            .flat_map(|table_entry| table_entry.shard_entries.values())
+            .flat_map(|shard_entries| shard_entries.values())
     }
 
     pub(crate) fn all_shards_with_source(
@@ -303,14 +257,12 @@ impl ShardTable {
     ) -> impl Iterator<Item = (&SourceUid, impl Iterator<Item = &ShardEntry>)> + '_ {
         self.table_entries
             .iter()
-            .map(|(source, shard_table)| (source, shard_table.shard_entries.values()))
+            .map(|(source, shard_entries)| (source, shard_entries.values()))
     }
 
     /// Lists the shards of a given source. Returns `None` if the source does not exist.
     pub fn get_shards(&self, source_uid: &SourceUid) -> Option<&FnvHashMap<ShardId, ShardEntry>> {
-        self.table_entries
-            .get(source_uid)
-            .map(|table_entry| &table_entry.shard_entries)
+        self.table_entries.get(source_uid)
     }
 
     /// Lists the shards of a given source. Returns `None` if the source does not exist.
@@ -318,9 +270,7 @@ impl ShardTable {
         &mut self,
         source_uid: &SourceUid,
     ) -> Option<&mut FnvHashMap<ShardId, ShardEntry>> {
-        self.table_entries
-            .get_mut(source_uid)
-            .map(|table_entry| &mut table_entry.shard_entries)
+        self.table_entries.get_mut(source_uid)
     }
 
     /// Inserts the shards into the shard table.
@@ -352,12 +302,11 @@ impl ShardTable {
         }
         match self.table_entries.entry(source_uid.clone()) {
             Entry::Occupied(mut entry) => {
-                let table_entry = entry.get_mut();
+                let shard_entries = entry.get_mut();
                 for opened_shard in opened_shards {
                     // We only insert shards that we don't know about because the control plane
                     // knows more about the state of the shards than the metastore.
-                    table_entry
-                        .shard_entries
+                    shard_entries
                         .entry(opened_shard.shard_id().clone())
                         .or_insert_with(|| ShardEntry::from(opened_shard));
                 }
@@ -374,8 +323,7 @@ impl ShardTable {
                     .into_iter()
                     .map(|shard| (shard.shard_id().clone(), shard.into()))
                     .collect();
-                let table_entry = ShardTableEntry { shard_entries };
-                entry.insert(table_entry);
+                entry.insert(shard_entries);
             }
         }
         // Let's now update the open shard metrics for this specific index.
@@ -395,9 +343,8 @@ impl ShardTable {
             index_uid: index_uid.clone(),
             source_id: source_id.clone(),
         };
-        let table_entry = self.table_entries.get(&source_uid)?;
-        let open_shards: Vec<ShardEntry> = table_entry
-            .shard_entries
+        let shard_entries = self.table_entries.get(&source_uid)?;
+        let open_shards: Vec<ShardEntry> = shard_entries
             .values()
             .filter(|shard_entry| {
                 shard_entry.shard.is_open()
@@ -409,7 +356,7 @@ impl ShardTable {
     }
 
     pub fn update_shard_metrics_for_source_uid(&self, source_uid: &SourceUid) {
-        let Some(table_entry) = self.table_entries.get(source_uid) else {
+        let Some(shard_entries) = self.table_entries.get(source_uid) else {
             return;
         };
         let index_id = source_uid.index_uid.index_id.as_str();
@@ -418,7 +365,7 @@ impl ShardTable {
         // If `index_label(index_id)` returns `index_id`, then per-index metrics are enabled and we
         // can update the metrics for this specific index.
         if index_label == index_id {
-            let shard_stats = table_entry.shards_stats();
+            let shard_stats = ShardStats::from_shard_entries(shard_entries.values());
             let labels = label_values!(INDEX_ID_LABEL_NAMES => index_label.to_string());
             gauge!(parent: OPEN_SHARDS, labels: [labels]).set(shard_stats.num_open_shards as f64);
             gauge!(parent: CLOSED_SHARDS, labels: [labels])
@@ -446,7 +393,7 @@ impl ShardTable {
         source_uid: &SourceUid,
         shard_infos: &ShardInfos,
     ) -> ShardStats {
-        let Some(table_entry) = self.table_entries.get_mut(source_uid) else {
+        let Some(shard_entries) = self.table_entries.get_mut(source_uid) else {
             return ShardStats::default();
         };
         for shard_info in shard_infos {
@@ -457,7 +404,7 @@ impl ShardTable {
                 long_term_ingestion_rate,
             } = shard_info;
 
-            if let Some(shard_entry) = table_entry.shard_entries.get_mut(shard_id) {
+            if let Some(shard_entry) = shard_entries.get_mut(shard_id) {
                 shard_entry.short_term_ingestion_rate = *short_term_ingestion_rate;
                 shard_entry.long_term_ingestion_rate = *long_term_ingestion_rate;
                 // `ShardInfos` are broadcasted via Chitchat and eventually consistent. As a
@@ -467,19 +414,19 @@ impl ShardTable {
                 }
             }
         }
-        table_entry.shards_stats()
+        ShardStats::from_shard_entries(shard_entries.values())
     }
 
     /// Sets the state of the shards identified by their index UID, source ID, and shard IDs to
     /// `Closed`.
     pub fn close_shards(&mut self, source_uid: &SourceUid, shard_ids: &[ShardId]) -> Vec<ShardId> {
-        let Some(table_entry) = self.table_entries.get_mut(source_uid) else {
+        let Some(shard_entries) = self.table_entries.get_mut(source_uid) else {
             return Vec::new();
         };
         let mut closed_shard_ids = Vec::new();
 
         for shard_id in shard_ids {
-            if let Some(shard_entry) = table_entry.shard_entries.get_mut(shard_id) {
+            if let Some(shard_entry) = shard_entries.get_mut(shard_id) {
                 if !shard_entry.is_closed() {
                     shard_entry.set_shard_state(ShardState::Closed);
                     closed_shard_ids.push(shard_id.clone());
@@ -499,12 +446,12 @@ impl ShardTable {
 
     /// Removes the shards identified by their index UID, source ID, and shard IDs.
     pub fn delete_shards(&mut self, source_uid: &SourceUid, shard_ids: &[ShardId]) {
-        let Some(table_entry) = self.table_entries.get_mut(source_uid) else {
+        let Some(shard_entries) = self.table_entries.get_mut(source_uid) else {
             return;
         };
         let mut shard_entries_to_remove: Vec<ShardEntry> = Vec::new();
         for shard_id in shard_ids {
-            if let Some(shard_entry) = table_entry.shard_entries.remove(shard_id) {
+            if let Some(shard_entry) = shard_entries.remove(shard_id) {
                 shard_entries_to_remove.push(shard_entry);
             } else {
                 warn!(shard=%shard_id, "deleting a non-existing shard");
@@ -532,6 +479,41 @@ pub(crate) struct ShardStats {
     pub avg_long_term_ingestion_rate: f32,
 }
 
+impl ShardStats {
+    fn from_shard_entries<'a>(shard_entries: impl IntoIterator<Item = &'a ShardEntry>) -> Self {
+        let mut num_open_shards = 0;
+        let mut num_closed_shards = 0;
+        let mut short_term_ingestion_rate_sum = 0;
+        let mut long_term_ingestion_rate_sum = 0;
+
+        for shard_entry in shard_entries {
+            if shard_entry.is_open() {
+                num_open_shards += 1;
+                short_term_ingestion_rate_sum += shard_entry.short_term_ingestion_rate.0 as usize;
+                long_term_ingestion_rate_sum += shard_entry.long_term_ingestion_rate.0 as usize;
+            } else if shard_entry.is_closed() {
+                num_closed_shards += 1;
+            }
+        }
+        let avg_short_term_ingestion_rate = if num_open_shards > 0 {
+            short_term_ingestion_rate_sum as f32 / num_open_shards as f32
+        } else {
+            0.0
+        };
+        let avg_long_term_ingestion_rate = if num_open_shards > 0 {
+            long_term_ingestion_rate_sum as f32 / num_open_shards as f32
+        } else {
+            0.0
+        };
+        ShardStats {
+            num_open_shards,
+            num_closed_shards,
+            avg_short_term_ingestion_rate,
+            avg_long_term_ingestion_rate,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -541,14 +523,12 @@ mod tests {
 
     use super::*;
 
-    impl ShardTableEntry {
-        pub fn shards(&self) -> Vec<Shard> {
-            self.shard_entries
-                .values()
-                .map(|shard_entry| shard_entry.shard.clone())
-                .sorted_unstable_by(|left, right| left.shard_id.cmp(&right.shard_id))
-                .collect()
-        }
+    fn sorted_shards(shard_entries: &FnvHashMap<ShardId, ShardEntry>) -> Vec<Shard> {
+        shard_entries
+            .values()
+            .map(|shard_entry| shard_entry.shard.clone())
+            .sorted_unstable_by(|left, right| left.shard_id.cmp(&right.shard_id))
+            .collect()
     }
 
     impl ShardTable {
@@ -605,8 +585,8 @@ mod tests {
             index_uid,
             source_id,
         };
-        let table_entry = shard_table.table_entries.get(&source_uid).unwrap();
-        assert!(table_entry.shard_entries.is_empty());
+        let shard_entries = shard_table.table_entries.get(&source_uid).unwrap();
+        assert!(shard_entries.is_empty());
     }
 
     #[test]
@@ -662,8 +642,7 @@ mod tests {
             index_uid: index_uid_0.clone(),
             source_id: source_id.clone(),
         };
-        let table_entry = shard_table.table_entries.get(&source_uid).unwrap();
-        let shards = table_entry.shards();
+        let shards = sorted_shards(shard_table.table_entries.get(&source_uid).unwrap());
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0], shard_01);
 
@@ -671,7 +650,6 @@ mod tests {
             .table_entries
             .get_mut(&source_uid)
             .unwrap()
-            .shard_entries
             .get_mut(&ShardId::from(1))
             .unwrap()
             .set_shard_state(ShardState::Unavailable);
@@ -697,8 +675,7 @@ mod tests {
             index_uid: index_uid_0.clone(),
             source_id: source_id.clone(),
         };
-        let table_entry = shard_table.table_entries.get(&source_uid).unwrap();
-        let shards = table_entry.shards();
+        let shards = sorted_shards(shard_table.table_entries.get(&source_uid).unwrap());
         assert_eq!(shards.len(), 2);
         assert_eq!(shards[0].shard_state(), ShardState::Unavailable);
         assert_eq!(shards[1], shard_02);
@@ -928,8 +905,7 @@ mod tests {
         );
         assert_eq!(closed_shard_ids, &[ShardId::from(1)]);
 
-        let table_entry = shard_table.table_entries.get(&source_uid_0).unwrap();
-        let shards = table_entry.shards();
+        let shards = sorted_shards(shard_table.table_entries.get(&source_uid_0).unwrap());
         assert_eq!(shards[0].shard_state(), ShardState::Closed);
     }
 
@@ -982,13 +958,12 @@ mod tests {
 
         assert_eq!(shard_table.table_entries.len(), 2);
 
-        let table_entry = shard_table.table_entries.get(&source_uid_0).unwrap();
-        let shards = table_entry.shards();
+        let shards = sorted_shards(shard_table.table_entries.get(&source_uid_0).unwrap());
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0], shard_01);
 
-        let table_entry = shard_table.table_entries.get(&source_uid_1).unwrap();
-        assert!(table_entry.is_empty());
+        let shard_entries = shard_table.table_entries.get(&source_uid_1).unwrap();
+        assert!(shard_entries.is_empty());
     }
 
     #[test]

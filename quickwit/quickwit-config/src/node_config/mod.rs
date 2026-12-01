@@ -184,7 +184,7 @@ pub struct TlsConfig {
 impl TlsConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
-            !self.cert_poll_interval.is_zero(),
+            !self.cert_poll_interval.as_duration().is_zero(),
             "`tls.cert_poll_interval` must be greater than zero, got `{}`",
             self.cert_poll_interval
         );
@@ -340,7 +340,7 @@ impl CompactorConfig {
     pub fn decommission_timeout(&self) -> Duration {
         quickwit_common::get_duration_from_env(
             "QW_COMPACTOR_DECOMMISSION_TIMEOUT",
-            Duration::from(self.decommission_timeout.clone()),
+            self.decommission_timeout.as_duration(),
         )
     }
 
@@ -922,33 +922,43 @@ pub struct IngestApiConfig {
     /// Maximum size of a request body after decompression.
     pub max_decompressed_body_size: ByteSize,
     /// (hidden) Targeted throughput for each shard
+    #[doc(hidden)]
     pub shard_throughput_limit: ByteSize,
     /// (hidden) Maximum accumulated throughput capacity for underutilized
     /// shards, allowing the throughput limit to be temporarily exceeded
+    #[doc(hidden)]
     pub shard_burst_limit: ByteSize,
     /// (hidden) new_shard_count = ceil(old_shard_count * shard_scale_up_factor)
     ///
     /// Setting this too high will be cancelled out by the arbiter that prevents
     /// creating too many shards at once.
+    #[doc(hidden)]
     pub shard_scale_up_factor: f32,
     /// (hidden) Scale up when the average short-term ingestion rate per shard reaches this
     /// fraction of `shard_throughput_limit`
+    #[doc(hidden)]
     pub shard_scale_up_short_term_ratio: f32,
     /// (hidden) Scale up only while the average long-term ingestion rate per shard stays at or
     /// above this fraction of `shard_throughput_limit`
+    #[doc(hidden)]
     pub shard_scale_up_long_term_ratio: f32,
     /// (hidden) Scale down when the average long-term ingestion rate per shard falls to this
     /// fraction of `shard_throughput_limit`
+    #[doc(hidden)]
     pub shard_scale_down_ratio: f32,
     /// (hidden) Minimum time between two scale up operations of a source, once its burst of
     /// `shard_scale_up_burst` operations is used up
+    #[doc(hidden)]
     pub shard_scale_up_interval: HumanDuration,
     /// (hidden) Maximum number of scale up operations a source can perform back to back
+    #[doc(hidden)]
     pub shard_scale_up_burst: NonZeroU64,
     /// (hidden) Minimum time between two scale down operations of a source, once its burst of
     /// `shard_scale_down_burst` operations is used up
+    #[doc(hidden)]
     pub shard_scale_down_interval: HumanDuration,
     /// (hidden) Maximum number of scale down operations a source can perform back to back
+    #[doc(hidden)]
     pub shard_scale_down_burst: NonZeroU64,
     #[serde(default)]
     pub grpc_compression_algorithm: Option<CompressionAlgorithm>,
@@ -1005,7 +1015,7 @@ impl IngestApiConfig {
     pub fn decommission_timeout(&self) -> Duration {
         quickwit_common::get_duration_from_env(
             "QW_INGEST_DECOMMISSION_TIMEOUT",
-            Duration::from(self.decommission_timeout.clone()),
+            self.decommission_timeout.as_duration(),
         )
     }
 
@@ -1083,11 +1093,11 @@ impl IngestApiConfig {
             self.shard_scale_up_short_term_ratio,
         );
         ensure!(
-            !Duration::from(self.shard_scale_up_interval.clone()).is_zero(),
+            !self.shard_scale_up_interval.as_duration().is_zero(),
             "shard_scale_up_interval must be greater than 0"
         );
         ensure!(
-            !Duration::from(self.shard_scale_down_interval.clone()).is_zero(),
+            !self.shard_scale_down_interval.as_duration().is_zero(),
             "shard_scale_down_interval must be greater than 0"
         );
         Ok(())
@@ -1973,12 +1983,12 @@ mod tests {
     fn test_ingest_api_shard_scaling_rate_limits() {
         let default_config = IngestApiConfig::default();
         assert_eq!(
-            Duration::from(default_config.shard_scale_up_interval.clone()),
+            default_config.shard_scale_up_interval.as_duration(),
             Duration::from_secs(12)
         );
         assert_eq!(default_config.shard_scale_up_burst.get(), 5);
         assert_eq!(
-            Duration::from(default_config.shard_scale_down_interval.clone()),
+            default_config.shard_scale_down_interval.as_duration(),
             Duration::from_mins(1)
         );
         assert_eq!(default_config.shard_scale_down_burst.get(), 1);
@@ -1994,12 +2004,12 @@ mod tests {
         .unwrap();
         assert!(ingest_api_config.validate().is_ok());
         assert_eq!(
-            Duration::from(ingest_api_config.shard_scale_up_interval.clone()),
+            ingest_api_config.shard_scale_up_interval.as_duration(),
             Duration::from_secs(6)
         );
         assert_eq!(ingest_api_config.shard_scale_up_burst.get(), 10);
         assert_eq!(
-            Duration::from(ingest_api_config.shard_scale_down_interval.clone()),
+            ingest_api_config.shard_scale_down_interval.as_duration(),
             Duration::from_secs(30)
         );
         assert_eq!(ingest_api_config.shard_scale_down_burst.get(), 2);
