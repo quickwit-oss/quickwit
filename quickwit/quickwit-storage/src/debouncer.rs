@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
-use tracing::Instrument;
+use tracing::{Instrument, Span};
 
 use crate::{StorageErrorKind, StorageResult};
 
@@ -68,6 +68,7 @@ enum StreamItem {
 }
 
 type OpenSender = oneshot::Sender<StorageResult<mpsc::Receiver<StreamItem>>>;
+type JoiningReader = (OpenSender, Span);
 pub(crate) type OpenStreamFuture =
     BoxFuture<'static, StorageResult<Box<dyn AsyncRead + Send + Unpin>>>;
 
@@ -76,7 +77,7 @@ struct StreamGroup {
     // producer task before dropping the reader registration channel.
     _producer_task: AbortOnDropHandle<()>,
     // The producer task owns the receiver, so its termination fails callers waiting to open.
-    joining_readers: mpsc::UnboundedSender<OpenSender>,
+    joining_readers: mpsc::UnboundedSender<JoiningReader>,
 }
 
 impl StreamDebouncer {
@@ -89,7 +90,7 @@ impl StreamDebouncer {
     ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
         let key = (uri.clone(), path.to_owned(), range);
         let (open_sender, open_receiver) = oneshot::channel();
-        let group = self.join_or_start_group(key, open_sender, open_stream);
+        let group = self.join_or_start_group(key, (open_sender, Span::current()), open_stream);
         let item_receiver = open_receiver.await.map_err(|_| {
             StorageErrorKind::Internal.with_error(anyhow::anyhow!("stream producer stopped"))
         })??;
@@ -110,7 +111,7 @@ impl StreamDebouncer {
     fn join_or_start_group(
         &self,
         key: DebouncerKey,
-        mut reader: OpenSender,
+        mut reader: JoiningReader,
         open_stream: OpenStreamFuture,
     ) -> Arc<StreamGroup> {
         let mut registry = self.groups.lock().unwrap();
@@ -127,9 +128,11 @@ impl StreamDebouncer {
         joining_readers_sender
             .send(reader)
             .expect("receiver is still owned here");
-        let task = tokio::spawn(
-            share_stream(open_stream, join_deadline, joining_readers_receiver).in_current_span(),
-        );
+        let task = tokio::spawn(share_stream(
+            open_stream,
+            join_deadline,
+            joining_readers_receiver,
+        ));
         let group = Arc::new(StreamGroup {
             _producer_task: AbortOnDropHandle::new(task),
             joining_readers: joining_readers_sender,
@@ -148,14 +151,28 @@ impl StreamDebouncer {
 async fn share_stream(
     open_stream: OpenStreamFuture,
     join_deadline: Instant,
-    mut joining_readers: mpsc::UnboundedReceiver<OpenSender>,
+    mut joining_readers: mpsc::UnboundedReceiver<JoiningReader>,
 ) {
     tokio::time::sleep_until(join_deadline).await;
     // Callers arriving after this point start a new stream group.
     joining_readers.close();
-    let stream = open_stream.await;
+    let mut open_senders = Vec::new();
+    let mut stream_span = None;
+    while let Some((open_sender, span)) = joining_readers.recv().await {
+        if open_sender.is_closed() {
+            continue;
+        }
+        if stream_span.is_none() {
+            stream_span = Some(span);
+        }
+        open_senders.push(open_sender);
+    }
+    let Some(stream_span) = stream_span else {
+        return;
+    };
+    let stream = open_stream.instrument(stream_span).await;
     let mut senders = Vec::new();
-    while let Some(open_sender) = joining_readers.recv().await {
+    for open_sender in open_senders {
         match &stream {
             Ok(_) => {
                 let (sender, receiver) = mpsc::channel(READER_CHANNEL_CAPACITY);
@@ -396,5 +413,46 @@ mod tests {
                 .kind(),
             StorageErrorKind::Internal
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_open_stream_uses_surviving_caller_span() {
+        let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let observed_span = Arc::new(Mutex::new(None));
+        let observed_span_clone = observed_span.clone();
+        let debouncer = StreamDebouncer::default();
+        let uri = Uri::for_test("ram:///bucket");
+        let open_stream: OpenStreamFuture = Box::pin(async move {
+            *observed_span_clone.lock().unwrap() =
+                Span::current().metadata().map(|meta| meta.name());
+            Ok(Box::new(io::Cursor::new(b"abc".to_vec())) as Box<dyn AsyncRead + Send + Unpin>)
+        });
+
+        let cancelled_span = tracing::info_span!("cancelled_caller");
+        let surviving_span = tracing::info_span!("surviving_caller");
+        let mut cancelled = Box::pin(
+            debouncer
+                .get_slice_stream(&uri, Path::new("file"), 0..3, open_stream)
+                .instrument(cancelled_span),
+        );
+        assert!(poll!(&mut cancelled).is_pending());
+
+        let mut surviving = Box::pin(
+            debouncer
+                .get_slice_stream(
+                    &uri,
+                    Path::new("file"),
+                    0..3,
+                    Box::pin(async { unreachable!("waiter must coalesce onto existing group") }),
+                )
+                .instrument(surviving_span),
+        );
+        assert!(poll!(&mut surviving).is_pending());
+
+        drop(cancelled);
+        surviving.await.unwrap();
+        assert_eq!(*observed_span.lock().unwrap(), Some("surviving_caller"));
     }
 }
