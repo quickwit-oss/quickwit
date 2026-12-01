@@ -32,7 +32,7 @@ use crate::{
 /// A point-in-time copy of the [`DownloadCounters`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DownloadSnapshot {
-    /// Bytes of every successfully fulfilled read.
+    /// Sum of the sampled byte counts in `bytes_by_component`.
     pub num_bytes: u64,
     /// Number of calls to a read method.
     pub num_requests: u64,
@@ -42,14 +42,10 @@ pub struct DownloadSnapshot {
 
 /// Per-request download counters tracked by [`CountingStorage`].
 ///
-/// `bytes` accumulates the size of every successfully fulfilled read; `requests`
-/// counts each call to a read method. Every counted read additionally adds its bytes to the
-/// split data type it belongs to in `component_bytes`. Counters are atomic so a single instance can
-/// be shared across the wrapper clones used internally by lower storage layers (`HotDirectory`,
-/// `BundleStorage`, etc.).
+/// Each counted read adds its bytes to the corresponding split data type. Counters are atomic so
+/// the storage wrappers can share them.
 #[derive(Debug)]
 pub struct DownloadCounters {
-    bytes: AtomicU64,
     requests: AtomicU64,
     component_bytes: [AtomicU64; SplitComponent::COUNT],
     split_layout: SplitComponentRanges,
@@ -58,20 +54,21 @@ pub struct DownloadCounters {
 impl DownloadCounters {
     /// Snapshots all the counters.
     pub fn snapshot(&self) -> DownloadSnapshot {
-        let load = |component: SplitComponent| {
-            self.component_bytes[component as usize].load(Ordering::Relaxed)
-        };
+        let component_bytes = self
+            .component_bytes
+            .each_ref()
+            .map(|bytes| bytes.load(Ordering::Relaxed));
         DownloadSnapshot {
-            num_bytes: self.bytes.load(Ordering::Relaxed),
+            num_bytes: component_bytes.iter().sum(),
             num_requests: self.requests.load(Ordering::Relaxed),
             bytes_by_component: DownloadBytesByComponent {
-                term_dict_num_bytes: load(SplitComponent::TermDict),
-                postings_num_bytes: load(SplitComponent::Postings),
-                positions_num_bytes: load(SplitComponent::Positions),
-                fast_fields_num_bytes: load(SplitComponent::FastFields),
-                fieldnorms_num_bytes: load(SplitComponent::FieldNorms),
-                footer_num_bytes: load(SplitComponent::Footer),
-                other_num_bytes: load(SplitComponent::Other),
+                term_dict_num_bytes: component_bytes[SplitComponent::TermDict as usize],
+                postings_num_bytes: component_bytes[SplitComponent::Postings as usize],
+                positions_num_bytes: component_bytes[SplitComponent::Positions as usize],
+                fast_fields_num_bytes: component_bytes[SplitComponent::FastFields as usize],
+                fieldnorms_num_bytes: component_bytes[SplitComponent::FieldNorms as usize],
+                footer_num_bytes: component_bytes[SplitComponent::Footer as usize],
+                other_num_bytes: component_bytes[SplitComponent::Other as usize],
             },
         }
     }
@@ -83,7 +80,6 @@ impl DownloadCounters {
     }
 
     fn record_read(&self, path: &Path, start: u64, num_bytes: u64) {
-        self.bytes.fetch_add(num_bytes, Ordering::Relaxed);
         self.requests.fetch_add(1, Ordering::Relaxed);
         let component = self.split_layout.classify(path, start, num_bytes);
         self.component_bytes[component as usize].fetch_add(num_bytes, Ordering::Relaxed);
@@ -115,7 +111,6 @@ impl CountingStorage {
         footer_range: Range<u64>,
     ) -> (Arc<dyn Storage>, Arc<DownloadCounters>) {
         let counters = Arc::new(DownloadCounters {
-            bytes: AtomicU64::default(),
             requests: AtomicU64::default(),
             component_bytes: Default::default(),
             split_layout: SplitComponentRanges::new(split_file, footer_range),

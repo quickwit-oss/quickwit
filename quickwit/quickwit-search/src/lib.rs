@@ -550,7 +550,15 @@ mod stats_merge_tests {
             warmup_microsecs: 1_000_000,
             wait_for_cpu_pool_microsecs: 10_000_000,
             cpu_search_microsecs: 100_000_000,
-            download_bytes_by_component: None,
+            download_bytes_by_component: Some(DownloadBytesByComponent {
+                term_dict_num_bytes: 10,
+                postings_num_bytes: 11,
+                positions_num_bytes: 12,
+                fast_fields_num_bytes: 13,
+                fieldnorms_num_bytes: 14,
+                footer_num_bytes: 15,
+                other_num_bytes: 25,
+            }),
         };
         let other = SplitResourceStats {
             split_num_docs: 2,
@@ -569,7 +577,7 @@ mod stats_merge_tests {
                 fast_fields_num_bytes: 4,
                 fieldnorms_num_bytes: 5,
                 footer_num_bytes: 6,
-                other_num_bytes: 7,
+                other_num_bytes: 179,
             }),
         };
         // Destructure on the proto type itself so a newly-added field forces
@@ -591,7 +599,15 @@ mod stats_merge_tests {
         add_split_stats(&mut acc, &other);
         assert_eq!(
             acc.download_bytes_by_component,
-            other.download_bytes_by_component
+            Some(DownloadBytesByComponent {
+                term_dict_num_bytes: 11,
+                postings_num_bytes: 13,
+                positions_num_bytes: 15,
+                fast_fields_num_bytes: 17,
+                fieldnorms_num_bytes: 19,
+                footer_num_bytes: 21,
+                other_num_bytes: 204,
+            })
         );
 
         assert_eq!(acc.split_num_docs, 3);
@@ -603,6 +619,33 @@ mod stats_merge_tests {
         assert_eq!(acc.warmup_microsecs, 3_000_000);
         assert_eq!(acc.wait_for_cpu_pool_microsecs, 30_000_000);
         assert_eq!(acc.cpu_search_microsecs, 300_000_000);
+    }
+
+    #[test]
+    fn test_add_split_stats_preserves_breakdown_when_one_side_is_missing() {
+        let breakdown = DownloadBytesByComponent {
+            postings_num_bytes: 20,
+            ..Default::default()
+        };
+        let with_breakdown = SplitResourceStats {
+            download_num_bytes: 20,
+            download_bytes_by_component: Some(breakdown),
+            ..Default::default()
+        };
+        let without_breakdown = SplitResourceStats {
+            download_num_bytes: 10,
+            ..Default::default()
+        };
+
+        // Both merge orders keep the available breakdown and count all downloaded bytes.
+        for (mut acc, other) in [
+            (with_breakdown, without_breakdown),
+            (without_breakdown, with_breakdown),
+        ] {
+            add_split_stats(&mut acc, &other);
+            assert_eq!(acc.download_num_bytes, 30);
+            assert_eq!(acc.download_bytes_by_component, Some(breakdown));
+        }
     }
 
     #[test]

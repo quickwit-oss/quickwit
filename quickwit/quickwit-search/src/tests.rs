@@ -2891,3 +2891,64 @@ fn test_global_doc_address_ser_deser() {
     let doc_address_deser: GlobalDocAddress = doc_address_string.parse().unwrap();
     assert_eq!(doc_address_deser, doc_address);
 }
+
+#[tokio::test]
+async fn test_leaf_search_download_breakdown() -> anyhow::Result<()> {
+    let index_id = "download-breakdown-index";
+    let doc_mapping = r#"
+        field_mappings:
+          - name: body
+            type: text
+            record: position
+    "#;
+    let sandbox = TestSandbox::create(index_id, doc_mapping, "{}", &["body"]).await?;
+    let docs: Vec<_> = (0..5_000)
+        .map(|i| json!({"body": format!("word{i} common term{}", i % 97)}))
+        .collect();
+    sandbox.add_documents(docs).await?;
+    let splits: Vec<_> = list_all_splits(vec![sandbox.index_uid()], &sandbox.metastore())
+        .await?
+        .iter()
+        .map(extract_split_and_footer_offsets)
+        .collect();
+    assert_eq!(splits.len(), 1);
+
+    let context = Arc::new(SearcherContext::for_test());
+    let query = query_ast_from_user_text("body:\"common term1\"", None).parse_user_query(&[])?;
+    let request = Arc::new(SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: serde_json::to_string(&query)?,
+        max_hits: 10,
+        ..Default::default()
+    });
+    let response = single_doc_mapping_leaf_search(
+        context,
+        request,
+        sandbox.storage(),
+        splits,
+        sandbox.doc_mapper(),
+    )
+    .await?;
+    assert_eq!(response.num_hits, 52);
+    let stats = response.resource_stats.expect("leaf resource stats");
+    assert_eq!(stats.localexec_num_splits, 1);
+    let split_stats = stats.split_resources_sum.expect("local split stats");
+    let breakdown = split_stats
+        .download_bytes_by_component
+        .expect("download breakdown");
+    assert!(breakdown.footer_num_bytes > 0);
+    assert!(breakdown.postings_num_bytes > 0 || breakdown.positions_num_bytes > 0);
+    assert_eq!(breakdown.other_num_bytes, 0);
+    assert_eq!(
+        split_stats.download_num_bytes,
+        breakdown.term_dict_num_bytes
+            + breakdown.postings_num_bytes
+            + breakdown.positions_num_bytes
+            + breakdown.fast_fields_num_bytes
+            + breakdown.fieldnorms_num_bytes
+            + breakdown.footer_num_bytes
+            + breakdown.other_num_bytes
+    );
+    sandbox.assert_quit().await;
+    Ok(())
+}

@@ -81,6 +81,7 @@ impl SplitComponentRanges {
             let mut bundle_ranges: Vec<(Range<u64>, SplitComponent)> = bundle_file_ranges
                 .files
                 .iter()
+                .filter(|(_, range)| !range.is_empty())
                 .map(|(path, range)| (range.clone(), SplitComponent::from_bundle_file(path)))
                 .collect();
             bundle_ranges.sort_by_key(|(range, _)| range.start);
@@ -126,8 +127,8 @@ mod tests {
 
     #[test]
     fn test_split_component_ranges_classify() {
-        let ranges = SplitComponentRanges::new(PathBuf::from("split.split"), 100..150);
         let split_path = Path::new("split.split");
+        let ranges = SplitComponentRanges::new(split_path.to_path_buf(), 100..150);
         assert_eq!(ranges.classify(split_path, 100, 50), SplitComponent::Footer);
         assert_eq!(ranges.classify(split_path, 0, 5), SplitComponent::Other);
 
@@ -171,5 +172,21 @@ mod tests {
             ranges.classify(Path::new("other.split"), 0, 10),
             SplitComponent::Other
         );
+    }
+
+    #[test]
+    fn test_split_component_ranges_ignores_empty_files() {
+        let split_path = Path::new("split.split");
+        let ranges = SplitComponentRanges::new(split_path.to_path_buf(), 30..50);
+        let files = [
+            (PathBuf::from("empty.pos"), 10..10),
+            (PathBuf::from("seg.idx"), 10..30),
+        ]
+        .into_iter()
+        .collect();
+        ranges.set_bundle_file_ranges(&BundleFileRanges { files });
+
+        assert_eq!(ranges.bundle_ranges.get().unwrap().len(), 1);
+        assert_eq!(ranges.classify(split_path, 10, 5), SplitComponent::Postings);
     }
 }
