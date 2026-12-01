@@ -21,6 +21,7 @@ use anyhow::Context;
 use futures::future::try_join_all;
 use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
+use prost::Message;
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::shared_consts;
 use quickwit_common::thread_pool::with_priority::Priority;
@@ -816,6 +817,8 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
             .leaf_num_calls_including_retries
             .load(Ordering::Relaxed),
         num_failed_splits = progress.num_failed_splits,
+        leaf_response_bytes_sum = progress.leaf_response_bytes_sum,
+        leaf_response_bytes_max = progress.leaf_response_bytes_max,
         leaf_wall_times_microsecs_avg,
         leaf_wall_times_microsecs_second_slowest,
         wleaf_wall_time_microsecs = leaf_worst.map(|lw| lw.wall_time_microsecs),
@@ -917,6 +920,9 @@ pub(crate) struct RootSearchProgress {
     num_targeted_splits: Option<usize>,
     num_successful_splits: u64,
     num_failed_splits: u64,
+    // Protobuf encoded sizes of observed leaf responses
+    leaf_response_bytes_sum: u64,
+    leaf_response_bytes_max: u64,
     query_complexity_factor: Option<f32>,
 }
 
@@ -938,6 +944,11 @@ impl RootSearchProgress {
         let mut completed = Vec::new();
         while let Some(result) = responses.next().await {
             let response = result?;
+            // Track bytes here, not in record_response, which also receives synthetic
+            // metadata-count responses.
+            let response_bytes = response.encoded_len() as u64;
+            self.leaf_response_bytes_sum += response_bytes;
+            self.leaf_response_bytes_max = self.leaf_response_bytes_max.max(response_bytes);
             self.record_response(&response);
             completed.push(response);
         }
@@ -2182,6 +2193,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
+            let response_bytes = response.encode_to_vec().len() as u64;
             let remaining = futures::stream::once(async move {
                 if fail {
                     Err(SearchError::Internal("leaf failed".to_string()))
@@ -2198,10 +2210,44 @@ mod tests {
                 drop(search);
             }
             assert_eq!(progress.num_successful_splits, 3);
+            assert_eq!(progress.leaf_response_bytes_sum, response_bytes);
+            assert_eq!(progress.leaf_response_bytes_max, response_bytes);
             let stats = progress.resource_stats().unwrap();
             assert_eq!(stats.leaf_wall_times_microsecs, vec![41]);
             assert_eq!(stats.leaf_resources_sum.unwrap().localexec_num_docs, 17);
         }
+    }
+
+    #[tokio::test]
+    async fn test_root_progress_tracks_leaf_response_bytes() {
+        let mut progress = RootSearchProgress::default();
+        let responses = vec![
+            LeafSearchResponse {
+                intermediate_aggregation_result: Some(vec![42; 256]),
+                ..Default::default()
+            },
+            LeafSearchResponse {
+                num_hits: 7,
+                ..Default::default()
+            },
+            LeafSearchResponse::default(),
+        ];
+
+        let total_bytes: u64 = responses
+            .iter()
+            .map(|response| response.encode_to_vec().len() as u64)
+            .sum();
+        let max_bytes: u64 = responses
+            .iter()
+            .map(|response| response.encode_to_vec().len() as u64)
+            .max()
+            .unwrap();
+        progress
+            .collect_responses(futures::stream::iter(responses.into_iter().map(Ok)))
+            .await
+            .unwrap();
+        assert_eq!(progress.leaf_response_bytes_sum, total_bytes);
+        assert_eq!(progress.leaf_response_bytes_max, max_bytes);
     }
 
     #[track_caller]
