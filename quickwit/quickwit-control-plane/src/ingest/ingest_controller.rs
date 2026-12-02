@@ -79,6 +79,8 @@ const CLOSE_SHARDS_UPON_REBALANCE_DELAY: Duration = if cfg!(test) {
 
 const FIRE_AND_FORGET_TIMEOUT: Duration = Duration::from_secs(3);
 
+const MIN_SHARDS_FLOOR: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+
 /// Spawns a new task to execute the given future,
 /// and stops polling it/drops it after a timeout.
 ///
@@ -523,7 +525,13 @@ impl IngestController {
         // The index may have been deleted since the ingester sent this update.
         let Some(min_shards) = model
             .index_metadata(&local_shards_update.source_uid.index_uid)
-            .map(|index_metadata| index_metadata.index_config.ingest_settings.min_shards)
+            .map(|index_metadata| {
+                index_metadata
+                    .index_config
+                    .ingest_settings
+                    .min_shards
+                    .max(MIN_SHARDS_FLOOR)
+            })
         else {
             warn!(
                 index_uid=%local_shards_update.source_uid.index_uid,
@@ -612,6 +620,7 @@ impl IngestController {
                     .index_config
                     .ingest_settings
                     .min_shards
+                    .max(MIN_SHARDS_FLOOR)
                     .get();
                 let source_uid = SourceUid {
                     index_uid,
@@ -1684,30 +1693,66 @@ mod tests {
             let index_uid_1 = index_uid_1.clone();
 
             move |request| {
-                assert_eq!(request.subrequests.len(), 1);
-                assert_eq!(request.subrequests[0].index_uid(), &index_uid_1);
-                assert_eq!(request.subrequests[0].source_id, source_id);
-                assert_eq!(request.subrequests[0].doc_mapping_uid(), doc_mapping_uid_1);
+                assert_eq!(request.subrequests.len(), 3);
 
-                let subresponses = vec![metastore::OpenShardSubresponse {
-                    subrequest_id: 1,
-                    open_shard: Some(Shard {
-                        index_uid: index_uid_1.clone().into(),
-                        source_id: source_id.to_string(),
-                        shard_id: Some(ShardId::from(1)),
-                        shard_state: ShardState::Open as i32,
-                        ingester_id: "test-ingester-2".to_string(),
-                        doc_mapping_uid: Some(doc_mapping_uid_1),
-                        ..Default::default()
-                    }),
-                }];
+                let mut subresponses = Vec::new();
+
+                for subrequest in &request.subrequests {
+                    assert_eq!(subrequest.index_uid(), &index_uid_1);
+                    assert_eq!(subrequest.source_id, source_id);
+                    assert_eq!(subrequest.doc_mapping_uid(), doc_mapping_uid_1);
+
+                    subresponses.push(metastore::OpenShardSubresponse {
+                        subrequest_id: subrequest.subrequest_id,
+                        open_shard: Some(Shard {
+                            index_uid: index_uid_1.clone().into(),
+                            source_id: source_id.to_string(),
+                            shard_id: subrequest.shard_id.clone(),
+                            shard_state: ShardState::Open as i32,
+                            ingester_id: subrequest.ingester_id.clone(),
+                            doc_mapping_uid: Some(doc_mapping_uid_1),
+                            ..Default::default()
+                        }),
+                    });
+                }
                 let response = metastore::OpenShardsResponse { subresponses };
                 Ok(response)
             }
         });
         let metastore = MetastoreServiceClient::from_mock(mock_metastore);
 
-        let mock_ingester = MockIngesterService::new();
+        let mut mock_ingester = MockIngesterService::new();
+        let index_uid_1_clone = index_uid_1.clone();
+        mock_ingester
+            .expect_init_shards()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.subrequests.len(), 1);
+
+                let shard = request.subrequests[0].shard();
+                assert_eq!(shard.index_uid(), &index_uid_1_clone);
+                assert_eq!(shard.ingester_id, "test-ingester-1");
+
+                let successes = vec![InitShardSuccess {
+                    subrequest_id: request.subrequests[0].subrequest_id,
+                    shard: Some(shard.clone()),
+                }];
+                let response = InitShardsResponse {
+                    successes,
+                    failures: Vec::new(),
+                };
+                Ok(response)
+            });
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                let response = AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                };
+                Ok(response)
+            });
         let client = IngesterServiceClient::from_mock(mock_ingester);
 
         let ingester_pool = IngesterPool::default();
@@ -1722,19 +1767,21 @@ mod tests {
             .expect_init_shards()
             .once()
             .returning(move |request| {
-                assert_eq!(request.subrequests.len(), 1);
+                assert_eq!(request.subrequests.len(), 2);
 
-                let subrequest = &request.subrequests[0];
+                let mut successes = Vec::new();
 
-                let shard = subrequest.shard();
-                assert_eq!(shard.index_uid(), &index_uid_1_clone);
-                assert_eq!(shard.source_id, source_id);
-                assert_eq!(shard.ingester_id, "test-ingester-2");
+                for subrequest in &request.subrequests {
+                    let shard = subrequest.shard();
+                    assert_eq!(shard.index_uid(), &index_uid_1_clone);
+                    assert_eq!(shard.source_id, source_id);
+                    assert_eq!(shard.ingester_id, "test-ingester-2");
 
-                let successes = vec![InitShardSuccess {
-                    subrequest_id: request.subrequests[0].subrequest_id,
-                    shard: Some(shard.clone()),
-                }];
+                    successes.push(InitShardSuccess {
+                        subrequest_id: subrequest.subrequest_id,
+                        shard: Some(shard.clone()),
+                    });
+                }
                 let response = InitShardsResponse {
                     successes,
                     failures: Vec::new(),
@@ -1746,12 +1793,12 @@ mod tests {
             .expect_advertise_shards()
             .once()
             .returning(move |request| {
-                assert_eq!(request.shard_pkeys.len(), 1);
+                assert_eq!(request.shard_pkeys.len(), 2);
 
-                let shard_pkey = &request.shard_pkeys[0];
-                assert_eq!(shard_pkey.index_uid(), &index_uid_1_clone);
-                assert_eq!(shard_pkey.source_id, source_id);
-                assert_eq!(shard_pkey.shard_id(), ShardId::from(1));
+                for shard_pkey in &request.shard_pkeys {
+                    assert_eq!(shard_pkey.index_uid(), &index_uid_1_clone);
+                    assert_eq!(shard_pkey.source_id, source_id);
+                }
 
                 let response = AdvertiseShardsResponse {
                     successes: request.shard_pkeys,
@@ -1869,10 +1916,18 @@ mod tests {
         assert_eq!(success.subrequest_id, 1);
         assert_eq!(success.index_uid(), &index_uid_1);
         assert_eq!(success.source_id, source_id);
-        assert_eq!(success.open_shards.len(), 1);
-        assert_eq!(success.open_shards[0].shard_id(), ShardId::from(1));
-        assert_eq!(success.open_shards[0].ingester_id, "test-ingester-2");
-        assert_eq!(success.open_shards[0].doc_mapping_uid(), doc_mapping_uid_1);
+        assert_eq!(success.open_shards.len(), 3);
+
+        let num_shards_on_ingester_2 = success
+            .open_shards
+            .iter()
+            .filter(|shard| shard.ingester_id == "test-ingester-2")
+            .count();
+        assert_eq!(num_shards_on_ingester_2, 2);
+
+        for shard in &success.open_shards {
+            assert_eq!(shard.doc_mapping_uid(), doc_mapping_uid_1);
+        }
 
         let failure = &response.failures[0];
         assert_eq!(failure.subrequest_id, 2);
@@ -1892,7 +1947,7 @@ mod tests {
             GetOrCreateOpenShardsFailureReason::SourceNotFound
         );
 
-        assert_eq!(model.num_shards(), 3);
+        assert_eq!(model.num_shards(), 5);
     }
 
     #[tokio::test]
@@ -1924,19 +1979,21 @@ mod tests {
             .expect_init_shards()
             .once()
             .returning(move |request| {
-                assert_eq!(request.subrequests.len(), 1);
+                assert_eq!(request.subrequests.len(), 3);
 
-                let subrequest = &request.subrequests[0];
+                let mut successes = Vec::new();
 
-                let shard = subrequest.shard();
-                assert_eq!(shard.index_uid(), &index_uid_0);
-                assert_eq!(shard.source_id, source_id);
-                assert_eq!(shard.ingester_id, "test-ingester-1");
+                for subrequest in &request.subrequests {
+                    let shard = subrequest.shard();
+                    assert_eq!(shard.index_uid(), &index_uid_0);
+                    assert_eq!(shard.source_id, source_id);
+                    assert_eq!(shard.ingester_id, "test-ingester-1");
 
-                let successes = vec![InitShardSuccess {
-                    subrequest_id: request.subrequests[0].subrequest_id,
-                    shard: Some(shard.clone()),
-                }];
+                    successes.push(InitShardSuccess {
+                        subrequest_id: subrequest.subrequest_id,
+                        shard: Some(shard.clone()),
+                    });
+                }
                 let response = InitShardsResponse {
                     successes,
                     failures: Vec::new(),
@@ -3074,18 +3131,20 @@ mod tests {
         assert_eq!(shard_entries[0].short_term_ingestion_rate, 1);
 
         // Test update shard ingestion rate with failing scale down.
-        let shards = vec![Shard {
-            index_uid: Some(index_uid.clone()),
-            source_id: source_id.clone(),
-            shard_id: Some(ShardId::from(2)),
-            shard_state: ShardState::Open as i32,
-            ingester_id: "test-ingester".to_string(),
-            ..Default::default()
-        }];
+        let shards = (2..=4u64)
+            .map(|shard_id| Shard {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(shard_id)),
+                shard_state: ShardState::Open as i32,
+                ingester_id: "test-ingester".to_string(),
+                ..Default::default()
+            })
+            .collect();
         model.insert_shards(&index_uid, &source_id, shards);
 
         let shard_entries: Vec<ShardEntry> = model.all_shards().cloned().collect();
-        assert_eq!(shard_entries.len(), 2);
+        assert_eq!(shard_entries.len(), 4);
 
         let mut mock_ingester = MockIngesterService::new();
 
@@ -3131,20 +3190,14 @@ mod tests {
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
         ingester_pool.insert(NodeId::from_str("test-ingester"), ingester);
 
-        let shard_infos = BTreeSet::from_iter([
-            ShardInfo {
-                shard_id: ShardId::from(1),
+        let shard_infos = (1..=4u64)
+            .map(|shard_id| ShardInfo {
+                shard_id: ShardId::from(shard_id),
                 shard_state: ShardState::Open,
                 short_term_ingestion_rate: RateMibPerSec(1),
                 long_term_ingestion_rate: RateMibPerSec(1),
-            },
-            ShardInfo {
-                shard_id: ShardId::from(2),
-                shard_state: ShardState::Open,
-                short_term_ingestion_rate: RateMibPerSec(1),
-                long_term_ingestion_rate: RateMibPerSec(1),
-            },
-        ]);
+            })
+            .collect();
         let local_shards_update = LocalShardsUpdate {
             ingester_id: NodeId::from_str("test-ingester"),
             source_uid: source_uid.clone(),
@@ -3156,20 +3209,14 @@ mod tests {
             .unwrap();
 
         // Test update shard ingestion rate with failing scale up.
-        let shard_infos = BTreeSet::from_iter([
-            ShardInfo {
-                shard_id: ShardId::from(1),
+        let shard_infos = (1..=4u64)
+            .map(|shard_id| ShardInfo {
+                shard_id: ShardId::from(shard_id),
                 shard_state: ShardState::Open,
                 short_term_ingestion_rate: RateMibPerSec(4),
                 long_term_ingestion_rate: RateMibPerSec(4),
-            },
-            ShardInfo {
-                shard_id: ShardId::from(2),
-                shard_state: ShardState::Open,
-                short_term_ingestion_rate: RateMibPerSec(4),
-                long_term_ingestion_rate: RateMibPerSec(4),
-            },
-        ]);
+            })
+            .collect();
         let local_shards_update = LocalShardsUpdate {
             ingester_id: NodeId::from_str("test-ingester"),
             source_uid: source_uid.clone(),
@@ -3276,14 +3323,16 @@ mod tests {
         model.add_index(index_metadata);
         let progress = Progress::default();
 
-        let shards = vec![Shard {
-            index_uid: Some(index_uid.clone()),
-            source_id: source_id.clone(),
-            shard_id: Some(ShardId::from(1)),
-            ingester_id: "test-ingester".to_string(),
-            shard_state: ShardState::Open as i32,
-            ..Default::default()
-        }];
+        let shards = (1..=3u64)
+            .map(|shard_id| Shard {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(shard_id)),
+                ingester_id: "test-ingester".to_string(),
+                shard_state: ShardState::Open as i32,
+                ..Default::default()
+            })
+            .collect();
         model.insert_shards(&index_uid, &source_id, shards);
 
         let mut mock_ingester = MockIngesterService::new();
@@ -3318,12 +3367,14 @@ mod tests {
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
         ingester_pool.insert(NodeId::from_str("test-ingester"), ingester);
 
-        let shard_infos = BTreeSet::from_iter([ShardInfo {
-            shard_id: ShardId::from(1),
-            shard_state: ShardState::Open,
-            short_term_ingestion_rate: RateMibPerSec(4),
-            long_term_ingestion_rate: RateMibPerSec(4),
-        }]);
+        let shard_infos = (1..=3u64)
+            .map(|shard_id| ShardInfo {
+                shard_id: ShardId::from(shard_id),
+                shard_state: ShardState::Open,
+                short_term_ingestion_rate: RateMibPerSec(4),
+                long_term_ingestion_rate: RateMibPerSec(4),
+            })
+            .collect();
         let local_shards_update = LocalShardsUpdate {
             ingester_id: NodeId::from_str("test-ingester"),
             source_uid: source_uid.clone(),
