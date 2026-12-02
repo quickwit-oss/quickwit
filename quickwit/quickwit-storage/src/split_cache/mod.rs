@@ -131,7 +131,7 @@ impl SearchSplitCache {
         path: &Path,
         byte_range: Range<usize>,
     ) -> Option<OwnedBytes> {
-        let result = match self.get_split_file_by_path(storage_root_uri, path).await {
+        let result = match self.get_split_file(storage_root_uri, path).await {
             Some(file) => file.get_range(byte_range).await.ok(),
             None => None,
         };
@@ -146,18 +146,9 @@ impl SearchSplitCache {
         path: &Path,
         byte_range: Range<usize>,
     ) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
-        let file = self.get_split_file_by_path(storage_root_uri, path).await;
+        let file = self.get_split_file(storage_root_uri, path).await;
         crate::metrics::SEARCHER_SPLIT_CACHE.record_get(file.as_ref().map(|_| byte_range.len()));
         Some(Box::new(file?.get_range_stream(byte_range)))
-    }
-
-    async fn get_split_file_by_path(
-        &self,
-        storage_root_uri: &Uri,
-        path: &Path,
-    ) -> Option<SplitFile> {
-        self.get_split_file(split_id_from_path(path)?, storage_root_uri)
-            .await
     }
 
     /// Report the split cache about the existence of new splits.
@@ -176,7 +167,8 @@ impl SearchSplitCache {
 
     // Returns a split guard object. As long as it is not dropped, the
     // split won't be evinced from the cache.
-    async fn get_split_file(&self, split_id: SplitId, storage_uri: &Uri) -> Option<SplitFile> {
+    async fn get_split_file(&self, storage_uri: &Uri, path: &Path) -> Option<SplitFile> {
+        let split_id = split_id_from_path(path)?;
         // We touch before even checking the fd cache in order to update the file's last access time
         // for the file cache.
         let _num_bytes = self

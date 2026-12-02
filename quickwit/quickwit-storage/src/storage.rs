@@ -210,16 +210,11 @@ pub async fn default_get_slice_into<S: Storage + ?Sized>(
 
 #[cfg(any(test, feature = "integration-testsuite"))]
 pub(crate) fn allocate_test_buffer(len: usize) -> AlignedBuffer {
-    if let Some(non_zero_len) = std::num::NonZeroUsize::new(len) {
-        AlignedBuffer::allocate_zeroed(non_zero_len).unwrap()
-    } else {
-        feuer::Cache::builder()
-            .memory_capacity(0)
-            .open()
-            .unwrap()
-            .allocate_buffer(0)
-            .unwrap()
-    }
+    feuer::Cache::builder()
+        .open()
+        .unwrap()
+        .allocate_buffer(len)
+        .unwrap()
 }
 
 async fn default_copy_to_file<S: Storage + ?Sized>(

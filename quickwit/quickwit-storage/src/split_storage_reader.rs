@@ -238,23 +238,20 @@ impl SplitStorageReader {
                 return Ok(buffer);
             }
             // The timeout covers the whole body read.
-            let download_counters = reader.download_counters.clone();
-            let max_num_read_requests = reader.max_num_read_requests;
             let buffer = with_retry_on_timeout(
-                reader.backend.as_ref(),
                 reader.timeout_policy.as_ref(),
                 &path_owned,
                 download_size,
                 download_size,
-                |storage, path| {
-                    let download_counters = download_counters.clone();
-                    let storage_cache = reader.storage_cache.clone();
-                    let range = range.clone();
-                    Box::pin(async move {
-                        download_counters.start_read_request(max_num_read_requests, path)?;
-                        let buffer = storage_cache.allocate_buffer(download_size)?;
-                        storage.get_slice_into(path, range, buffer).await
-                    })
+                || async {
+                    reader
+                        .download_counters
+                        .start_read_request(reader.max_num_read_requests, &path_owned)?;
+                    let buffer = reader.storage_cache.allocate_buffer(download_size)?;
+                    reader
+                        .backend
+                        .get_slice_into(&path_owned, range.clone(), buffer)
+                        .await
                 },
             )
             .await?;
@@ -311,18 +308,15 @@ impl SplitStorageReader {
             // Only opening the stream is timed and retried. Mid-body stalls rely on outer
             // deadlines.
             let stream = with_retry_on_timeout(
-                backend.as_ref(),
                 timeout_policy.as_ref(),
                 &path_owned,
                 range_clone.len(),
                 0,
-                |storage, path| {
-                    let download_counters = download_counters.clone();
-                    let range_clone = range_clone.clone();
-                    Box::pin(async move {
-                        download_counters.start_read_request(max_num_read_requests, path)?;
-                        storage.get_slice_stream(path, range_clone).await
-                    })
+                || async {
+                    download_counters.start_read_request(max_num_read_requests, &path_owned)?;
+                    backend
+                        .get_slice_stream(&path_owned, range_clone.clone())
+                        .await
                 },
             )
             .await?;

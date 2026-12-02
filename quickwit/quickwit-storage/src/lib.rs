@@ -34,6 +34,7 @@ mod split_storage_reader;
 mod storage;
 mod timeout_and_retry;
 pub use debouncer::StreamDebouncer;
+pub use feuer::AlignedBuffer;
 pub use split_storage_reader::{DownloadCounters, SplitStorageReader};
 
 pub use self::payload::PutPayload;

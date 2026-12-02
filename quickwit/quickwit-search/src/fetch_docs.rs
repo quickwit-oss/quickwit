@@ -18,7 +18,6 @@ use std::sync::Arc;
 use anyhow::{Context, Ok};
 use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use itertools::Itertools;
-use quickwit_directories::ShortLivedCache;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_proto::search::{
     FetchDocsResponse, PartialHit, SnippetRequest, SplitIdAndFooterOffsets,
@@ -172,7 +171,7 @@ async fn fetch_docs_in_split(
         reader,
         split,
         Some(doc_mapper.tokenizer_manager()),
-        ShortLivedCache::Disabled,
+        None,
     )
     .await
     .context("open-index-for-split")?;

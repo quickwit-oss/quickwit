@@ -20,16 +20,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use quickwit_common::uri::Uri;
 use quickwit_storage::{
-    BulkDeleteError, BundleFileRanges, OwnedBytes, PutPayload, RamStorageBuilder, SendableAsync,
-    SplitBundle, SplitStorageReader, Storage, StorageResult,
+    AlignedBuffer, BulkDeleteError, BundleFileRanges, OwnedBytes, PutPayload, RamStorageBuilder,
+    SendableAsync, SplitBundle, SplitStorageReader, Storage, StorageResult,
 };
 use tantivy::Directory;
 use tantivy::directory::FileHandle;
 use tokio::io::AsyncRead;
 
+use crate::SplitDirectory;
 use crate::hotcache::empty_hotcache_for_files;
 use crate::split_directory::tests::LimitedMemoryReserver;
-use crate::{ShortLivedCache, SplitDirectory};
 
 const CONTENT: &[u8] = b"hello world";
 
@@ -75,8 +75,8 @@ impl Storage for RecordingStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
+        buffer: AlignedBuffer,
+    ) -> StorageResult<AlignedBuffer> {
         self.reads.lock().unwrap().push((range.start, range.len()));
         self.inner.get_slice_into(path, range, buffer).await
     }
@@ -122,11 +122,8 @@ impl TestSetup {
     /// `test.term` contains `CONTENT`, and is eligible to whole-file reads if `eligible`.
     fn new(eligible: bool, memory_limit: u64) -> TestSetup {
         let path = Path::new("test.term");
-        let ram_storage: Arc<dyn Storage> = Arc::new(
-            RamStorageBuilder::default()
-                .put("split", CONTENT)
-                .build(),
-        );
+        let ram_storage: Arc<dyn Storage> =
+            Arc::new(RamStorageBuilder::default().put("split", CONTENT).build());
         let underlying = RecordingStorage::new(ram_storage);
         let reader = SplitStorageReader::for_test(underlying.clone());
         let files = HashMap::from([(path.to_path_buf(), 0..CONTENT.len() as u64)]);
@@ -141,7 +138,7 @@ impl TestSetup {
         let split_directory = SplitDirectory::open(
             bundle,
             OwnedBytes::new(hotcache),
-            ShortLivedCache::Enabled(memory_reserver.clone()),
+            Some(memory_reserver.clone()),
         )
         .unwrap()
         .with_whole_file_reads(file_lengths);

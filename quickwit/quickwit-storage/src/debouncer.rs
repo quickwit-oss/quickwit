@@ -548,7 +548,11 @@ mod tests {
         assert_eq!(debouncer.len(), 1);
         let stale_guard = StreamRemoveOnDrop {
             inner: Arc::downgrade(&debouncer.inner),
-            key: (Uri::for_test("ram:///bucket"), Path::new("same").to_owned(), 0..2),
+            key: (
+                Uri::for_test("ram:///bucket"),
+                Path::new("same").to_owned(),
+                0..2,
+            ),
             id: 0,
         };
         drop(stale_guard);

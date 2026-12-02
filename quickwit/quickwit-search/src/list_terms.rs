@@ -22,7 +22,6 @@ use futures::future::try_join_all;
 use itertools::{Either, Itertools};
 use quickwit_common::pretty::PrettySample;
 use quickwit_config::build_doc_mapper;
-use quickwit_directories::ShortLivedCache;
 use quickwit_metastore::{ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitMetadata};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
@@ -228,7 +227,7 @@ async fn leaf_list_terms_single_split(
         reader,
         &split,
         None,
-        ShortLivedCache::Enabled(search_permit.warmup_memory()),
+        Some(search_permit.warmup_memory()),
     )
     .await?;
     // Listing terms cannot download more than the index, so we do not need to reserve more.

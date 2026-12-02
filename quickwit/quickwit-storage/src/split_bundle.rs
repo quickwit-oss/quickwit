@@ -62,14 +62,6 @@ impl SplitBundle {
         split_path: PathBuf,
         file_ranges: BundleFileRanges,
     ) -> Self {
-        Self::new_inner(reader, split_path, file_ranges)
-    }
-
-    fn new_inner(
-        reader: SplitStorageReader,
-        split_path: PathBuf,
-        file_ranges: BundleFileRanges,
-    ) -> Self {
         Self {
             inner: Arc::new(SplitBundleInner {
                 reader,
@@ -110,7 +102,14 @@ impl SplitBundle {
         split_bytes: OwnedBytes,
     ) -> anyhow::Result<(Self, OwnedBytes)> {
         let (file_ranges, hotcache) = BundleFileRanges::open_from_split_bytes(split_bytes)?;
-        Ok((Self::new_inner(reader, split_path, file_ranges), hotcache))
+        let bundle = Self {
+            inner: Arc::new(SplitBundleInner {
+                reader,
+                split_path,
+                file_ranges,
+            }),
+        };
+        Ok((bundle, hotcache))
     }
 
     /// Fetches a single bundled file from a split using a speculative tail read.
