@@ -18,7 +18,7 @@
 //! Three groups:
 //! - `mrecord_encode` / `mrecord_decode`: per-record codec microbenchmarks (CPU only).
 //! - `mrecord_append_batch`: a batch of documents encoded and appended to a real WAL, mirroring the
-//!   write path (`append_non_empty_doc_batch`) at its production granularity.
+//!   write path (`StagedDocBatches::commit`) at its production granularity.
 //!
 //! Run with: `cargo bench -p quickwit-ingest --bench mrecord_bench`
 

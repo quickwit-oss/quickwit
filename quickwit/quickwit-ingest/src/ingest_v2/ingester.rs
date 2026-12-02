@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use quickwit_proto::ingest::{
     CommitTypeV2, DocBatchV2, IngestV2Error, IngestV2Result, ParseFailure, Shard,
 };
 use quickwit_proto::types::{
-    IndexUid, NodeId, Position, QueueId, ShardId, SourceId, SubrequestId, queue_id, split_queue_id,
+    IndexUid, NodeId, Position, QueueId, ShardId, SourceId, queue_id, split_queue_id,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::Notify;
@@ -49,7 +49,7 @@ use super::fetch::FetchStreamTask;
 use super::idle::CloseIdleShardsTask;
 use super::models::IngesterShard;
 use super::mrecordlog_utils::{
-    AppendDocBatchError, append_non_empty_doc_batch, check_enough_capacity, wal_stats,
+    AppendDocBatchError, StagedDocBatches, check_enough_capacity, wal_stats,
 };
 use super::rate_meter::RateMeter;
 use super::reconcile::ReconcileShardsTask;
@@ -271,8 +271,8 @@ impl Ingester {
         }
         let mut persist_successes = Vec::with_capacity(persist_request.subrequests.len());
         let mut persist_failures = Vec::new();
-        let mut pending_persist_subrequests: HashMap<SubrequestId, PendingPersistSubrequest> =
-            HashMap::with_capacity(persist_request.subrequests.len());
+        let mut pending_persist_subrequests: Vec<PendingPersistSubrequest> =
+            Vec::with_capacity(persist_request.subrequests.len());
 
         // Keep track of the shards that need to be closed following an IO error.
         let mut shards_to_close: HashSet<QueueId> = HashSet::new();
@@ -283,6 +283,7 @@ impl Ingester {
 
         let commit_type = persist_request.commit_type();
         let force_commit = commit_type == CommitTypeV2::Force;
+        let mut staged_doc_batches = StagedDocBatches::new(force_commit);
 
         let mut state_guard = self.state.persist_lock().await?;
         let status = state_guard.status();
@@ -447,78 +448,61 @@ impl Ingester {
                     index_uid: subrequest.index_uid,
                     source_id: subrequest.source_id,
                     shard_id: Some(shard_id),
-                    doc_batch: valid_doc_batch,
+                    num_docs: valid_doc_batch.num_docs() as u32,
                     parse_failures,
                 };
-                pending_persist_subrequests.insert(
-                    pending_persist_subrequest.subrequest_id,
-                    pending_persist_subrequest,
-                );
+                staged_doc_batches.append(&pending_persist_subrequest.queue_id, valid_doc_batch);
+                pending_persist_subrequests.push(pending_persist_subrequest);
             }
         }
         // finally write locally
         {
             let now = Instant::now();
-            for subrequest in pending_persist_subrequests.into_values() {
-                let queue_id = subrequest.queue_id;
+            let mut append_results = staged_doc_batches
+                .commit(&mut state_guard.mrecordlog)
+                .await
+                .into_iter();
 
-                let batch_num_docs = subrequest.doc_batch.num_docs() as u64;
+            for subrequest in pending_persist_subrequests {
+                let append_result = append_results
+                    .next()
+                    .expect("each staged doc batch should have an append result");
 
-                let append_result = append_non_empty_doc_batch(
-                    &mut state_guard.mrecordlog,
-                    &queue_id,
-                    subrequest.doc_batch,
-                    force_commit,
-                )
-                .await;
-
-                let current_position_inclusive = match append_result {
-                    Ok(current_position_inclusive) => current_position_inclusive,
-                    Err(append_error) => {
-                        let reason = match &append_error {
-                            AppendDocBatchError::Io(io_error) => {
-                                error!(
-                                    "failed to persist records to shard `{queue_id}`: {io_error}"
-                                );
-                                shards_to_close.insert(queue_id);
-                                PersistFailureReason::NodeUnavailable
-                            }
-                            AppendDocBatchError::QueueNotFound(_) => {
-                                error!(
-                                    "failed to persist records to shard `{queue_id}`: WAL queue \
-                                     not found"
-                                );
-                                shards_to_delete.insert(queue_id);
-                                PersistFailureReason::NodeUnavailable
-                            }
-                        };
-                        let persist_failure = PersistFailure {
-                            subrequest_id: subrequest.subrequest_id,
-                            index_uid: subrequest.index_uid,
-                            source_id: subrequest.source_id,
-                            reason: reason as i32,
-                        };
-                        persist_failures.push(persist_failure);
-                        continue;
+                match append_result {
+                    Ok(current_position_inclusive) => {
+                        state_guard
+                            .shards
+                            .get_mut(&subrequest.queue_id)
+                            .expect("shard should exist")
+                            .set_replication_position_inclusive(
+                                current_position_inclusive.clone(),
+                                now,
+                            );
+                        let persist_success =
+                            subrequest.into_persist_success(current_position_inclusive);
+                        persist_successes.push(persist_success);
                     }
-                };
+                    Err(AppendDocBatchError::Io(io_error)) => {
+                        let queue_id = &subrequest.queue_id;
+                        error!("failed to persist records to shard `{queue_id}`: {io_error}");
+                        shards_to_close.insert(queue_id.clone());
 
-                state_guard
-                    .shards
-                    .get_mut(&queue_id)
-                    .expect("shard should exist")
-                    .set_replication_position_inclusive(current_position_inclusive.clone(), now);
+                        let persist_failure =
+                            subrequest.into_persist_failure(PersistFailureReason::NodeUnavailable);
+                        persist_failures.push(persist_failure);
+                    }
+                    Err(AppendDocBatchError::QueueNotFound(_)) => {
+                        let queue_id = &subrequest.queue_id;
+                        error!(
+                            "failed to persist records to shard `{queue_id}`: WAL queue not found"
+                        );
+                        shards_to_delete.insert(queue_id.clone());
 
-                let persist_success = PersistSuccess {
-                    subrequest_id: subrequest.subrequest_id,
-                    index_uid: subrequest.index_uid,
-                    source_id: subrequest.source_id,
-                    shard_id: subrequest.shard_id,
-                    replication_position_inclusive: Some(current_position_inclusive),
-                    num_persisted_docs: batch_num_docs as u32,
-                    parse_failures: subrequest.parse_failures,
-                };
-                persist_successes.push(persist_success);
+                        let persist_failure =
+                            subrequest.into_persist_failure(PersistFailureReason::NodeUnavailable);
+                        persist_failures.push(persist_failure);
+                    }
+                }
             }
         }
         if !shards_to_close.is_empty() {
@@ -1082,8 +1066,31 @@ struct PendingPersistSubrequest {
     index_uid: Option<IndexUid>,
     source_id: SourceId,
     shard_id: Option<ShardId>,
-    doc_batch: DocBatchV2,
+    num_docs: u32,
     parse_failures: Vec<ParseFailure>,
+}
+
+impl PendingPersistSubrequest {
+    fn into_persist_success(self, replication_position_inclusive: Position) -> PersistSuccess {
+        PersistSuccess {
+            subrequest_id: self.subrequest_id,
+            index_uid: self.index_uid,
+            source_id: self.source_id,
+            shard_id: self.shard_id,
+            replication_position_inclusive: Some(replication_position_inclusive),
+            num_persisted_docs: self.num_docs,
+            parse_failures: self.parse_failures,
+        }
+    }
+
+    fn into_persist_failure(self, reason: PersistFailureReason) -> PersistFailure {
+        PersistFailure {
+            subrequest_id: self.subrequest_id,
+            index_uid: self.index_uid,
+            source_id: self.source_id,
+            reason: reason as i32,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2034,7 +2041,9 @@ mod tests {
         let mut state_guard = ingester.state.lock_fully("test").await.unwrap();
         let index_uid = IndexUid::for_test("test-index", 0);
         let source_id = SourceId::from("test-source");
+        let doc_mapper = try_build_doc_mapper("{}").unwrap();
         let shard = IngesterShard::builder(index_uid.clone(), source_id, ShardId::from(1))
+            .with_doc_mapper(doc_mapper)
             .advertisable()
             .build();
         let queue_id = shard.queue_id();
@@ -2045,12 +2054,6 @@ mod tests {
             .create_queue(&queue_id)
             .await
             .unwrap();
-
-        let rate_limiter = RateLimiter::from_settings(RateLimiterSettings::default());
-        let rate_meter = RateMeter::default();
-        state_guard
-            .rate_trackers
-            .insert(queue_id.clone(), (rate_limiter, rate_meter));
 
         drop(state_guard);
 
@@ -2090,45 +2093,193 @@ mod tests {
         let (_ingester_ctx, ingester) = IngesterForTest::default().build().await;
 
         let mut state_guard = ingester.state.lock_fully("test").await.unwrap();
-        let index_uid = IndexUid::for_test("test-index", 0);
+        let index_uid_0 = IndexUid::for_test("test-index", 0);
+        let index_uid_1 = IndexUid::for_test("test-index", 1);
+        let index_uid_2 = IndexUid::for_test("test-index", 2);
         let source_id = SourceId::from("test-source");
 
         let doc_mapper = try_build_doc_mapper("{}").unwrap();
 
         // Insert a dangling shard, i.e. a shard without a corresponding queue.
-        let shard = IngesterShard::builder(index_uid.clone(), source_id.clone(), ShardId::from(1))
-            .with_doc_mapper(doc_mapper)
-            .advertisable()
-            .build();
-        state_guard.shards.insert(shard.queue_id(), shard);
+        let dangling_shard =
+            IngesterShard::builder(index_uid_0.clone(), source_id.clone(), ShardId::from(1))
+                .with_doc_mapper(doc_mapper.clone())
+                .advertisable()
+                .build();
+        let dangling_queue_id = dangling_shard.queue_id();
+        state_guard
+            .shards
+            .insert(dangling_queue_id.clone(), dangling_shard);
+
+        let shard =
+            IngesterShard::builder(index_uid_1.clone(), source_id.clone(), ShardId::from(1))
+                .with_doc_mapper(doc_mapper)
+                .advertisable()
+                .build();
+        let queue_id = shard.queue_id();
+        state_guard.shards.insert(queue_id.clone(), shard);
+        state_guard
+            .mrecordlog
+            .create_queue(&queue_id)
+            .await
+            .unwrap();
         drop(state_guard);
 
         let persist_request = PersistRequest {
             ingester_id: "test-ingester".to_string(),
             commit_type: CommitTypeV2::Force as i32,
-            subrequests: vec![PersistSubrequest {
-                subrequest_id: 0,
-                index_uid: Some(index_uid.clone()),
-                source_id: "test-source".to_string(),
-                doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-foo"}"#])),
-            }],
+            subrequests: vec![
+                PersistSubrequest {
+                    subrequest_id: 0,
+                    index_uid: Some(index_uid_0.clone()),
+                    source_id: source_id.clone(),
+                    doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-000"}"#])),
+                },
+                PersistSubrequest {
+                    subrequest_id: 1,
+                    index_uid: Some(index_uid_2.clone()),
+                    source_id: source_id.clone(),
+                    doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-200"}"#])),
+                },
+                PersistSubrequest {
+                    subrequest_id: 2,
+                    index_uid: Some(index_uid_1.clone()),
+                    source_id: source_id.clone(),
+                    doc_batch: Some(DocBatchV2::for_test([
+                        r#"{"doc": "test-doc-100"}"#,
+                        r#"{"doc": "test-doc-101"}"#,
+                    ])),
+                },
+            ],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
         assert_eq!(persist_response.ingester_id, "test-ingester");
-        assert_eq!(persist_response.successes.len(), 0);
-        assert_eq!(persist_response.failures.len(), 1);
+        assert_eq!(persist_response.successes.len(), 1);
+        assert_eq!(persist_response.failures.len(), 2);
 
-        let persist_failure = &persist_response.failures[0];
-        assert_eq!(persist_failure.subrequest_id, 0);
-        assert_eq!(persist_failure.index_uid(), &index_uid);
-        assert_eq!(persist_failure.source_id, "test-source");
+        let persist_success = &persist_response.successes[0];
+        assert_eq!(persist_success.subrequest_id, 2);
+        assert_eq!(persist_success.index_uid(), &index_uid_1);
+        assert_eq!(persist_success.num_persisted_docs, 2);
         assert_eq!(
-            persist_failure.reason(),
+            persist_success.replication_position_inclusive,
+            Some(Position::offset(2u64))
+        );
+
+        let persist_failure_0 = &persist_response.failures[0];
+        assert_eq!(persist_failure_0.subrequest_id, 0);
+        assert_eq!(persist_failure_0.index_uid(), &index_uid_0);
+        assert_eq!(
+            persist_failure_0.reason(),
             PersistFailureReason::NodeUnavailable
         );
 
+        let persist_failure_1 = &persist_response.failures[1];
+        assert_eq!(persist_failure_1.subrequest_id, 1);
+        assert_eq!(persist_failure_1.index_uid(), &index_uid_2);
+        assert_eq!(
+            persist_failure_1.reason(),
+            PersistFailureReason::NoShardsAvailable
+        );
+
         let state_guard = ingester.state.lock_fully("test").await.unwrap();
-        assert_eq!(state_guard.shards.len(), 0);
+        assert_eq!(state_guard.shards.len(), 1);
+        assert!(!state_guard.shards.contains_key(&dangling_queue_id));
+
+        let shard = state_guard.shards.get(&queue_id).unwrap();
+        shard.assert_is_open();
+        shard.assert_replication_position(Position::offset(2u64));
+
+        state_guard.mrecordlog.assert_records_eq(
+            &queue_id,
+            ..,
+            &[
+                (0, [0, 0], r#"{"doc": "test-doc-100"}"#),
+                (1, [0, 0], r#"{"doc": "test-doc-101"}"#),
+                (2, [0, 1], ""),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingester_persist_same_shard_twice() {
+        let (_ingester_ctx, ingester) = IngesterForTest::default().build().await;
+
+        let mut state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id = SourceId::from("test-source");
+
+        let doc_mapper = try_build_doc_mapper("{}").unwrap();
+
+        let shard = IngesterShard::builder(index_uid.clone(), source_id.clone(), ShardId::from(1))
+            .with_doc_mapper(doc_mapper)
+            .advertisable()
+            .build();
+        let queue_id = shard.queue_id();
+        state_guard.shards.insert(queue_id.clone(), shard);
+        state_guard
+            .mrecordlog
+            .create_queue(&queue_id)
+            .await
+            .unwrap();
+        drop(state_guard);
+
+        let persist_request = PersistRequest {
+            ingester_id: "test-ingester".to_string(),
+            commit_type: CommitTypeV2::Force as i32,
+            subrequests: vec![
+                PersistSubrequest {
+                    subrequest_id: 0,
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-000"}"#])),
+                },
+                PersistSubrequest {
+                    subrequest_id: 1,
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    doc_batch: Some(DocBatchV2::for_test([
+                        r#"{"doc": "test-doc-100"}"#,
+                        r#"{"doc": "test-doc-101"}"#,
+                    ])),
+                },
+            ],
+        };
+        let persist_response = ingester.persist(persist_request).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 2);
+        assert_eq!(persist_response.failures.len(), 0);
+
+        let persist_success_0 = &persist_response.successes[0];
+        assert_eq!(persist_success_0.subrequest_id, 0);
+        assert_eq!(persist_success_0.num_persisted_docs, 1);
+        assert_eq!(
+            persist_success_0.replication_position_inclusive,
+            Some(Position::offset(1u64))
+        );
+
+        let persist_success_1 = &persist_response.successes[1];
+        assert_eq!(persist_success_1.subrequest_id, 1);
+        assert_eq!(persist_success_1.num_persisted_docs, 2);
+        assert_eq!(
+            persist_success_1.replication_position_inclusive,
+            Some(Position::offset(4u64))
+        );
+
+        let state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let shard = state_guard.shards.get(&queue_id).unwrap();
+        shard.assert_replication_position(Position::offset(4u64));
+
+        state_guard.mrecordlog.assert_records_eq(
+            &queue_id,
+            ..,
+            &[
+                (0, [0, 0], r#"{"doc": "test-doc-000"}"#),
+                (1, [0, 1], ""),
+                (2, [0, 0], r#"{"doc": "test-doc-100"}"#),
+                (3, [0, 0], r#"{"doc": "test-doc-101"}"#),
+                (4, [0, 1], ""),
+            ],
+        );
     }
 
     #[tokio::test]

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::io;
-use std::iter::once;
 
 use bytesize::ByteSize;
 #[cfg(feature = "failpoints")]
@@ -34,67 +33,89 @@ pub(super) enum AppendDocBatchError {
     QueueNotFound(QueueId),
 }
 
-/// Appends a non-empty document batch to the WAL queue `queue_id`.
-///
-/// # Panics
-///
-/// Panics if `doc_batch` is empty.
-#[instrument(
-    name = "ingester.append_doc_batch",
-    skip_all,
-    fields(
-        queue_id,
-        num_docs = doc_batch.num_docs(),
-        num_bytes = doc_batch.num_bytes(),
-        force_commit,
-    )
-)]
-pub(super) async fn append_non_empty_doc_batch(
-    mrecordlog: &mut MultiRecordLogAsync,
-    queue_id: &QueueId,
-    doc_batch: DocBatchV2,
+/// Doc batches staged for a single batched append to the WAL.
+pub(super) struct StagedDocBatches {
     force_commit: bool,
-) -> Result<Position, AppendDocBatchError> {
-    let append_result = if force_commit {
-        let encoded_mrecords = doc_batch
-            .into_docs()
-            .map(|(_doc_uid, doc)| MRecord::Doc(doc).encode())
-            .chain(once(MRecord::Commit.encode()));
+    staged: Vec<(QueueId, DocBatchV2)>,
+}
 
+impl StagedDocBatches {
+    pub fn new(force_commit: bool) -> Self {
+        Self {
+            force_commit,
+            staged: Vec::new(),
+        }
+    }
+
+    /// Appends a non-empty doc batch for the WAL queue `queue_id`, written on eventual commit.
+    pub fn append(&mut self, queue_id: &QueueId, doc_batch: DocBatchV2) {
+        self.staged.push((queue_id.clone(), doc_batch));
+    }
+
+    /// Appends all the staged doc batches in a single blocking operation and returns one append
+    /// result per staged doc batch, in order. A failed append does not prevent the following ones.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any staged doc batch is empty.
+    #[instrument(
+        name = "ingester.commit_doc_batches",
+        skip_all,
+        fields(num_doc_batches = self.staged.len(), force_commit = self.force_commit)
+    )]
+    pub async fn commit(
+        self,
+        mrecordlog: &mut MultiRecordLogAsync,
+    ) -> Vec<Result<Position, AppendDocBatchError>> {
+        if self.staged.is_empty() {
+            // nothing to do.
+            return Vec::new();
+        }
         #[cfg(feature = "failpoints")]
         fail_point!("ingester:append_records", |_| {
-            let io_error = io::Error::from(io::ErrorKind::PermissionDenied);
-            Err(AppendDocBatchError::Io(io_error))
+            self.staged
+                .iter()
+                .map(|_| {
+                    let io_error = io::Error::from(io::ErrorKind::PermissionDenied);
+                    Err(AppendDocBatchError::Io(io_error))
+                })
+                .collect()
         });
 
-        mrecordlog
-            .append_records(queue_id, None, encoded_mrecords)
-            .await
-    } else {
-        let encoded_mrecords = doc_batch
-            .into_docs()
-            .map(|(_doc_uid, doc)| MRecord::Doc(doc).encode());
+        let force_commit = self.force_commit;
+        let appends = self
+            .staged
+            .into_iter()
+            .map(|(queue_id, doc_batch)| {
+                let commit_mrecord_opt = if force_commit {
+                    Some(MRecord::Commit.encode())
+                } else {
+                    None
+                };
+                let encoded_mrecords = doc_batch
+                    .into_docs()
+                    .map(|(_doc_uid, doc)| MRecord::Doc(doc).encode())
+                    .chain(commit_mrecord_opt);
+                (queue_id, encoded_mrecords)
+            })
+            .collect();
 
-        #[cfg(feature = "failpoints")]
-        fail_point!("ingester:append_records", |_| {
-            let io_error = io::Error::from(io::ErrorKind::PermissionDenied);
-            Err(AppendDocBatchError::Io(io_error))
-        });
-
         mrecordlog
-            .append_records(queue_id, None, encoded_mrecords)
+            .append_records_batch(appends)
             .await
-    };
-    match append_result {
-        Ok(Some(offset)) => Ok(Position::offset(offset)),
-        Ok(None) => panic!("`doc_batch` should not be empty"),
-        Err(AppendError::IoError(io_error)) => Err(AppendDocBatchError::Io(io_error)),
-        Err(AppendError::MissingQueue(queue_id)) => {
-            Err(AppendDocBatchError::QueueNotFound(queue_id))
-        }
-        Err(AppendError::Past) => {
-            panic!("`append_records` should be called with `position_opt: None`")
-        }
+            .into_iter()
+            .map(|append_result| match append_result {
+                Ok(Some(offset)) => Ok(Position::offset(offset)),
+                Ok(None) => panic!("`doc_batch` should not be empty"),
+                Err(AppendError::IoError(io_error)) => Err(AppendDocBatchError::Io(io_error)),
+                Err(AppendError::MissingQueue(queue_id)) => {
+                    Err(AppendDocBatchError::QueueNotFound(queue_id))
+                }
+                Err(AppendError::Past) => {
+                    panic!("`append_records` should be called with `position_opt: None`")
+                }
+            })
+            .collect()
     }
 }
 
@@ -178,46 +199,58 @@ mod tests {
 
     #[cfg(not(feature = "failpoints"))]
     #[tokio::test]
-    async fn test_append_non_empty_doc_batch() {
+    async fn test_staged_doc_batches_commit() {
         let tempdir = tempfile::tempdir().unwrap();
         let mut mrecordlog = MultiRecordLogAsync::open(tempdir.path()).await.unwrap();
 
-        let queue_id = "test-queue".to_string();
-        let doc_batch = DocBatchV2::for_test(["test-doc-foo"]);
+        let queue_id_01 = "test-queue-01".to_string();
+        let queue_id_02 = "test-queue-02".to_string();
+        mrecordlog.create_queue(&queue_id_01).await.unwrap();
 
-        let append_error =
-            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), false)
-                .await
-                .unwrap_err();
+        let append_results = StagedDocBatches::new(false).commit(&mut mrecordlog).await;
+        assert!(append_results.is_empty());
 
+        let mut staged_doc_batches = StagedDocBatches::new(false);
+        staged_doc_batches.append(&queue_id_01, DocBatchV2::for_test(["test-doc-foo"]));
+        staged_doc_batches.append(&queue_id_02, DocBatchV2::for_test(["test-doc-bar"]));
+        staged_doc_batches.append(&queue_id_01, DocBatchV2::for_test(["test-doc-baz"]));
+        let append_results = staged_doc_batches.commit(&mut mrecordlog).await;
+
+        assert_eq!(append_results.len(), 3);
+        assert_eq!(append_results[0].as_ref().unwrap(), &Position::offset(0u64));
         assert!(matches!(
-            append_error,
-            AppendDocBatchError::QueueNotFound(..)
+            append_results[1],
+            Err(AppendDocBatchError::QueueNotFound(..))
         ));
+        assert_eq!(append_results[2].as_ref().unwrap(), &Position::offset(1u64));
 
-        mrecordlog.create_queue(&queue_id).await.unwrap();
+        let mut staged_doc_batches = StagedDocBatches::new(true);
+        staged_doc_batches.append(&queue_id_01, DocBatchV2::for_test(["test-doc-qux"]));
+        let append_results = staged_doc_batches.commit(&mut mrecordlog).await;
 
-        let position =
-            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), false)
-                .await
-                .unwrap();
-        assert_eq!(position, Position::offset(0u64));
+        assert_eq!(append_results.len(), 1);
+        assert_eq!(append_results[0].as_ref().unwrap(), &Position::offset(3u64));
 
-        let position =
-            append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch.clone(), true)
-                .await
-                .unwrap();
-        assert_eq!(position, Position::offset(2u64));
+        mrecordlog.assert_records_eq(
+            &queue_id_01,
+            ..,
+            &[
+                (0, [0, 0], "test-doc-foo"),
+                (1, [0, 0], "test-doc-baz"),
+                (2, [0, 0], "test-doc-qux"),
+                (3, [0, 1], ""),
+            ],
+        );
     }
 
     // This test should be run manually and independently of other tests with the `failpoints`
     // feature enabled:
     // ```sh
-    // cargo test --manifest-path quickwit/Cargo.toml -p quickwit-ingest --features failpoints -- test_append_non_empty_doc_batch_io_error
+    // cargo test --manifest-path quickwit/Cargo.toml -p quickwit-ingest --features failpoints -- test_staged_doc_batches_commit_io_error
     // ```
     #[cfg(feature = "failpoints")]
     #[tokio::test]
-    async fn test_append_non_empty_doc_batch_io_error() {
+    async fn test_staged_doc_batches_commit_io_error() {
         let scenario = fail::FailScenario::setup();
         fail::cfg("ingester:append_records", "return").unwrap();
 
@@ -227,12 +260,15 @@ mod tests {
         let queue_id = "test-queue".to_string();
         mrecordlog.create_queue(&queue_id).await.unwrap();
 
-        let doc_batch = DocBatchV2::for_test(["test-doc-foo"]);
-        let append_error = append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch, false)
-            .await
-            .unwrap_err();
+        let mut staged_doc_batches = StagedDocBatches::new(false);
+        staged_doc_batches.append(&queue_id, DocBatchV2::for_test(["test-doc-foo"]));
+        let append_results = staged_doc_batches.commit(&mut mrecordlog).await;
 
-        assert!(matches!(append_error, AppendDocBatchError::Io(..)));
+        assert_eq!(append_results.len(), 1);
+        assert!(matches!(
+            append_results[0],
+            Err(AppendDocBatchError::Io(..))
+        ));
 
         scenario.teardown();
     }
@@ -274,10 +310,10 @@ mod tests {
         let queue_id = "test-queue".to_string();
         mrecordlog.create_queue(&queue_id).await.unwrap();
 
-        let doc_batch = DocBatchV2::for_test(["test-doc-foo"]);
-        append_non_empty_doc_batch(&mut mrecordlog, &queue_id, doc_batch, true)
-            .await
-            .unwrap();
+        let mut staged_doc_batches = StagedDocBatches::new(true);
+        staged_doc_batches.append(&queue_id, DocBatchV2::for_test(["test-doc-foo"]));
+        let append_results = staged_doc_batches.commit(&mut mrecordlog).await;
+        append_results[0].as_ref().unwrap();
 
         let (wal_memory_used_bytes, wal_disk_used_bytes, wal_num_records) =
             wal_stats(Some(&mrecordlog));
