@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
+use feuer::AlignedBuffer;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use quickwit_common::uri::Uri;
@@ -116,8 +117,8 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
     /// Downloads a slice of a file from the storage, and returns an in memory buffer
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes>;
 
-    /// Reads exactly `range` into caller-owned memory.
-    /// `buffer.len()` must equal `range.len()`. On failure its contents are unspecified.
+    /// Reads exactly `range` into the supplied buffer and returns it.
+    /// `buffer.as_ref().len()` must equal `range.len()`.
     /// Empty ranges succeed without accessing storage.
     ///
     /// Backends can use [`default_get_slice_into`] to stream directly into the buffer without
@@ -126,8 +127,8 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()>;
+        buffer: AlignedBuffer,
+    ) -> StorageResult<AlignedBuffer>;
 
     /// Opens a reader for a file byte range. Dropping it releases this reader.
     ///
@@ -191,20 +192,34 @@ pub async fn default_get_slice_into<S: Storage + ?Sized>(
     storage: &S,
     path: &Path,
     range: Range<usize>,
-    buffer: &mut [u8],
-) -> StorageResult<()> {
-    if buffer.is_empty() {
-        return Ok(());
+    mut buffer: AlignedBuffer,
+) -> StorageResult<AlignedBuffer> {
+    if buffer.as_ref().is_empty() {
+        return Ok(buffer);
     }
     let mut stream = storage.get_slice_stream(path, range).await?;
-    stream.read_exact(buffer).await?;
+    stream.read_exact(buffer.as_mut()).await?;
     if stream.read(&mut [0]).await? != 0 {
         return Err(StorageErrorKind::Internal.with_error(anyhow::anyhow!(
             "range download returned more than {} bytes",
-            buffer.len()
+            buffer.as_ref().len()
         )));
     }
-    Ok(())
+    Ok(buffer)
+}
+
+#[cfg(any(test, feature = "integration-testsuite"))]
+pub(crate) fn allocate_test_buffer(len: usize) -> AlignedBuffer {
+    if let Some(non_zero_len) = std::num::NonZeroUsize::new(len) {
+        AlignedBuffer::allocate_zeroed(non_zero_len).unwrap()
+    } else {
+        feuer::Cache::builder()
+            .memory_capacity(0)
+            .open()
+            .unwrap()
+            .allocate_buffer(0)
+            .unwrap()
+    }
 }
 
 async fn default_copy_to_file<S: Storage + ?Sized>(
@@ -298,18 +313,19 @@ mod tests {
                     assert_eq!(range, 10..14);
                     Ok(Box::new(std::io::Cursor::new(payload)))
                 });
-            let mut buffer = [99; 4];
+            let mut buffer = allocate_test_buffer(4);
+            buffer.as_mut().fill(99);
             let result =
-                default_get_slice_into(&storage, Path::new("object"), 10..14, &mut buffer).await;
+                default_get_slice_into(&storage, Path::new("object"), 10..14, buffer).await;
             if payload.len() == 4 {
-                result.unwrap();
-                assert_eq!(&buffer, payload);
+                let buffer = result.unwrap();
+                assert_eq!(buffer.as_ref(), payload);
             } else {
                 assert!(result.is_err());
             }
         }
         let storage = MockStorage::new();
-        default_get_slice_into(&storage, Path::new("object"), 4..4, &mut [])
+        default_get_slice_into(&storage, Path::new("object"), 4..4, allocate_test_buffer(0))
             .await
             .unwrap();
     }

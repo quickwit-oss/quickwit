@@ -1111,12 +1111,12 @@ impl Storage for S3CompatibleObjectStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        if buffer.is_empty() {
-            return Ok(());
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        if buffer.as_ref().is_empty() {
+            return Ok(buffer);
         }
-        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
+        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.as_ref().len());
         default_get_slice_into(self, path, range, buffer).await
     }
 
@@ -1804,19 +1804,23 @@ mod tests {
             let in_flight_bytes_before = OBJECT_STORAGE_GET_SLICE_IN_FLIGHT_NUM_BYTES.get();
 
             storage
-                .get_slice_into(Path::new("object"), 2..2, &mut [])
+                .get_slice_into(
+                    Path::new("object"),
+                    2..2,
+                    crate::storage::allocate_test_buffer(0),
+                )
                 .await
                 .unwrap();
             assert_eq!(client.actual_requests().count(), 0);
             assert_eq!(OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.get(), bytes_before);
 
-            let mut buffer = [0; 5];
+            let buffer = crate::storage::allocate_test_buffer(5);
             let result = storage
-                .get_slice_into(Path::new("object"), 2..7, &mut buffer)
+                .get_slice_into(Path::new("object"), 2..7, buffer)
                 .await;
-            assert_eq!(result.is_ok(), succeeds, "{result:?}");
+            assert_eq!(result.is_ok(), succeeds, "{:?}", result.as_ref().err());
             if succeeds {
-                assert_eq!(&buffer, b"world");
+                assert_eq!(result.unwrap().as_ref(), b"world");
             }
             assert_eq!(
                 OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.get() - bytes_before,

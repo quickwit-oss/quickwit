@@ -557,10 +557,10 @@ mod tests {
         backend
             .expect_get_slice_into()
             .once()
-            .returning(|path, range, buffer| {
+            .returning(|path, range, mut buffer| {
                 assert_eq!((path, range), (Path::new("split"), 102..105));
-                buffer.copy_from_slice(b"abc");
-                Ok(())
+                buffer.as_mut().copy_from_slice(b"abc");
+                Ok(buffer)
             });
         backend
             .expect_get_slice_stream()

@@ -191,24 +191,30 @@ impl SplitStorageReader {
 
         let download_slice = move || async move {
             let _permit = fallthrough_permit.lock().unwrap().take();
-            let mut buffer = reader.storage_cache.allocate_buffer(download_size)?;
             if let Some(split_cache) = &reader.split_cache
                 && let Some(bytes) = split_cache
                     .get_slice(reader.backend.uri(), &path_owned, range.clone())
                     .await
             {
+                let mut buffer = reader.storage_cache.allocate_buffer(download_size)?;
                 buffer.as_mut().copy_from_slice(&bytes);
                 return Ok(buffer);
             }
             // The timeout covers the whole body read.
-            with_retry_on_timeout(
+            let buffer = with_retry_on_timeout(
                 reader.backend.as_ref(),
                 reader.timeout_policy.as_ref(),
                 &path_owned,
                 download_size,
                 download_size,
-                buffer.as_mut(),
-                |storage, path, buffer| storage.get_slice_into(path, range.clone(), buffer),
+                |storage, path| {
+                    let storage_cache = reader.storage_cache.clone();
+                    let range = range.clone();
+                    Box::pin(async move {
+                        let buffer = storage_cache.allocate_buffer(download_size)?;
+                        storage.get_slice_into(path, range, buffer).await
+                    })
+                },
             )
             .await?;
             reader.download_counters.record_read(download_size as u64);
@@ -266,8 +272,7 @@ impl SplitStorageReader {
                 &path_owned,
                 range_clone.len(),
                 0,
-                &mut (),
-                |storage, path, _| storage.get_slice_stream(path, range_clone.clone()),
+                |storage, path| storage.get_slice_stream(path, range_clone.clone()),
             )
             .await?;
             // We approximate the bytes by the requested range length on success.

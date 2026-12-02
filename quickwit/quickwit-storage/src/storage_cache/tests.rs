@@ -105,16 +105,16 @@ async fn test_download_errors_are_forwarded_and_retried() {
     lower
         .expect_get_slice_into()
         .times(2)
-        .returning(move |path, range, buffer| {
+        .returning(move |path, range, mut buffer| {
             assert_eq!(path, Path::new(SPLIT_PATH));
             assert_eq!(range, 1..4);
-            assert_eq!(buffer.len(), 3);
+            assert_eq!(buffer.as_ref().len(), 3);
             attempts += 1;
             if attempts == 1 {
                 return Err(StorageErrorKind::NotFound.with_error(anyhow::anyhow!("missing split")));
             }
-            buffer.copy_from_slice(b"bcd");
-            Ok(())
+            buffer.as_mut().copy_from_slice(b"bcd");
+            Ok(buffer)
         });
     let reader =
         SplitStorageReader::for_test(Arc::new(lower)).with_storage_cache(memory_cache().await);
@@ -170,9 +170,9 @@ async fn test_object_keys_do_not_alias() {
                     actual_path == Path::new(path) && range == &(0..4)
                 })
                 .times(1)
-                .returning(move |_, _, buffer| {
-                    buffer.copy_from_slice(payload);
-                    Ok(())
+                .returning(move |_, _, mut buffer| {
+                    buffer.as_mut().copy_from_slice(payload);
+                    Ok(buffer)
                 });
         }
         let reader =
@@ -231,12 +231,12 @@ impl Storage for LowerProbe {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
         self.get_slice_calls.fetch_add(1, Ordering::Relaxed);
         self.download_address
-            .store(buffer.as_ptr() as usize, Ordering::Relaxed);
-        assert_eq!(buffer.len(), range.len());
+            .store(buffer.as_ref().as_ptr() as usize, Ordering::Relaxed);
+        assert_eq!(buffer.as_ref().len(), range.len());
         let mut gate = self.gate.clone();
         gate.wait_for(|open| *open).await.unwrap();
         self.inner.get_slice_into(path, range, buffer).await
