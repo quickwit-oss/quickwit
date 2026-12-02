@@ -308,75 +308,93 @@ impl PredicateCacheInjector {
     pub async fn resolve(&self, query_ast: &mut QueryAst) {
         let cache_enabled = self.cache.is_enabled();
         let mut pending = vec![query_ast];
-        let mut lookups = Vec::new();
-        while let Some(query_ast) = pending.pop() {
-            if matches!(query_ast, QueryAst::Regex(_) | QueryAst::Wildcard(_)) {
-                let inner = std::mem::replace(query_ast, QueryAst::MatchNone);
-                *query_ast = CacheNode::new(inner).into();
-            }
-            match query_ast {
-                QueryAst::Bool(bool_query) => pending.extend(
-                    bool_query
-                        .must
-                        .iter_mut()
-                        .chain(bool_query.should.iter_mut())
-                        .chain(bool_query.must_not.iter_mut())
-                        .chain(bool_query.filter.iter_mut())
-                        .rev(),
-                ),
-                QueryAst::Boost { underlying, .. } => pending.push(underlying),
-                QueryAst::Cache(cache_node) => {
-                    let is_automaton = matches!(
-                        *cache_node.inner,
-                        QueryAst::Regex(_) | QueryAst::Wildcard(_)
-                    );
-                    if (cache_enabled || is_automaton)
-                        && let Ok(query) = serde_json::to_string(&cache_node.inner)
-                    {
-                        // Borrow only the state so nested cache nodes can be resolved concurrently.
-                        let state = &mut cache_node.state;
-                        if cache_enabled {
+        while !pending.is_empty() {
+            let mut lookups = Vec::new();
+            while let Some(query_ast) = pending.pop() {
+                if matches!(query_ast, QueryAst::Regex(_) | QueryAst::Wildcard(_)) {
+                    let inner = std::mem::replace(query_ast, QueryAst::MatchNone);
+                    *query_ast = CacheNode::new(inner).into();
+                }
+                match query_ast {
+                    QueryAst::Bool(bool_query) => pending.extend(
+                        bool_query
+                            .must
+                            .iter_mut()
+                            .chain(bool_query.should.iter_mut())
+                            .chain(bool_query.must_not.iter_mut())
+                            .chain(bool_query.filter.iter_mut())
+                            .rev(),
+                    ),
+                    QueryAst::Boost { underlying, .. } => pending.push(underlying),
+                    QueryAst::Cache(cache_node) => {
+                        let is_automaton = matches!(
+                            *cache_node.inner,
+                            QueryAst::Regex(_) | QueryAst::Wildcard(_)
+                        );
+                        if cache_enabled && let Ok(query) = serde_json::to_string(&cache_node.inner)
+                        {
+                            // Resolve outer cache nodes before descending so a cache hit skips
+                            // nested lookups and inner automaton wrapping.
                             lookups.push(async move {
-                                *state = if let Some((segment_id, hits)) =
+                                let is_hit = if let Some((segment_id, hits)) =
                                     self.cache.get(self.split_id.clone(), query.clone()).await
                                 {
-                                    CacheState::CacheHit(Box::new(CacheEntry { segment_id, hits }))
+                                    cache_node.state = CacheState::CacheHit(Box::new(CacheEntry {
+                                        segment_id,
+                                        hits,
+                                    }));
+                                    true
                                 } else {
-                                    CacheState::CacheMiss(CacheFiller {
+                                    cache_node.state = CacheState::CacheMiss(CacheFiller {
                                         cache: self.cache.clone(),
                                         split_id: self.split_id.clone(),
                                         query,
-                                    })
+                                    });
+                                    false
                                 };
+                                (!is_hit && !is_automaton).then_some(cache_node.inner.as_mut())
                             });
-                        } else {
-                            *state = CacheState::CacheMiss(CacheFiller {
+                            continue;
+                        }
+                        if !cache_enabled
+                            && is_automaton
+                            && let Ok(query) = serde_json::to_string(&cache_node.inner)
+                        {
+                            cache_node.state = CacheState::CacheMiss(CacheFiller {
                                 cache: self.cache.clone(),
                                 split_id: self.split_id.clone(),
                                 query,
                             });
                         }
+                        // Direct automaton predicates already have a cache wrapper.
+                        if !is_automaton {
+                            pending.push(&mut cache_node.inner);
+                        }
                     }
-                    // Direct automaton predicates already have a cache wrapper.
-                    if !is_automaton {
-                        pending.push(&mut cache_node.inner);
-                    }
+                    QueryAst::Term(_)
+                    | QueryAst::TermSet(_)
+                    | QueryAst::FullText(_)
+                    | QueryAst::PhrasePrefix(_)
+                    | QueryAst::Range(_)
+                    | QueryAst::MatchAll
+                    | QueryAst::MatchNone
+                    | QueryAst::UserInput(_)
+                    | QueryAst::FieldPresence(_)
+                    | QueryAst::Wildcard(_)
+                    | QueryAst::Regex(_)
+                    | QueryAst::CalcField(_) => {}
                 }
-                QueryAst::Term(_)
-                | QueryAst::TermSet(_)
-                | QueryAst::FullText(_)
-                | QueryAst::PhrasePrefix(_)
-                | QueryAst::Range(_)
-                | QueryAst::MatchAll
-                | QueryAst::MatchNone
-                | QueryAst::UserInput(_)
-                | QueryAst::FieldPresence(_)
-                | QueryAst::Wildcard(_)
-                | QueryAst::Regex(_)
-                | QueryAst::CalcField(_) => {}
             }
+            if lookups.is_empty() {
+                break;
+            }
+            pending.extend(
+                futures::future::join_all(lookups)
+                    .await
+                    .into_iter()
+                    .flatten(),
+            );
         }
-        futures::future::join_all(lookups).await;
     }
 }
 
@@ -717,11 +735,11 @@ mod tests {
     async fn test_cache_injector_resolves_concurrently() {
         let cached_all = QueryAst::from(CacheNode::new(QueryAst::MatchAll));
         let mut ast = QueryAst::from(BoolQuery {
-            must: vec![CacheNode::new(cached_all.clone()).into(), cached_all],
+            must: vec![cached_all.clone(), cached_all],
             ..Default::default()
         });
         let injector = PredicateCacheInjector {
-            cache: Arc::new(tokio::sync::Barrier::new(3)),
+            cache: Arc::new(tokio::sync::Barrier::new(2)),
             split_id: "split".to_string(),
         };
         tokio::time::timeout(
@@ -729,7 +747,7 @@ mod tests {
             injector.resolve(&mut ast),
         )
         .await
-        .expect("sibling and nested lookups must run concurrently");
+        .expect("sibling lookups must run concurrently");
     }
 
     #[tokio::test]
@@ -769,24 +787,24 @@ mod tests {
             must: vec![CacheNode::new(cached_all.clone()).into()],
             should: vec![cached_all.clone().boost(Some(2.0f32.try_into().unwrap()))],
             must_not: vec![cached_all.clone()],
-            filter: vec![cached_all],
+            filter: vec![cached_all.clone()],
             ..Default::default()
         });
         let query_json = serde_json::to_string(&ast).unwrap();
         let cache = Arc::new(Mutex::new(HashMap::new()));
+        let seg = SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap();
         cache.put(
             "split".to_string(),
             serde_json::to_string(&QueryAst::MatchAll).unwrap(),
-            SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap(),
+            seg,
             HitSet::empty(),
             Duration::ZERO,
         );
-        PredicateCacheInjector {
-            cache,
+        let injector = PredicateCacheInjector {
+            cache: cache.clone(),
             split_id: "split".to_string(),
-        }
-        .resolve(&mut ast)
-        .await;
+        };
+        injector.resolve(&mut ast).await;
         assert_eq!(serde_json::to_string(&ast).unwrap(), query_json);
 
         #[derive(Default)]
@@ -810,6 +828,17 @@ mod tests {
         states.visit(&ast).unwrap();
         assert_eq!(states.hits, 4);
         assert_eq!(states.misses, 1);
+
+        // An outer cache hit skips descending into nested nodes.
+        let key = serde_json::to_string(&cached_all).unwrap();
+        cache.put("split".into(), key, seg, HitSet::empty(), Duration::ZERO);
+        let mut outer_hit = QueryAst::from(CacheNode::new(cached_all));
+        injector.resolve(&mut outer_hit).await;
+        assert!(matches!(
+            outer_hit,
+            QueryAst::Cache(CacheNode { state: CacheState::CacheHit(_), inner, .. })
+                if matches!(*inner, QueryAst::Cache(CacheNode { state: CacheState::Uninitialized, .. }))
+        ));
     }
 
     #[tokio::test]
