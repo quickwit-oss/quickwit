@@ -189,9 +189,9 @@ mod tests {
             .expect_get_slice_into()
             .withf(|path, range, _| path == Path::new("object") && range == &(0..4))
             .times(1)
-            .returning(|_, _, buffer| {
-                buffer.copy_from_slice(b"data");
-                Ok(())
+            .returning(|_, _, mut buffer| {
+                buffer.as_mut().copy_from_slice(b"data");
+                Ok(buffer)
             });
         lower
             .expect_get_slice_into()

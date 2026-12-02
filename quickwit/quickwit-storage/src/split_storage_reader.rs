@@ -228,30 +228,31 @@ impl SplitStorageReader {
 
         let download_slice = move || async move {
             let _permit = fallthrough_permit.lock().unwrap().take();
-            let mut buffer = reader.storage_cache.allocate_buffer(download_size)?;
             if let Some(split_cache) = &reader.split_cache
                 && let Some(bytes) = split_cache
                     .get_slice(reader.backend.uri(), &path_owned, range.clone())
                     .await
             {
+                let mut buffer = reader.storage_cache.allocate_buffer(download_size)?;
                 buffer.as_mut().copy_from_slice(&bytes);
                 return Ok(buffer);
             }
             // The timeout covers the whole body read.
             let download_counters = reader.download_counters.clone();
             let max_num_read_requests = reader.max_num_read_requests;
-            with_retry_on_timeout(
+            let buffer = with_retry_on_timeout(
                 reader.backend.as_ref(),
                 reader.timeout_policy.as_ref(),
                 &path_owned,
                 download_size,
                 download_size,
-                buffer.as_mut(),
-                |storage, path, buffer| {
+                |storage, path| {
                     let download_counters = download_counters.clone();
+                    let storage_cache = reader.storage_cache.clone();
                     let range = range.clone();
                     Box::pin(async move {
                         download_counters.start_read_request(max_num_read_requests, path)?;
+                        let buffer = storage_cache.allocate_buffer(download_size)?;
                         storage.get_slice_into(path, range, buffer).await
                     })
                 },
@@ -315,8 +316,7 @@ impl SplitStorageReader {
                 &path_owned,
                 range_clone.len(),
                 0,
-                &mut (),
-                |storage, path, _| {
+                |storage, path| {
                     let download_counters = download_counters.clone();
                     let range_clone = range_clone.clone();
                     Box::pin(async move {

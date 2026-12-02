@@ -189,9 +189,9 @@ pub(crate) mod test_suite {
             .await?;
         let payload = storage.get_slice(test_path, 3..6).await?;
         assert_eq!(&payload[..], b"def");
-        let mut buffer = [0; 3];
-        storage.get_slice_into(test_path, 3..6, &mut buffer).await?;
-        assert_eq!(&buffer, b"def");
+        let buffer = crate::storage::allocate_test_buffer(3);
+        let buffer = storage.get_slice_into(test_path, 3..6, buffer).await?;
+        assert_eq!(buffer.as_ref(), b"def");
         Ok(())
     }
 

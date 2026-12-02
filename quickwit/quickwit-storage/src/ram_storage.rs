@@ -117,8 +117,8 @@ impl Storage for RamStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
         crate::default_get_slice_into(self, path, range, buffer).await
     }
 

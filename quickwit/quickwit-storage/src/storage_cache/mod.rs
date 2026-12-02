@@ -122,9 +122,9 @@ mod slice_tests {
         backend
             .expect_get_slice_into()
             .times(1)
-            .returning(|_, range, buffer| {
-                buffer.copy_from_slice(&b"hello world"[range]);
-                Ok(())
+            .returning(|_, range, mut buffer| {
+                buffer.as_mut().copy_from_slice(&b"hello world"[range]);
+                Ok(buffer)
             });
         backend
             .expect_get_slice_stream()

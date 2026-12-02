@@ -25,28 +25,26 @@ use crate::{Storage, StorageErrorKind, StorageResult};
 ///
 /// Retrying aggressively is recommended for latency-sensitive object storage reads:
 /// <https://docs.aws.amazon.com/whitepapers/latest/s3-optimizing-performance-best-practices/timeouts-and-retries-for-latency-sensitive-applications.html>
-pub(crate) async fn with_retry_on_timeout<T, S, F>(
+pub(crate) async fn with_retry_on_timeout<T, F>(
     storage: &dyn Storage,
     storage_timeout_policy: Option<&StorageTimeoutPolicy>,
     path: &Path,
     num_bytes: usize,
     num_bytes_used_to_compute_timeout: usize,
-    state: &mut S,
     mut op: F,
 ) -> StorageResult<T>
 where
-    S: Send + ?Sized,
-    F: for<'a> FnMut(&'a dyn Storage, &'a Path, &'a mut S) -> BoxFuture<'a, StorageResult<T>>,
+    F: for<'a> FnMut(&'a dyn Storage, &'a Path) -> BoxFuture<'a, StorageResult<T>>,
 {
     let Some(storage_timeout_policy) = storage_timeout_policy else {
-        return op(storage, path, state).await;
+        return op(storage, path).await;
     };
     for (attempt_id, timeout_duration) in storage_timeout_policy
         .compute_timeout(num_bytes_used_to_compute_timeout)
         .enumerate()
     {
         // TODO test avoid aborting timed out requests. #5468
-        match tokio::time::timeout(timeout_duration, op(storage, path, state)).await {
+        match tokio::time::timeout(timeout_duration, op(storage, path)).await {
             Ok(Ok(output)) => {
                 match attempt_id {
                     0 => crate::metrics::GET_SLICE_TIMEOUT_SUCCESS_AFTER_0_TIMEOUT.inc(),
@@ -154,8 +152,8 @@ mod tests {
             &self,
             path: &Path,
             range: Range<usize>,
-            buffer: &mut [u8],
-        ) -> StorageResult<()> {
+            buffer: feuer::AlignedBuffer,
+        ) -> StorageResult<feuer::AlignedBuffer> {
             crate::default_get_slice_into(self, path, range, buffer).await
         }
         async fn get_slice_stream(
