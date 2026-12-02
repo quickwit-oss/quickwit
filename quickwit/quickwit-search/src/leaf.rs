@@ -31,7 +31,7 @@ use futures::stream::{self, FuturesUnordered};
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::thread_pool::with_priority::Priority;
 use quickwit_common::uri::Uri;
-use quickwit_directories::{MemoryReserver, ShortLivedCache, SplitDirectory};
+use quickwit_directories::{MemoryReserver, SplitDirectory};
 use quickwit_doc_mapper::{Automaton, DocMapper, FastFieldWarmupInfo, TermRange, WarmupInfo};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::search::lambda_single_split_result::Outcome;
@@ -171,17 +171,17 @@ fn set_expr_compilation_cache(index: &mut Index) {
     index.set_expr_compilation_cache(GLOBAL_EXPR_COMPILATION_CACHE.clone());
 }
 
-/// Opens a `tantivy::Index` for the given split over a [`SplitStorageReader`] and an explicit
-/// [`ShortLivedCache`] configuration.
+/// Opens a `tantivy::Index` for the given split over a [`SplitStorageReader`] and an optional
+/// warmup [`MemoryReserver`] enabling the short-lived per-split cache.
 pub(crate) async fn open_split_index(
     reader: SplitStorageReader,
     split_and_footer_offsets: &SplitIdAndFooterOffsets,
     tokenizer_manager: Option<&TokenizerManager>,
-    short_lived_cache: ShortLivedCache,
+    memory_reserver: Option<Arc<dyn MemoryReserver>>,
 ) -> crate::Result<(Index, SplitDirectory)> {
     let (hotcache_bytes, split_bundle) =
         open_split_bundle(reader, split_and_footer_offsets).await?;
-    let split_directory = SplitDirectory::open(split_bundle, hotcache_bytes, short_lived_cache)?;
+    let split_directory = SplitDirectory::open(split_bundle, hotcache_bytes, memory_reserver)?;
 
     let mut index = Index::open(split_directory.clone())?;
     if let Some(tokenizer_manager) = tokenizer_manager {
@@ -767,7 +767,7 @@ async fn leaf_search_single_split(
         reader,
         &split,
         Some(ctx.doc_mapper.tokenizer_manager()),
-        ShortLivedCache::Enabled(search_permit.warmup_memory()),
+        Some(search_permit.warmup_memory()),
     )
     .await
     .inspect_err(|_| {
@@ -3355,9 +3355,7 @@ mod tests {
             .try_allocate(10_000_000)
             .unwrap(),
         ));
-        let split_dir =
-            SplitDirectory::open(bundle, hotcache, ShortLivedCache::Enabled(warmup_memory))
-                .unwrap();
+        let split_dir = SplitDirectory::open(bundle, hotcache, Some(warmup_memory)).unwrap();
         let searcher = Index::open(split_dir.clone())
             .unwrap()
             .reader_builder()

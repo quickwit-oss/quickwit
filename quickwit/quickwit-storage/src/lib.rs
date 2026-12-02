@@ -37,9 +37,7 @@ pub use debouncer::StreamDebouncer;
 pub use split_storage_reader::{DownloadCounters, SplitStorageReader};
 
 pub use self::payload::PutPayload;
-pub use self::storage::{
-    ListObjectsStream, ObjectMetadata, SendableAsync, Storage, default_get_slice_into,
-};
+pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
 
 mod error;
 mod feuer_cache;

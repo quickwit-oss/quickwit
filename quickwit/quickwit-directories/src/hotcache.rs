@@ -27,8 +27,6 @@ use tantivy::directory::{FileHandle, OwnedBytes};
 use tantivy::error::DataCorruption;
 use tantivy::{Directory, HasLen, Index, IndexReader, ReloadPolicy, TantivyError};
 
-use crate::byte_range_cache::{ByteRangeCache, FileByteRangeCache};
-
 #[derive(Clone, Copy, Default)]
 #[repr(u32)]
 pub(crate) enum HotcacheVersions {
@@ -190,6 +188,15 @@ impl StaticDirectoryCache {
         self.file_lengths.get(path).copied()
     }
 
+    pub fn num_bytes_without_doc_store(&self) -> u64 {
+        self.file_lengths
+            .iter()
+            .filter(|(path, _)| !path.to_string_lossy().ends_with("store"))
+            .map(|(_, file_length)| *file_length)
+            .sum()
+    }
+
+    #[cfg(test)]
     pub fn get_file_lengths(&self) -> Vec<(PathBuf, u64)> {
         let mut entries = self
             .file_lengths
@@ -321,38 +328,19 @@ impl StaticSliceCacheBuilder {
     }
 }
 
-/// Private recording and caching wrapper used by [`write_hotcache`] so that the recorded byte
-/// ranges and the bytes written into the hotcache come from the same index-opening pass.
-#[derive(Clone)]
+/// Private recording wrapper used by [`write_hotcache`] to capture the byte ranges read while
+/// opening an index.
+#[derive(Clone, Debug)]
 struct HotcacheRecorder {
     underlying: Arc<dyn Directory>,
-    cache: ByteRangeCache,
     recorded_ranges: Arc<Mutex<HashMap<PathBuf, HashSet<Range<usize>>>>>,
 }
 
-impl HotcacheRecorder {
-    fn drain_recorded_ranges(&self) -> HashMap<PathBuf, HashSet<Range<usize>>> {
-        std::mem::take(&mut self.recorded_ranges.lock().unwrap())
-    }
-}
-
-impl fmt::Debug for HotcacheRecorder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HotcacheRecorder({:?})", self.underlying)
-    }
-}
-
+#[derive(Debug)]
 struct HotcacheFileHandle {
     path: PathBuf,
     underlying: Arc<dyn FileHandle>,
-    cache: FileByteRangeCache,
     recorded_ranges: Arc<Mutex<HashMap<PathBuf, HashSet<Range<usize>>>>>,
-}
-
-impl fmt::Debug for HotcacheFileHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HotcacheFileHandle({:?})", self.underlying)
-    }
 }
 
 impl HasLen for HotcacheFileHandle {
@@ -364,21 +352,13 @@ impl HasLen for HotcacheFileHandle {
 #[async_trait]
 impl FileHandle for HotcacheFileHandle {
     fn read_bytes(&self, byte_range: Range<usize>) -> io::Result<OwnedBytes> {
-        let owned_bytes = if let Some(bytes) = self.cache.get_slice(byte_range.clone()) {
-            bytes
-        } else {
-            let owned_bytes = self.underlying.read_bytes(byte_range.clone())?;
-            self.cache
-                .put_slice(byte_range.clone(), owned_bytes.clone());
-            owned_bytes
-        };
-        let recorded_range = byte_range.start..byte_range.start + owned_bytes.len();
+        let owned_bytes = self.underlying.read_bytes(byte_range.clone())?;
         self.recorded_ranges
             .lock()
             .unwrap()
             .entry(self.path.clone())
             .or_default()
-            .insert(recorded_range);
+            .insert(byte_range);
         Ok(owned_bytes)
     }
 }
@@ -389,7 +369,6 @@ impl Directory for HotcacheRecorder {
         Ok(Arc::new(HotcacheFileHandle {
             path: path.to_path_buf(),
             underlying,
-            cache: self.cache.get_file_cache(path),
             recorded_ranges: self.recorded_ranges.clone(),
         }))
     }
@@ -424,11 +403,8 @@ pub fn write_hotcache<D: Directory>(
     directory: D,
     output: &mut dyn io::Write,
 ) -> tantivy::Result<()> {
-    // Record read ranges and cache their bytes defensively so the bytes written into the hotcache
-    // are identical to those read during the index-opening pass.
     let recorder = HotcacheRecorder {
         underlying: Arc::new(directory),
-        cache: ByteRangeCache::default(),
         recorded_ranges: Arc::new(Mutex::new(HashMap::default())),
     };
     let index = Index::open(recorder.clone())?;
@@ -447,10 +423,10 @@ pub fn write_hotcache<D: Directory>(
         }
     }
     let mut cache_builder = StaticDirectoryCacheBuilder::default();
-    let per_file_slices = recorder.drain_recorded_ranges();
     let index_files = list_index_files(&index)?;
+    let per_file_slices = recorder.recorded_ranges.lock().unwrap();
     for file_path in index_files {
-        let file_slice_res = recorder.open_read(&file_path);
+        let file_slice_res = recorder.underlying.open_read(&file_path);
         if let Err(OpenReadError::FileDoesNotExist(_)) = file_slice_res {
             continue;
         }

@@ -12,39 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
 use std::path::Path;
 
-use futures::future::BoxFuture;
 use quickwit_common::{rate_limited_info, rate_limited_warn};
 use quickwit_config::StorageTimeoutPolicy;
 
-use crate::{Storage, StorageErrorKind, StorageResult};
+use crate::{StorageErrorKind, StorageResult};
 
 /// Retries an underlying storage read if an attempt takes longer than allowed by
 /// `storage_timeout_policy`.
 ///
 /// Retrying aggressively is recommended for latency-sensitive object storage reads:
 /// <https://docs.aws.amazon.com/whitepapers/latest/s3-optimizing-performance-best-practices/timeouts-and-retries-for-latency-sensitive-applications.html>
-pub(crate) async fn with_retry_on_timeout<T, F>(
-    storage: &dyn Storage,
+pub(crate) async fn with_retry_on_timeout<T, Fut>(
     storage_timeout_policy: Option<&StorageTimeoutPolicy>,
     path: &Path,
     num_bytes: usize,
     num_bytes_used_to_compute_timeout: usize,
-    mut op: F,
+    mut op: impl FnMut() -> Fut,
 ) -> StorageResult<T>
 where
-    F: for<'a> FnMut(&'a dyn Storage, &'a Path) -> BoxFuture<'a, StorageResult<T>>,
+    Fut: Future<Output = StorageResult<T>>,
 {
     let Some(storage_timeout_policy) = storage_timeout_policy else {
-        return op(storage, path).await;
+        return op().await;
     };
     for (attempt_id, timeout_duration) in storage_timeout_policy
         .compute_timeout(num_bytes_used_to_compute_timeout)
         .enumerate()
     {
         // TODO test avoid aborting timed out requests. #5468
-        match tokio::time::timeout(timeout_duration, op(storage, path)).await {
+        match tokio::time::timeout(timeout_duration, op()).await {
             Ok(Ok(output)) => {
                 match attempt_id {
                     0 => crate::metrics::GET_SLICE_TIMEOUT_SUCCESS_AFTER_0_TIMEOUT.inc(),
@@ -91,7 +90,7 @@ mod tests {
 
     use super::*;
     use crate::storage::SendableAsync;
-    use crate::{BulkDeleteError, ListObjectsStream, PutPayload, SplitStorageReader};
+    use crate::{BulkDeleteError, ListObjectsStream, PutPayload, SplitStorageReader, Storage};
 
     #[derive(Debug)]
     struct StorageWithDelay {

@@ -18,7 +18,6 @@ use std::sync::Arc;
 use anyhow::{Context, Ok};
 use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use itertools::Itertools;
-use quickwit_directories::ShortLivedCache;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_proto::search::{
     FetchDocsResponse, PartialHit, SnippetRequest, SplitIdAndFooterOffsets,
@@ -167,14 +166,10 @@ async fn fetch_docs_in_split(
     // Opens the index without the short-lived cache, this cache is indeed not useful
     // when fetching docs as we will fetch them only once.
     let reader = searcher_context.split_storage_reader(index_storage);
-    let (mut index, _) = open_split_index(
-        reader,
-        split,
-        Some(doc_mapper.tokenizer_manager()),
-        ShortLivedCache::Disabled,
-    )
-    .await
-    .context("open-index-for-split")?;
+    let (mut index, _) =
+        open_split_index(reader, split, Some(doc_mapper.tokenizer_manager()), None)
+            .await
+            .context("open-index-for-split")?;
     // we add an executor here, we could add it in open_split_index, though we should verify
     // the side-effect before
     let tantivy_executor = quickwit_common::thread_pool::get_underlying_rayon_thread_pool().into();

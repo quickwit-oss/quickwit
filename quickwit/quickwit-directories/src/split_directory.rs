@@ -66,8 +66,7 @@ impl<'a> MemoryReservation<'a> {
 
     /// Keeps `num_kept_bytes` reserved and releases the rest on drop.
     pub fn keep(mut self, num_kept_bytes: u64) {
-        debug_assert!(num_kept_bytes <= self.num_bytes);
-        self.num_bytes = self.num_bytes.saturating_sub(num_kept_bytes);
+        self.num_bytes -= num_kept_bytes;
     }
 }
 
@@ -98,17 +97,6 @@ pub trait MemoryReserver: Send + Sync + 'static {
     fn release_memory(&self, num_bytes: u64);
 }
 
-/// Configuration for [`SplitDirectory`]'s per-split short-lived cache.
-#[derive(Clone, Default)]
-pub enum ShortLivedCache {
-    /// No short-lived cache; hotcache misses read directly from [`SplitBundle`].
-    #[default]
-    Disabled,
-    /// Caches hotcache misses in memory for this split search, reserving warmup memory through the
-    /// given [`MemoryReserver`] until this directory is dropped.
-    Enabled(Arc<dyn MemoryReserver>),
-}
-
 /// Static Tantivy [`Directory`] over a [`SplitBundle`].
 ///
 /// - `read_bytes`: `hotcache` -> `short_lived_cache` -> unsupported-sync-read error
@@ -130,18 +118,17 @@ impl fmt::Debug for SplitDirectory {
 
 impl SplitDirectory {
     /// Opens a `SplitDirectory` over `bundle` using its serialized `hotcache_bytes`.
+    ///
+    /// When `memory_reserver` is `Some`, hotcache misses are cached in memory for the lifetime of
+    /// this directory, reserving warmup memory through it.
     pub fn open(
         bundle: SplitBundle,
         hotcache_bytes: OwnedBytes,
-        short_lived_cache: ShortLivedCache,
+        memory_reserver: Option<Arc<dyn MemoryReserver>>,
     ) -> anyhow::Result<Self> {
         let hotcache = Arc::new(StaticDirectoryCache::open(hotcache_bytes)?);
-        let short_lived_cache = match short_lived_cache {
-            ShortLivedCache::Disabled => None,
-            ShortLivedCache::Enabled(memory_reserver) => {
-                Some((ByteRangeCache::default(), memory_reserver))
-            }
-        };
+        let short_lived_cache =
+            memory_reserver.map(|reserver| (ByteRangeCache::default(), reserver));
         Ok(Self {
             bundle,
             hotcache,
@@ -157,18 +144,9 @@ impl SplitDirectory {
             .unwrap_or(0)
     }
 
-    /// All files listed in the hotcache and their full byte lengths.
-    pub fn get_file_lengths(&self) -> Vec<(PathBuf, u64)> {
-        self.hotcache.get_file_lengths()
-    }
-
     /// Sum of all file lengths excluding doc store files.
     pub fn num_bytes_without_doc_store(&self) -> u64 {
-        self.get_file_lengths()
-            .iter()
-            .filter(|(path, _)| !path.to_string_lossy().ends_with("store"))
-            .map(|(_, file_length)| *file_length)
-            .sum()
+        self.hotcache.num_bytes_without_doc_store()
     }
 }
 
@@ -336,13 +314,9 @@ mod tests {
         }
     }
 
-    fn enabled_cache(reserver: &Arc<LimitedMemoryReserver>) -> ShortLivedCache {
-        ShortLivedCache::Enabled(reserver.clone())
-    }
-
     fn single_file_dir(
         storage: Arc<dyn Storage>,
-        short_lived_cache: ShortLivedCache,
+        memory_reserver: Option<Arc<dyn MemoryReserver>>,
     ) -> (SplitDirectory, Arc<DownloadCounters>) {
         let hotcache = empty_hotcache_for_files(&[
             (PathBuf::from("test"), 11),
@@ -353,8 +327,7 @@ mod tests {
         let files = HashMap::from([(PathBuf::from("test"), 0..11)]);
         let bundle =
             SplitBundle::from_parts(reader, PathBuf::from("split"), BundleFileRanges { files });
-        let dir =
-            SplitDirectory::open(bundle, OwnedBytes::new(hotcache), short_lived_cache).unwrap();
+        let dir = SplitDirectory::open(bundle, OwnedBytes::new(hotcache), memory_reserver).unwrap();
         (dir, counters)
     }
 
@@ -366,7 +339,7 @@ mod tests {
                 .build(),
         );
         let reserver = LimitedMemoryReserver::new(10);
-        let (dir, counters) = single_file_dir(ram_storage.clone(), enabled_cache(&reserver));
+        let (dir, counters) = single_file_dir(ram_storage.clone(), Some(reserver.clone()));
         assert_eq!(dir.num_bytes_without_doc_store(), 11);
         let handle = dir.get_file_handle(Path::new("test")).unwrap();
 
@@ -393,8 +366,7 @@ mod tests {
         assert_eq!((counters.snapshot().1, reserver.reserved()), (2, 8));
 
         // Disabled short-lived cache reads directly from storage every time.
-        let (uncached_dir, uncached_counters) =
-            single_file_dir(ram_storage, ShortLivedCache::Disabled);
+        let (uncached_dir, uncached_counters) = single_file_dir(ram_storage, None);
         let uncached = uncached_dir.get_file_handle(Path::new("test")).unwrap();
         assert_eq!(
             uncached.read_bytes_async(0..5).await.unwrap().as_slice(),
@@ -406,7 +378,7 @@ mod tests {
         // Failed backend reads (missing split object) release their memory reservation.
         let err_reserver = LimitedMemoryReserver::new(100);
         let empty_storage = Arc::new(RamStorageBuilder::default().build());
-        let (failing_dir, _) = single_file_dir(empty_storage, enabled_cache(&err_reserver));
+        let (failing_dir, _) = single_file_dir(empty_storage, Some(err_reserver.clone()));
         let failing_handle = failing_dir.get_file_handle(Path::new("test")).unwrap();
         assert!(failing_handle.read_bytes_async(0..5).await.is_err());
         assert_eq!(err_reserver.reserved(), 0);
@@ -453,7 +425,7 @@ mod tests {
         let budget_bytes = 32 * 1024 * 1024;
         let reserver = LimitedMemoryReserver::new(budget_bytes);
         let split_dir =
-            SplitDirectory::open(bundle, OwnedBytes::new(hotcache), enabled_cache(&reserver))
+            SplitDirectory::open(bundle, OwnedBytes::new(hotcache), Some(reserver.clone()))
                 .unwrap();
 
         let index = Index::open(split_dir.clone())?;

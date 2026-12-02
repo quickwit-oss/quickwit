@@ -202,18 +202,16 @@ impl SplitStorageReader {
             }
             // The timeout covers the whole body read.
             let buffer = with_retry_on_timeout(
-                reader.backend.as_ref(),
                 reader.timeout_policy.as_ref(),
                 &path_owned,
                 download_size,
                 download_size,
-                |storage, path| {
-                    let storage_cache = reader.storage_cache.clone();
-                    let range = range.clone();
-                    Box::pin(async move {
-                        let buffer = storage_cache.allocate_buffer(download_size)?;
-                        storage.get_slice_into(path, range, buffer).await
-                    })
+                || async {
+                    let buffer = reader.storage_cache.allocate_buffer(download_size)?;
+                    reader
+                        .backend
+                        .get_slice_into(&path_owned, range.clone(), buffer)
+                        .await
                 },
             )
             .await?;
@@ -267,12 +265,11 @@ impl SplitStorageReader {
             // Only opening the stream is timed and retried. Mid-body stalls rely on outer
             // deadlines.
             let stream = with_retry_on_timeout(
-                backend.as_ref(),
                 timeout_policy.as_ref(),
                 &path_owned,
                 range_clone.len(),
                 0,
-                |storage, path| storage.get_slice_stream(path, range_clone.clone()),
+                || backend.get_slice_stream(&path_owned, range_clone.clone()),
             )
             .await?;
             // We approximate the bytes by the requested range length on success.

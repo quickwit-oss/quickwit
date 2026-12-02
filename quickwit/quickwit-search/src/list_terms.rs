@@ -22,7 +22,6 @@ use futures::future::try_join_all;
 use itertools::{Either, Itertools};
 use quickwit_common::pretty::PrettySample;
 use quickwit_config::build_doc_mapper;
-use quickwit_directories::ShortLivedCache;
 use quickwit_metastore::{ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitMetadata};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
@@ -223,13 +222,8 @@ async fn leaf_list_terms_single_split(
     search_permit: &SearchPermit,
 ) -> crate::Result<LeafListTermsResponse> {
     let reader = searcher_context.split_storage_reader(storage);
-    let (index, split_directory) = open_split_index(
-        reader,
-        &split,
-        None,
-        ShortLivedCache::Enabled(search_permit.warmup_memory()),
-    )
-    .await?;
+    let (index, split_directory) =
+        open_split_index(reader, &split, None, Some(search_permit.warmup_memory())).await?;
     // Listing terms cannot download more than the index, so we do not need to reserve more.
     search_permit.shrink_memory_allocation(ByteSize(split_directory.num_bytes_without_doc_store()));
     let split_schema = index.schema();

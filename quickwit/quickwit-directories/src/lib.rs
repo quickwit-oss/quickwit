@@ -33,7 +33,7 @@ mod union_directory;
 pub use self::bundle_directory::{BundleDirectory, get_hotcache_from_split};
 pub use self::hotcache::write_hotcache;
 pub use self::split_directory::{
-    MemoryReservation, MemoryReserver, OutOfMemoryError, ShortLivedCache, SplitDirectory,
+    MemoryReservation, MemoryReserver, OutOfMemoryError, SplitDirectory,
 };
 pub use self::union_directory::UnionDirectory;
 
