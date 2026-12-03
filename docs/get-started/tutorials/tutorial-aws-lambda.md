@@ -90,7 +90,7 @@ aws lambda create-function --function-name lambda-traces-demo \
   --zip-file fileb://function.zip \
   --layers arn:aws:lambda:<region>:184161586896:layer:opentelemetry-collector-amd64-0_24_0:1 \
            arn:aws:lambda:<region>:184161586896:layer:opentelemetry-python-0_22_0:1 \
-  --environment Variables={AWS_LAMBDA_EXEC_WRAPPER=/opt/python/otel-handler,OPENTELEMETRY_COLLECTOR_CONFIG_URI=/var/task/collector.yaml,OTEL_SERVICE_NAME=lambda-traces-demo,QUICKWIT_OTLP_HOST=$QUICKWIT_OTLP_HOST}
+  --environment "Variables={AWS_LAMBDA_EXEC_WRAPPER=/opt/python/otel-handler,OPENTELEMETRY_COLLECTOR_CONFIG_URI=/var/task/collector.yaml,OTEL_SERVICE_NAME=lambda-traces-demo,QUICKWIT_OTLP_HOST=$QUICKWIT_OTLP_HOST}"
 ```
 
 The environment variables do the following:
@@ -105,7 +105,7 @@ Use the `arm64` collector layer (`opentelemetry-collector-arm64-0_24_0`) instead
 ### Invoke the function and check the traces
 
 ```bash
-aws lambda invoke --function-name lambda-traces-demo --payload '{}' out.json
+aws lambda invoke --function-name lambda-traces-demo --cli-binary-format raw-in-base64-out --payload '{}' out.json
 cat out.json
 ```
 
@@ -155,14 +155,14 @@ indexing_settings:
 ```
 
 ```bash
-./quickwit index create --index-config lambda-logs-index-config.yaml
+./quickwit index create --endpoint "$QUICKWIT_HOST" --index-config lambda-logs-index-config.yaml
 ```
 
 ```bash
 curl -XPOST -H 'Content-Type: application/yaml' "$QUICKWIT_HOST/api/v1/indexes" --data-binary @lambda-logs-index-config.yaml
 ```
 
-Run one of the two commands, not both. The CLI command assumes a local Quickwit binary; the cURL command targets `$QUICKWIT_HOST`.
+Run one of the two commands, not both. Both target the Quickwit instance at `$QUICKWIT_HOST`.
 
 ### Write the forwarder
 
@@ -214,7 +214,8 @@ aws lambda create-function --function-name lambda-logs-forwarder \
   --role arn:aws:iam::123456789012:role/lambda-basic-execution \
   --handler lambda_function.lambda_handler \
   --zip-file fileb://function.zip \
-  --environment Variables={QUICKWIT_HOST=$QUICKWIT_HOST}
+  --timeout 60 \
+  --environment "Variables={QUICKWIT_HOST=$QUICKWIT_HOST}"
 ```
 
 ### Subscribe the forwarder to the function's log group
@@ -240,7 +241,7 @@ Replace `123456789012` with your AWS account ID.
 Invoke the traced function again so it writes a fresh log line, then search the `lambda-logs` index:
 
 ```bash
-aws lambda invoke --function-name lambda-traces-demo --payload '{}' out.json
+aws lambda invoke --function-name lambda-traces-demo --cli-binary-format raw-in-base64-out --payload '{}' out.json
 curl "$QUICKWIT_HOST/api/v1/lambda-logs/search?query=log_group%3A%2Faws%2Flambda%2Flambda-traces-demo"
 ```
 
@@ -266,3 +267,4 @@ curl -XDELETE "$QUICKWIT_HOST/api/v1/indexes/lambda-logs"
 - [Send traces using an OTEL collector](../../distributed-tracing/send-traces/using-otel-collector.md)
 - [Traces with Jaeger](./tutorial-jaeger.md)
 - [Logs and Traces with Grafana](./trace-analytics-with-grafana.md)
+
