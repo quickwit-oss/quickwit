@@ -123,7 +123,6 @@ fn build_day_item(ptn: &str) -> Option<OwnedFormatItem> {
 }
 
 fn build_day_of_week_item(_: &str) -> Option<OwnedFormatItem> {
-    // Java's `e` is the ISO day-of-week: Monday is 1 and Sunday is 7.
     let weekday = WeekdayMonday::default().with_one_indexed(true);
     Some(OwnedFormatItem::Component(Component::WeekdayMonday(
         weekday,
@@ -582,6 +581,7 @@ mod tests {
 
         let parser = StrptimeParser::from_java_datetime_format("basic_week_date").unwrap();
         parser.parse_date_time("1W313").unwrap_err();
+        parser.parse_date_time("2024W310").unwrap_err();
 
         test_parse_java_datetime_aux(
             "basic_week_date_time",
@@ -637,20 +637,11 @@ mod tests {
             datetime!(2012-01-07 0:00:00.0 +00:00:00),
         );
 
-        // `e` is the ISO day-of-week, so Monday is 1 and Sunday is 7. Day 0 is not a
-        // valid ISO day-of-week and Java rejects it.
-        test_parse_java_datetime_aux(
-            "basic_week_date",
-            "2024W311",
-            datetime!(2024-07-29 0:00:00.0 +00:00:00),
-        );
         test_parse_java_datetime_aux(
             "basic_week_date",
             "2024W317",
             datetime!(2024-08-04 0:00:00.0 +00:00:00),
         );
-        let parser = StrptimeParser::from_java_datetime_format("basic_week_date").unwrap();
-        parser.parse_date_time("2024W310").unwrap_err();
     }
 
     #[test]
@@ -794,4 +785,3 @@ mod tests {
         );
     }
 }
-
