@@ -1163,4 +1163,209 @@ mod tests {
         universe.assert_quit().await;
         Ok(())
     }
+
+    #[derive(Debug)]
+    struct HangingPutStorage {
+        uri: quickwit_common::uri::Uri,
+        put_started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl quickwit_storage::Storage for HangingPutStorage {
+        async fn check_connectivity(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn put(
+            &self,
+            _path: &std::path::Path,
+            _payload: Box<dyn quickwit_storage::PutPayload>,
+        ) -> quickwit_storage::StorageResult<()> {
+            self.put_started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn copy_to(
+            &self,
+            _path: &std::path::Path,
+            _output: &mut dyn quickwit_storage::SendableAsync,
+        ) -> quickwit_storage::StorageResult<()> {
+            unimplemented!()
+        }
+
+        async fn get_slice(
+            &self,
+            _path: &std::path::Path,
+            _range: std::ops::Range<usize>,
+        ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
+            unimplemented!()
+        }
+
+        async fn get_slice_into(
+            &self,
+            _path: &std::path::Path,
+            _range: std::ops::Range<usize>,
+            _buffer: &mut [u8],
+        ) -> quickwit_storage::StorageResult<()> {
+            unimplemented!()
+        }
+
+        async fn get_slice_stream(
+            &self,
+            _path: &std::path::Path,
+            _range: std::ops::Range<usize>,
+        ) -> quickwit_storage::StorageResult<Box<dyn tokio::io::AsyncRead + Send + Unpin>> {
+            unimplemented!()
+        }
+
+        async fn get_all(
+            &self,
+            _path: &std::path::Path,
+        ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
+            unimplemented!()
+        }
+
+        async fn delete(&self, _path: &std::path::Path) -> quickwit_storage::StorageResult<()> {
+            unimplemented!()
+        }
+
+        async fn bulk_delete<'a>(
+            &self,
+            _paths: &[&'a std::path::Path],
+        ) -> Result<(), quickwit_storage::BulkDeleteError> {
+            unimplemented!()
+        }
+
+        async fn file_num_bytes(
+            &self,
+            _path: &std::path::Path,
+        ) -> quickwit_storage::StorageResult<u64> {
+            unimplemented!()
+        }
+
+        fn uri(&self) -> &quickwit_common::uri::Uri {
+            &self.uri
+        }
+    }
+
+    fn make_test_split_batch(split_id: &str) -> PackagedSplitBatch {
+        PackagedSplitBatch::new(
+            vec![PackagedSplit {
+                split_attrs: SplitAttrs {
+                    node_id: NodeId::from_str("test-node"),
+                    index_uid: IndexUid::for_test("test-index", 0),
+                    source_id: "test-source".to_string(),
+                    doc_mapping_uid: DocMappingUid::default(),
+                    split_id: split_id.into(),
+                    partition_id: 0,
+                    time_range: None,
+                    uncompressed_docs_size_in_bytes: 128,
+                    num_docs: 1,
+                    replaced_split_ids: Vec::new(),
+                    delete_opstamp: 0,
+                    num_merge_ops: 0,
+                },
+                serialized_split_fields: Vec::new(),
+                split_scratch_directory: TempDirectory::for_test(),
+                tags: Default::default(),
+                hotcache_bytes: Vec::new(),
+                split_files: Vec::new(),
+            }],
+            None,
+            PublishLock::default(),
+            None,
+            Span::none(),
+        )
+    }
+
+    /// Reproduces global upload-permit starvation:
+    /// A stalled upload in pipeline A (e.g. an S3 PUT hanging within the 10 min SDK attempt
+    /// timeout) leaks its `CONCURRENT_UPLOAD_PERMITS_*` permit even after pipeline A is killed,
+    /// starving a completely healthy pipeline B on the same node.
+    #[tokio::test]
+    async fn test_stalled_upload_in_killed_pipeline_does_not_starve_healthy_pipeline()
+    -> anyhow::Result<()> {
+        // Pipeline A: its storage hangs on `put`. Using `MergeUploader` keeps its global semaphore
+        // isolated from the other `IndexUploader` tests in this module.
+        let universe_a = Universe::new();
+        let (publisher_a_mailbox, _publisher_a_inbox) =
+            universe_a.create_test_mailbox::<Publisher>();
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let hanging_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///hung"),
+            put_started: Arc::clone(&put_started),
+        });
+        let mut metastore_a = MockMetastoreService::new();
+        metastore_a
+            .expect_stage_splits()
+            .returning(|_| Ok(EmptyResponse {}));
+        let uploader_a = Uploader::new(
+            UploaderType::MergeUploader,
+            MetastoreServiceClient::from_mock(metastore_a),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
+            SplitsUpdateMailbox::Publisher(publisher_a_mailbox),
+            1, // single global upload permit
+            EventBroker::default(),
+        );
+        let (uploader_a_mailbox, uploader_a_handle) = universe_a.spawn_builder().spawn(uploader_a);
+        uploader_a_mailbox
+            .send_message(make_test_split_batch("stalled-split"))
+            .await?;
+
+        // Wait until pipeline A's detached upload task holds the permit inside `storage.put`.
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
+            .await
+            .expect("stalled upload should have started");
+
+        // Kill pipeline A (e.g. pipeline reassignment or kill switch).
+        universe_a.kill();
+        let (exit_status, _) = uploader_a_handle.join().await;
+        assert!(matches!(exit_status, ActorExitStatus::Killed));
+
+        // Pipeline B: a healthy pipeline on the same node using `RamStorage`.
+        let universe_b = Universe::new();
+        let (publisher_b_mailbox, publisher_b_inbox) =
+            universe_b.create_test_mailbox::<Publisher>();
+        let mut metastore_b = MockMetastoreService::new();
+        metastore_b
+            .expect_stage_splits()
+            .returning(|_| Ok(EmptyResponse {}));
+        let uploader_b = Uploader::new(
+            UploaderType::MergeUploader,
+            MetastoreServiceClient::from_mock(metastore_b),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(
+                Arc::new(RamStorage::default()),
+            ),
+            SplitsUpdateMailbox::Publisher(publisher_b_mailbox),
+            1,
+            EventBroker::default(),
+        );
+        let (uploader_b_mailbox, _uploader_b_handle) = universe_b.spawn_builder().spawn(uploader_b);
+        uploader_b_mailbox
+            .send_message(make_test_split_batch("healthy-split"))
+            .await?;
+
+        // Healthy pipeline B must finish uploading promptly instead of blocking on the permit
+        // leaked by killed pipeline A's detached task.
+        let healthy_uploaded = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !publisher_b_inbox.drain_for_test().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            healthy_uploaded.is_ok(),
+            "healthy pipeline B was starved of upload permits by killed pipeline A's detached task"
+        );
+
+        universe_b.assert_quit().await;
+        Ok(())
+    }
 }
