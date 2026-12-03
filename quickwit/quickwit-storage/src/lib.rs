@@ -36,7 +36,9 @@ pub use debouncer::AsyncDebouncer;
 pub(crate) use debouncer::DebouncedStorage;
 
 pub use self::payload::PutPayload;
-pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
+pub use self::storage::{
+    ListObjectsStream, ObjectMetadata, SendableAsync, Storage, default_get_slice_into,
+};
 
 mod bundle_storage;
 mod error;
