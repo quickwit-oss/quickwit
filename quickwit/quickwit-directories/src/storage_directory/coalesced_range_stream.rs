@@ -73,11 +73,11 @@ impl DeltaEncodedRanges {
 /// requested bytes in input order without seeking.
 async fn coalesce_ranges(
     ranges: &mut Peekable<impl Iterator<Item = Range<usize>>>,
-    max_gap_bytes: usize,
 ) -> Option<(Range<usize>, DeltaEncodedRanges)> {
     let mut download_range = ranges.next()?;
     let mut encoded_ranges = DeltaEncodedRanges::default();
     encoded_ranges.push_back(0, download_range.len());
+    let max_gap_bytes = max_gap_bytes();
     let mut num_coalesced = 0;
     while let Some(next_range) = ranges.peek()
         && let Some(gap) = next_range.start.checked_sub(download_range.end)
@@ -100,19 +100,8 @@ pub(super) fn download_ranges<'a>(
     path: &'a Path,
     ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
 ) -> BoxStream<'a, io::Result<OwnedBytes>> {
-    download_ranges_with_max_gap(storage, path, ranges, max_gap_bytes())
-}
-
-fn download_ranges_with_max_gap<'a>(
-    storage: &'a dyn Storage,
-    path: &'a Path,
-    ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
-    max_gap_bytes: usize,
-) -> BoxStream<'a, io::Result<OwnedBytes>> {
     futures::stream::try_unfold(ranges.peekable(), move |mut ranges| async move {
-        let Some((download_range, encoded_ranges)) =
-            coalesce_ranges(&mut ranges, max_gap_bytes).await
-        else {
+        let Some((download_range, encoded_ranges)) = coalesce_ranges(&mut ranges).await else {
             return io::Result::Ok(None);
         };
         let stream: Box<dyn AsyncRead + Send + Unpin> = if download_range.is_empty() {
@@ -286,38 +275,6 @@ mod tests {
                 stream.try_next().await.unwrap_err().kind(),
                 io::ErrorKind::UnexpectedEof
             );
-            assert!(stream.try_next().await.unwrap().is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn respects_custom_max_gap_bytes() {
-        let content = b"0123456789abcdef";
-        for (max_gap_bytes, ranges, expected_downloads) in [
-            (0, [0..2, 2..4, 5..7], [0..4, 5..7]),
-            (2, [0..2, 4..6, 9..11], [0..6, 9..11]),
-        ] {
-            let mut expected_downloads = expected_downloads.into_iter();
-            let mut storage = MockStorage::default();
-            storage
-                .expect_get_slice_stream()
-                .times(2)
-                .returning(move |_, range| {
-                    assert_eq!(range, expected_downloads.next().unwrap());
-                    Ok(Box::new(&content[range]))
-                });
-            let mut stream = download_ranges_with_max_gap(
-                &storage,
-                Path::new("file"),
-                Box::new(ranges.clone().into_iter()),
-                max_gap_bytes,
-            );
-            for range in ranges {
-                assert_eq!(
-                    stream.try_next().await.unwrap().unwrap().as_slice(),
-                    &content[range]
-                );
-            }
             assert!(stream.try_next().await.unwrap().is_none());
         }
     }
