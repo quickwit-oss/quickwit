@@ -189,10 +189,11 @@ mod tests {
         const RANGE_LEN: usize = 16;
         const NUM_CONTIGUOUS_RANGES: usize = COALESCE_YIELD_INTERVAL * 2 + 2;
         let contiguous_end = NUM_CONTIGUOUS_RANGES * RANGE_LEN;
-        let at_gap_limit = contiguous_end + DEFAULT_MAX_GAP_BYTES
-            ..contiguous_end + DEFAULT_MAX_GAP_BYTES + RANGE_LEN;
-        let past_gap_limit = at_gap_limit.end + DEFAULT_MAX_GAP_BYTES + 1
-            ..at_gap_limit.end + DEFAULT_MAX_GAP_BYTES + 1 + RANGE_LEN;
+        let max_gap_bytes = max_gap_bytes();
+        let at_gap_limit =
+            contiguous_end + max_gap_bytes..contiguous_end + max_gap_bytes + RANGE_LEN;
+        let past_gap_limit =
+            at_gap_limit.end + max_gap_bytes + 1..at_gap_limit.end + max_gap_bytes + 1 + RANGE_LEN;
         let mut expected_downloads = [0..at_gap_limit.end, past_gap_limit.clone()].into_iter();
         let mut storage = MockStorage::default();
         storage
@@ -216,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn yields_first_range_before_download_finishes_and_drop_closes_reader() {
         let (range_len, num_first_download_ranges) = (1024, 100);
-        let after_gap = num_first_download_ranges * range_len + DEFAULT_MAX_GAP_BYTES + 1;
+        let after_gap = num_first_download_ranges * range_len + max_gap_bytes() + 1;
         let num_pulled_ranges = Arc::new(AtomicUsize::new(0));
         let pulled_counter = num_pulled_ranges.clone();
         let ranges = (0..num_first_download_ranges)
