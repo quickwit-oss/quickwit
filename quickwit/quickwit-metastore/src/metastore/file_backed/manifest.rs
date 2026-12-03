@@ -251,11 +251,7 @@ fn into_metastore_error(
                 "failed to {operation_name} manifest file located at `{uri}/{}`",
                 path.display()
             ),
-            cause: format!(
-                "storage error(kind={:?}, source={})",
-                storage_error.kind(),
-                storage_error.source_message()
-            ),
+            cause: storage_error.to_string(),
         },
     }
 }

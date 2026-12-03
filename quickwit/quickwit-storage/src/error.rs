@@ -71,7 +71,7 @@ impl StorageErrorKind {
     pub fn with_error(self, source: impl Into<anyhow::Error>) -> StorageError {
         StorageError {
             kind: self,
-            source: Arc::new(source.into()),
+            cause: Arc::new(source.into()),
             retry_after: None,
         }
     }
@@ -89,12 +89,11 @@ impl From<StorageError> for io::Error {
 
 /// Generic StorageError.
 #[derive(Debug, Clone, Error)]
-#[error("storage error(kind={kind:?})")]
+#[error("storage error(kind={kind:?}, source={cause:#})")]
 #[allow(missing_docs)]
 pub struct StorageError {
     pub kind: StorageErrorKind,
-    #[source]
-    source: Arc<anyhow::Error>,
+    cause: Arc<anyhow::Error>,
     /// Server-suggested delay before the next retry, if provided (e.g. from `x-amz-retry-after`).
     pub(crate) retry_after: Option<Duration>,
 }
@@ -108,7 +107,7 @@ impl StorageError {
     where C: fmt::Display + Send + Sync + 'static {
         StorageError {
             kind: self.kind,
-            source: Arc::new(anyhow::anyhow!("{ctx}").context(self.source)),
+            cause: Arc::new(anyhow::anyhow!("{ctx}").context(self.cause)),
             retry_after: self.retry_after,
         }
     }
@@ -116,17 +115,6 @@ impl StorageError {
     /// Returns the corresponding `StorageErrorKind` for this error.
     pub fn kind(&self) -> StorageErrorKind {
         self.kind
-    }
-
-    /// Returns the message of the underlying error wrapped by this storage error.
-    ///
-    /// The `Display` implementation of `StorageError` does not include the
-    /// underlying error's message: the underlying error is exposed as the
-    /// error source instead, so renderings of the error chain do not repeat
-    /// it. Callers that need to embed the message in a string, for instance
-    /// when converting to a string-based error type, should use this method.
-    pub fn source_message(&self) -> String {
-        self.source.to_string()
     }
 
     /// Attaches a server-suggested retry delay to this error.
@@ -242,13 +230,5 @@ mod tests {
             "the source message should appear exactly once in the rendered chain, got: \
              {rendered_chain}"
         );
-    }
-
-    #[test]
-    fn test_storage_error_display_and_source_message() {
-        let storage_error =
-            StorageErrorKind::Internal.with_error(anyhow::anyhow!("something went wrong"));
-        assert_eq!(storage_error.to_string(), "storage error(kind=Internal)");
-        assert_eq!(storage_error.source_message(), "something went wrong");
     }
 }
