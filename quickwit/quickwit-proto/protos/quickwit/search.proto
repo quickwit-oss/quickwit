@@ -449,7 +449,7 @@ message DownloadBytesByComponent {
     uint64 fieldnorms_num_bytes = 5;
     // Split footer: bundle metadata, hotcache and trailer.
     uint64 footer_num_bytes = 6;
-    // Everything else, expected to be zero on the leaf search path
+    // Catch-all for counted bytes not attributed to any of the categories above.
     uint64 other_num_bytes = 7;
 }
 

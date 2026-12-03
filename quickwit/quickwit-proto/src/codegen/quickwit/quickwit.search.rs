@@ -389,7 +389,7 @@ pub struct DownloadBytesByComponent {
     /// Split footer: bundle metadata, hotcache and trailer.
     #[prost(uint64, tag = "6")]
     pub footer_num_bytes: u64,
-    /// Everything else, expected to be zero on the leaf search path
+    /// Catch-all for counted bytes not attributed to any of the categories above.
     #[prost(uint64, tag = "7")]
     pub other_num_bytes: u64,
 }
