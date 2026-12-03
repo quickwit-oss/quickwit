@@ -23,10 +23,20 @@ use tantivy_common::VInt;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 // Bridge byte gaps up to this size into the same download to issue fewer storage requests.
-const MAX_GAP_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_GAP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GAP_BYTES_ENV_KEY: &str = "QW_RANGE_COALESCE_MAX_GAP_BYTES";
 // Yield after coalescing this many ranges so Tokio workers stay responsive and observe
 // cancellation on large range lists.
 const COALESCE_YIELD_INTERVAL: usize = 4_096;
+
+fn max_gap_bytes() -> usize {
+    quickwit_common::get_from_env_cached!(
+        usize,
+        MAX_GAP_BYTES_ENV_KEY,
+        DEFAULT_MAX_GAP_BYTES,
+        false
+    )
+}
 
 /// Delta-encoded `(gap, len)` `VInt` pairs for one download.
 ///
@@ -63,6 +73,7 @@ impl DeltaEncodedRanges {
 /// requested bytes in input order without seeking.
 async fn coalesce_ranges(
     ranges: &mut Peekable<impl Iterator<Item = Range<usize>>>,
+    max_gap_bytes: usize,
 ) -> Option<(Range<usize>, DeltaEncodedRanges)> {
     let mut download_range = ranges.next()?;
     let mut encoded_ranges = DeltaEncodedRanges::default();
@@ -70,7 +81,7 @@ async fn coalesce_ranges(
     let mut num_coalesced = 0;
     while let Some(next_range) = ranges.peek()
         && let Some(gap) = next_range.start.checked_sub(download_range.end)
-        && gap <= MAX_GAP_BYTES
+        && gap <= max_gap_bytes
     {
         encoded_ranges.push_back(gap, next_range.len());
         download_range.end = next_range.end;
@@ -89,8 +100,19 @@ pub(super) fn download_ranges<'a>(
     path: &'a Path,
     ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
 ) -> BoxStream<'a, io::Result<OwnedBytes>> {
+    download_ranges_with_max_gap(storage, path, ranges, max_gap_bytes())
+}
+
+fn download_ranges_with_max_gap<'a>(
+    storage: &'a dyn Storage,
+    path: &'a Path,
+    ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
+    max_gap_bytes: usize,
+) -> BoxStream<'a, io::Result<OwnedBytes>> {
     futures::stream::try_unfold(ranges.peekable(), move |mut ranges| async move {
-        let Some((download_range, encoded_ranges)) = coalesce_ranges(&mut ranges).await else {
+        let Some((download_range, encoded_ranges)) =
+            coalesce_ranges(&mut ranges, max_gap_bytes).await
+        else {
             return io::Result::Ok(None);
         };
         let stream: Box<dyn AsyncRead + Send + Unpin> = if download_range.is_empty() {
@@ -167,10 +189,10 @@ mod tests {
         const RANGE_LEN: usize = 16;
         const NUM_CONTIGUOUS_RANGES: usize = COALESCE_YIELD_INTERVAL * 2 + 2;
         let contiguous_end = NUM_CONTIGUOUS_RANGES * RANGE_LEN;
-        let at_gap_limit =
-            contiguous_end + MAX_GAP_BYTES..contiguous_end + MAX_GAP_BYTES + RANGE_LEN;
-        let past_gap_limit =
-            at_gap_limit.end + MAX_GAP_BYTES + 1..at_gap_limit.end + MAX_GAP_BYTES + 1 + RANGE_LEN;
+        let at_gap_limit = contiguous_end + DEFAULT_MAX_GAP_BYTES
+            ..contiguous_end + DEFAULT_MAX_GAP_BYTES + RANGE_LEN;
+        let past_gap_limit = at_gap_limit.end + DEFAULT_MAX_GAP_BYTES + 1
+            ..at_gap_limit.end + DEFAULT_MAX_GAP_BYTES + 1 + RANGE_LEN;
         let mut expected_downloads = [0..at_gap_limit.end, past_gap_limit.clone()].into_iter();
         let mut storage = MockStorage::default();
         storage
@@ -194,7 +216,7 @@ mod tests {
     #[tokio::test]
     async fn yields_first_range_before_download_finishes_and_drop_closes_reader() {
         let (range_len, num_first_download_ranges) = (1024, 100);
-        let after_gap = num_first_download_ranges * range_len + MAX_GAP_BYTES + 1;
+        let after_gap = num_first_download_ranges * range_len + DEFAULT_MAX_GAP_BYTES + 1;
         let num_pulled_ranges = Arc::new(AtomicUsize::new(0));
         let pulled_counter = num_pulled_ranges.clone();
         let ranges = (0..num_first_download_ranges)
@@ -263,6 +285,38 @@ mod tests {
                 stream.try_next().await.unwrap_err().kind(),
                 io::ErrorKind::UnexpectedEof
             );
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn respects_custom_max_gap_bytes() {
+        let content = b"0123456789abcdef";
+        for (max_gap_bytes, ranges, expected_downloads) in [
+            (0, [0..2, 2..4, 5..7], [0..4, 5..7]),
+            (2, [0..2, 4..6, 9..11], [0..6, 9..11]),
+        ] {
+            let mut expected_downloads = expected_downloads.into_iter();
+            let mut storage = MockStorage::default();
+            storage
+                .expect_get_slice_stream()
+                .times(2)
+                .returning(move |_, range| {
+                    assert_eq!(range, expected_downloads.next().unwrap());
+                    Ok(Box::new(&content[range]))
+                });
+            let mut stream = download_ranges_with_max_gap(
+                &storage,
+                Path::new("file"),
+                Box::new(ranges.clone().into_iter()),
+                max_gap_bytes,
+            );
+            for range in ranges {
+                assert_eq!(
+                    stream.try_next().await.unwrap().unwrap().as_slice(),
+                    &content[range]
+                );
+            }
             assert!(stream.try_next().await.unwrap().is_none());
         }
     }
