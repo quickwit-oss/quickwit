@@ -14,90 +14,108 @@
 
 use std::collections::HashMap;
 use std::convert::TryInto;
-use std::fmt::Debug;
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{fmt, io};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use quickwit_common::chunk_range;
-use quickwit_common::uri::Uri;
 use serde::{Deserialize, Serialize};
 use tantivy::HasLen;
 use tantivy::directory::FileSlice;
-use tokio::io::{AsyncRead, AsyncWriteExt};
-use tracing::error;
+use tokio::io::AsyncRead;
 
-use crate::storage::SendableAsync;
-use crate::{
-    BulkDeleteError, OwnedBytes, Storage, StorageError, StorageErrorKind, StorageResult,
-    VersionedComponent,
-};
+use crate::{OwnedBytes, SplitStorageReader, StorageErrorKind, StorageResult, VersionedComponent};
 
-/// BundleStorage bundles together multiple files into a single file.
-pub struct BundleStorage {
-    storage: Arc<dyn Storage>,
-    /// The file path of the bundle in the storage.
-    bundle_filepath: PathBuf,
+/// Read-only view of the files bundled inside a single split object.
+///
+/// Maps logical file paths within the split to byte ranges inside the split object and delegates
+/// buffered and streamed slice reads to [`SplitStorageReader`]. Deliberately does not implement
+/// [`crate::Storage`].
+#[derive(Clone)]
+pub struct SplitBundle {
+    inner: Arc<SplitBundleInner>,
+}
+
+struct SplitBundleInner {
+    reader: SplitStorageReader,
+    split_path: PathBuf,
     file_ranges: BundleFileRanges,
 }
 
-impl BundleStorage {
-    /// Opens a split bundle by locating its footer directly from object storage.
+impl fmt::Debug for SplitBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SplitBundle({:?}, files={:?})",
+            self.inner.split_path, self.inner.file_ranges
+        )
+    }
+}
+
+impl SplitBundle {
+    /// Creates a `SplitBundle` directly from pre-built file ranges for tests.
+    #[cfg(any(test, feature = "testsuite"))]
+    pub fn from_parts(
+        reader: SplitStorageReader,
+        split_path: PathBuf,
+        file_ranges: BundleFileRanges,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SplitBundleInner {
+                reader,
+                split_path,
+                file_ranges,
+            }),
+        }
+    }
+    /// Opens a split bundle by locating its footer through `reader`.
     ///
     /// New splits expose the footer start in a fixed-size trailer. Legacy splits are supported by
     /// walking backward through the hotcache and bundle-metadata length fields.
-    pub async fn open_from_storage(
-        storage: Arc<dyn Storage>,
-        bundle_filepath: PathBuf,
+    pub async fn open(
+        reader: SplitStorageReader,
+        split_path: PathBuf,
     ) -> anyhow::Result<(Self, OwnedBytes, Range<u64>)> {
-        let split_len = storage.file_num_bytes(&bundle_filepath).await?;
-        let split_footer_range =
-            locate_split_footer_range(storage.as_ref(), &bundle_filepath, split_len).await?;
+        let split_len = reader.file_num_bytes(&split_path).await?;
+        let split_footer_range = locate_split_footer_range(&reader, &split_path, split_len).await?;
         let split_footer_range_usize =
             split_footer_range.start as usize..split_footer_range.end as usize;
-        let split_footer_bytes = storage
-            .get_slice(&bundle_filepath, split_footer_range_usize)
+        let split_footer_bytes = reader
+            .get_slice(&split_path, split_footer_range_usize)
             .await?;
-        let (bundle_storage, hotcache) =
-            Self::open_from_split_bytes(storage, bundle_filepath, split_footer_bytes)?;
-        Ok((bundle_storage, hotcache, split_footer_range))
+        let (bundle, hotcache) =
+            Self::open_from_split_bytes(reader, split_path, split_footer_bytes)?;
+        Ok((bundle, hotcache, split_footer_range))
     }
 
-    /// Opens a BundleStorage.
+    /// Opens a `SplitBundle` from already-fetched footer (or full split) bytes.
     ///
-    /// The provided bytes must include the footer bytes at the end of the slice, but they can have
-    /// more up front.
+    /// The provided bytes must include the footer bytes at the end of the slice, and may include
+    /// additional bytes up front.
     ///
-    /// Returns (Self, Hotcache)
+    /// Returns `(SplitBundle, hotcache_bytes)`.
     pub fn open_from_split_bytes(
-        storage: Arc<dyn Storage>,
-        bundle_filepath: PathBuf,
+        reader: SplitStorageReader,
+        split_path: PathBuf,
         split_bytes: OwnedBytes,
     ) -> anyhow::Result<(Self, OwnedBytes)> {
         let (file_ranges, hotcache) = BundleFileRanges::open_from_split_bytes(split_bytes)?;
-        Ok((
-            BundleStorage {
-                storage,
-                bundle_filepath,
+        let bundle = Self {
+            inner: Arc::new(SplitBundleInner {
+                reader,
+                split_path,
                 file_ranges,
-            },
-            hotcache,
-        ))
+            }),
+        };
+        Ok((bundle, hotcache))
     }
 
-    /// Returns Iterator over files contained in the bundle.
-    pub fn iter_files(&self) -> impl Iterator<Item = &PathBuf> {
-        self.file_ranges.files.keys()
-    }
-
-    /// Fetches a bundled file from a split.
+    /// Fetches a single bundled file from a split using a speculative tail read.
     ///
     /// Use this only when retrieving a single file from the split. To retrieve multiple files,
-    /// prefer [`Self::open_from_storage`].
+    /// prefer [`Self::open`].
     ///
     /// The split length is provided by the caller (e.g. from object listing metadata) to avoid a
     /// separate metadata request.
@@ -105,13 +123,13 @@ impl BundleStorage {
     /// Returns a `(file_bytes, footer_range)` tuple: `file_bytes` holds the contents of
     /// `bundle_filepath`, and `footer_range` is the split footer's byte range in `split_path`.
     pub async fn fetch_file_from_split(
-        storage: Arc<dyn Storage>,
+        reader: &SplitStorageReader,
         bundle_filepath: PathBuf,
         split_path: &Path,
         split_len: u64,
     ) -> anyhow::Result<(OwnedBytes, Range<u64>)> {
         let (split_bytes, footer_range) = fetch_split_tail(
-            storage.as_ref(),
+            reader,
             split_path,
             split_len,
             DEFAULT_SPLIT_TAIL_WINDOW_NUM_BYTES,
@@ -146,11 +164,57 @@ impl BundleStorage {
         } else {
             let relative_start = file_range.start as usize;
             let relative_end = file_range.end as usize;
-            storage
+            reader
                 .get_slice(split_path, relative_start..relative_end)
                 .await?
         };
         Ok((file_bytes, footer_range))
+    }
+
+    /// Reads a byte range from a bundled file.
+    pub async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
+        let bundle_range = self.bundle_range(path, range)?;
+        self.inner
+            .reader
+            .get_slice(&self.inner.split_path, bundle_range)
+            .await
+    }
+
+    /// Streams a byte range from a bundled file.
+    pub async fn get_slice_stream(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+        let bundle_range = self.bundle_range(path, range)?;
+        self.inner
+            .reader
+            .get_slice_stream(&self.inner.split_path, bundle_range)
+            .await
+    }
+
+    /// Reads the entire contents of a bundled file.
+    pub async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
+        let file_range = self.file_range(path)?;
+        self.inner
+            .reader
+            .get_slice(
+                &self.inner.split_path,
+                file_range.start as usize..file_range.end as usize,
+            )
+            .await
+    }
+
+    fn file_range(&self, path: &Path) -> StorageResult<Range<u64>> {
+        self.inner
+            .file_ranges
+            .get(path)
+            .ok_or_else(|| StorageErrorKind::NotFound.with_error(anyhow!("missing file {path:?}")))
+    }
+
+    fn bundle_range(&self, path: &Path, range: Range<usize>) -> StorageResult<Range<usize>> {
+        let file_start = self.file_range(path)?.start as usize;
+        Ok(file_start + range.start..file_start + range.end)
     }
 }
 
@@ -196,8 +260,8 @@ fn deserialize_split_footer_trailer(trailer: &[u8]) -> anyhow::Result<Option<u64
 }
 
 /// Locates a split footer range using its fixed trailer, with support for legacy split layouts.
-pub async fn locate_split_footer_range(
-    storage: &dyn Storage,
+async fn locate_split_footer_range(
+    reader: &SplitStorageReader,
     split_path: &Path,
     split_len: u64,
 ) -> anyhow::Result<Range<u64>> {
@@ -207,13 +271,13 @@ pub async fn locate_split_footer_range(
     );
     let end = split_len as usize;
     let start = end - SPLIT_FOOTER_TRAILER_NUM_BYTES;
-    let tail_bytes = storage.get_slice(split_path, start..end).await?;
+    let tail_bytes = reader.get_slice(split_path, start..end).await?;
     match locate_split_footer_range_in_tail(split_len, &tail_bytes)? {
         FooterLocation::Located(footer_range) => Ok(footer_range),
         FooterLocation::ReadBundleMetadataLen(bundle_metadata_len_range) => {
             let start = bundle_metadata_len_range.start as usize;
             let end = bundle_metadata_len_range.end as usize;
-            let bundle_metadata_len_bytes = storage.get_slice(split_path, start..end).await?;
+            let bundle_metadata_len_bytes = reader.get_slice(split_path, start..end).await?;
             locate_split_footer_range_from_metadata_len(
                 split_len,
                 bundle_metadata_len_range.start,
@@ -301,7 +365,7 @@ fn locate_split_footer_range_in_tail(
 ///
 /// Returns the tail, which may start before the footer, and the footer range within the split.
 async fn fetch_split_tail(
-    storage: &dyn Storage,
+    reader: &SplitStorageReader,
     split_path: &Path,
     split_len: u64,
     initial_tail_window_num_bytes: u64,
@@ -316,7 +380,7 @@ async fn fetch_split_tail(
     let initial_tail_num_bytes =
         initial_tail_window_num_bytes.clamp(SPLIT_FOOTER_TRAILER_NUM_BYTES as u64, split_len);
     let mut tail_bytes =
-        read_split_tail(storage, split_path, split_len, initial_tail_num_bytes).await?;
+        read_split_tail(reader, split_path, split_len, initial_tail_num_bytes).await?;
 
     // Locate the footer range.
     let footer_range = match locate_split_footer_range_in_tail(split_len, &tail_bytes)? {
@@ -329,7 +393,7 @@ async fn fetch_split_tail(
             // length to locate the beginning of the footer.
             let required_tail_num_bytes = split_len - bundle_metadata_len_range.start;
             let metadata_len_tail_bytes =
-                read_split_tail(storage, split_path, split_len, required_tail_num_bytes).await?;
+                read_split_tail(reader, split_path, split_len, required_tail_num_bytes).await?;
             match locate_split_footer_range_in_tail(split_len, &metadata_len_tail_bytes)? {
                 FooterLocation::Located(footer_range) => footer_range,
                 FooterLocation::ReadBundleMetadataLen(_) => {
@@ -343,13 +407,13 @@ async fn fetch_split_tail(
     // that its boundaries are known.
     let footer_num_bytes = footer_range.end - footer_range.start;
     if (tail_bytes.len() as u64) < footer_num_bytes {
-        tail_bytes = read_split_tail(storage, split_path, split_len, footer_num_bytes).await?;
+        tail_bytes = read_split_tail(reader, split_path, split_len, footer_num_bytes).await?;
     }
     Ok((tail_bytes, footer_range))
 }
 
 async fn read_split_tail(
-    storage: &dyn Storage,
+    reader: &SplitStorageReader,
     split_path: &Path,
     split_len: u64,
     tail_num_bytes: u64,
@@ -359,7 +423,7 @@ async fn read_split_tail(
         "split tail exceeds split length"
     );
     let start = (split_len - tail_num_bytes) as usize;
-    let tail_bytes = storage
+    let tail_bytes = reader
         .get_slice(split_path, start..split_len as usize)
         .await?;
     Ok(tail_bytes)
@@ -421,11 +485,14 @@ pub struct BundleFileRanges {
 }
 
 impl BundleFileRanges {
-    /// File need to include split data (with hotcache at the end).
-    /// See docs/internals/split-format.md
-    /// [Files, BundleFileRanges, BundleMetadata Len, HotCache, HotCache Len, Split Footer Trailer]
-    /// Returns (Self, Hotcache)
-    fn open_from_split_bytes(split_bytes: OwnedBytes) -> anyhow::Result<(Self, OwnedBytes)> {
+    /// Parses bundle file ranges and hotcache bytes from a split tail (or full split).
+    ///
+    /// Layout (see `docs/internals/split-format.md`):
+    /// `[Files, BundleFileRanges, BundleMetadata Len, HotCache, HotCache Len, Split Footer
+    /// Trailer]`
+    ///
+    /// Returns `(BundleFileRanges, hotcache_bytes)`.
+    pub fn open_from_split_bytes(split_bytes: OwnedBytes) -> anyhow::Result<(Self, OwnedBytes)> {
         let split_slice = FileSlice::new(Arc::new(split_bytes));
         let split_slice = strip_split_footer_trailer(split_slice)?;
         let (bundle_and_hotcache_bytes, hotcache_len_data) =
@@ -436,9 +503,9 @@ impl BundleFileRanges {
         Ok((Self::open(bundle)?, hotcache.read_bytes()?))
     }
 
-    /// FileSlice needs to end with the bundle (without hotcache from the split at the end).
-    /// See docs/internals/split-format.md
-    /// [Files, BundleFileRanges, BundleMetadata Len]
+    /// Parses bundle file ranges from a slice ending right after the bundle metadata length.
+    ///
+    /// Layout: `[Files, BundleFileRanges, BundleMetadata Len]`.
     pub fn open(file: FileSlice) -> anyhow::Result<Self> {
         let (bundle_and_metadata, bundle_metadata_len_data) =
             file.split_from_end(BUNDLE_METADATA_LEN_NUM_BYTES);
@@ -467,200 +534,70 @@ impl BundleFileRanges {
     }
 }
 
-impl BundleStorage {
-    fn file_range(&self, path: &Path) -> StorageResult<Range<u64>> {
-        self.file_ranges
-            .get(path)
-            .ok_or_else(|| StorageErrorKind::NotFound.with_error(anyhow!("missing file {path:?}")))
-    }
-
-    fn bundle_range(&self, path: &Path, range: Range<usize>) -> StorageResult<Range<usize>> {
-        let file_start = self.file_range(path)?.start as usize;
-        Ok(file_start + range.start..file_start + range.end)
-    }
-}
-
-#[async_trait]
-impl Storage for BundleStorage {
-    async fn check_connectivity(&self) -> anyhow::Result<()> {
-        if !self
-            .storage
-            .exists(&self.bundle_filepath)
-            .await
-            .unwrap_or(false)
-        {
-            bail!("`{}` not found in storage", self.bundle_filepath.display())
-        }
-        Ok(())
-    }
-
-    async fn put(
-        &self,
-        path: &Path,
-        _payload: Box<dyn crate::PutPayload>,
-    ) -> crate::StorageResult<()> {
-        Err(unsupported_operation(&[path]))
-    }
-
-    async fn copy_to(
-        &self,
-        path: &Path,
-        output: &mut dyn SendableAsync,
-    ) -> crate::StorageResult<()> {
-        let file_len = self.file_num_bytes(path).await? as usize;
-        let block_size = 100_000_000;
-        for block in chunk_range(0..file_len, block_size) {
-            let file_content = self.get_slice(path, block).await?;
-            output.write_all(&file_content).await?;
-        }
-        output.flush().await?;
-        Ok(())
-    }
-
-    async fn get_slice(
-        &self,
-        path: &Path,
-        range: Range<usize>,
-    ) -> crate::StorageResult<OwnedBytes> {
-        let bundle_range = self.bundle_range(path, range)?;
-        self.storage
-            .get_slice(&self.bundle_filepath, bundle_range)
-            .await
-    }
-
-    async fn get_slice_into(
-        &self,
-        path: &Path,
-        range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        if buffer.is_empty() {
-            return Ok(());
-        }
-        let bundle_range = self.bundle_range(path, range)?;
-        self.storage
-            .get_slice_into(&self.bundle_filepath, bundle_range, buffer)
-            .await
-    }
-
-    async fn get_slice_stream(
-        &self,
-        path: &Path,
-        range: Range<usize>,
-    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
-        let bundle_range = self.bundle_range(path, range)?;
-        self.storage
-            .get_slice_stream(&self.bundle_filepath, bundle_range)
-            .await
-    }
-
-    async fn get_all(&self, path: &Path) -> crate::StorageResult<OwnedBytes> {
-        let file_range = self.file_range(path)?;
-        self.storage
-            .get_slice(
-                &self.bundle_filepath,
-                file_range.start as usize..file_range.end as usize,
-            )
-            .await
-    }
-
-    async fn delete(&self, path: &Path) -> crate::StorageResult<()> {
-        Err(unsupported_operation(&[path]))
-    }
-
-    async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError> {
-        Err(BulkDeleteError {
-            error: Some(unsupported_operation(paths)),
-            ..Default::default()
-        })
-    }
-
-    async fn exists(&self, path: &Path) -> crate::StorageResult<bool> {
-        // also check if self.bundle_file_name exists ?
-        Ok(self.file_ranges.exists(path))
-    }
-
-    async fn file_num_bytes(&self, path: &Path) -> StorageResult<u64> {
-        let file_range = self.file_range(path)?;
-        Ok(file_range.end - file_range.start)
-    }
-
-    fn uri(&self) -> &Uri {
-        self.storage.uri()
-    }
-}
-
-impl HasLen for BundleStorage {
-    fn len(&self) -> usize {
-        unimplemented!()
-    }
-}
-
-impl fmt::Debug for BundleStorage {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "BundleStorage({:?}, files={:?})",
-            self.bundle_filepath, self.file_ranges
-        )
-    }
-}
-
-fn unsupported_operation(paths: &[&Path]) -> StorageError {
-    let msg = "Unsupported operation. BundleStorage only supports async reads";
-    error!(paths=?paths, msg);
-    io::Error::other(format!("{msg}: {paths:?}")).into()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
-    use std::io::Write;
+    use std::fs::File;
+    use std::io::{self, Write};
+
+    use quickwit_common::uri::Uri;
 
     use super::*;
-    use crate::{CountingStorage, PutPayload, RamStorageBuilder, SplitPayloadBuilder};
-
-    const DEFAULT_SPLIT_TAIL_WINDOW_NUM_BYTES: u64 = 1024 * 1024;
+    use crate::{PutPayload, RamStorageBuilder, SplitPayloadBuilder, Storage};
 
     #[tokio::test]
     async fn test_stream_maps_bundle_range_and_uses_cache_hits() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (reader, mut writer) = tokio::io::duplex(1);
+        let (pipe_reader, mut writer) = tokio::io::duplex(1);
         let mut backend = crate::MockStorage::default();
+        backend
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///bucket"));
+        backend
+            .expect_get_slice_into()
+            .once()
+            .returning(|path, range, mut buffer| {
+                assert_eq!((path, range), (Path::new("split"), 102..105));
+                buffer.as_mut().copy_from_slice(b"abc");
+                Ok(buffer)
+            });
         backend
             .expect_get_slice_stream()
             .once()
             .return_once(|path, range| {
-                assert_eq!((path, range), (Path::new("split"), 102..105));
-                Ok(Box::new(reader))
+                assert_eq!((path, range), (Path::new("split"), 105..108));
+                Ok(Box::new(pipe_reader))
             });
-        let mut cache = crate::MockStorageCache::default();
-        let mut cached_reader = Some(&b"abc"[..]);
-        cache
-            .expect_get_slice_stream()
-            .times(2)
-            .returning(move |path, range| {
-                assert_eq!((path, range), (Path::new("split"), 102..105));
-                // Hit on the first read, miss on the second. Any insertion fails the test.
-                Some(Box::new(cached_reader.take()?))
-            });
-        let storage = BundleStorage {
-            storage: crate::wrap_storage_with_cache(Arc::new(cache), Arc::new(backend)),
-            bundle_filepath: PathBuf::from("split"),
-            file_ranges: BundleFileRanges {
+        let cache = feuer::Cache::builder()
+            .memory_capacity(1024)
+            .open()
+            .unwrap();
+        let reader = SplitStorageReader::for_test(Arc::new(backend)).with_storage_cache(cache);
+        let bundle = SplitBundle::from_parts(
+            reader,
+            PathBuf::from("split"),
+            BundleFileRanges {
                 files: HashMap::from([(PathBuf::from("file"), 100..110)]),
             },
-        };
-        let err = storage
+        );
+        let err = bundle
             .get_slice_stream(Path::new("missing"), 0..1)
             .await
             .err()
             .unwrap();
         assert_eq!(err.kind(), crate::StorageErrorKind::NotFound);
 
+        // Populate `file[2..5]` (`split[102..105]`) in Feuer, then stream it from cache.
+        assert_eq!(
+            bundle
+                .get_slice(Path::new("file"), 2..5)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"abc"
+        );
         let mut bytes = Vec::new();
-        storage
+        bundle
             .get_slice_stream(Path::new("file"), 2..5)
             .await
             .unwrap()
@@ -669,13 +606,15 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, b"abc");
 
-        let mut stream = storage
-            .get_slice_stream(Path::new("file"), 2..5)
+        // Uncached range `file[5..8]` (`split[105..108]`) streams directly from backend.
+        let mut stream = bundle
+            .get_slice_stream(Path::new("file"), 5..8)
             .await
             .unwrap();
         writer.write_all(b"a").await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), b'a');
         drop(stream);
+        tokio::task::yield_now().await;
         assert_eq!(
             writer.write_all(b"b").await.unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
@@ -683,7 +622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_storage_locates_footer_from_object_storage() {
+    async fn split_bundle_locates_footer_from_object_storage() {
         let mut split_payload_builder = SplitPayloadBuilder::default();
         split_payload_builder.add_payload("fields".to_string(), Box::new(b"fields".to_vec()));
         let split_payload = split_payload_builder
@@ -698,8 +637,8 @@ mod tests {
                 .build(),
         );
 
-        let (_bundle_storage, hotcache, footer_range) =
-            BundleStorage::open_from_storage(storage, split_path)
+        let (_bundle, hotcache, footer_range) =
+            SplitBundle::open(SplitStorageReader::for_test(storage), split_path)
                 .await
                 .unwrap();
 
@@ -708,7 +647,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_storage_locates_legacy_footer_from_object_storage() {
+    async fn split_bundle_locates_legacy_footer_from_object_storage() {
         let split_payload =
             SplitPayloadBuilder::get_split_payload(&[], b"fields", None, b"hotcache").unwrap();
         let expected_footer_range = split_payload.footer_range.clone();
@@ -719,12 +658,11 @@ mod tests {
                 .put(&split_path.to_string_lossy(), &split_bytes)
                 .build(),
         );
-        let (storage, counters) = CountingStorage::instrument_storage(inner_storage);
+        let reader = SplitStorageReader::for_test(inner_storage);
+        let counters = reader.download_counters().clone();
 
-        let (_bundle_storage, hotcache, footer_range) =
-            BundleStorage::open_from_storage(storage, split_path)
-                .await
-                .unwrap();
+        let (_bundle, hotcache, footer_range) =
+            SplitBundle::open(reader, split_path).await.unwrap();
 
         assert_eq!(hotcache.as_ref(), b"hotcache");
         assert_eq!(footer_range, expected_footer_range);
@@ -732,7 +670,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_storage_locates_legacy_footer_with_large_hotcache() {
+    async fn split_bundle_locates_legacy_footer_with_large_hotcache() {
         let hotcache_bytes = vec![0u8; 1024];
         let split_payload =
             SplitPayloadBuilder::get_split_payload(&[], b"fields", None, &hotcache_bytes).unwrap();
@@ -744,12 +682,11 @@ mod tests {
                 .put(&split_path.to_string_lossy(), &split_bytes)
                 .build(),
         );
-        let (storage, counters) = CountingStorage::instrument_storage(inner_storage);
+        let reader = SplitStorageReader::for_test(inner_storage);
+        let counters = reader.download_counters().clone();
 
-        let (_bundle_storage, hotcache, footer_range) =
-            BundleStorage::open_from_storage(storage, split_path)
-                .await
-                .unwrap();
+        let (_bundle, hotcache, footer_range) =
+            SplitBundle::open(reader, split_path).await.unwrap();
 
         assert_eq!(hotcache.as_ref(), hotcache_bytes.as_slice());
         assert_eq!(footer_range, expected_footer_range);
@@ -784,72 +721,22 @@ mod tests {
             .put(&bundle_filepath.to_string_lossy(), &buffer)
             .build();
 
-        let bundle_storage = BundleStorage {
+        let bundle = SplitBundle::from_parts(
+            SplitStorageReader::for_test(Arc::new(ram_storage)),
+            bundle_filepath.to_path_buf(),
             file_ranges,
-            bundle_filepath: bundle_filepath.to_path_buf(),
-            storage: Arc::new(ram_storage),
-        };
-        let f1_data = bundle_storage.get_all(Path::new("f1")).await?;
+        );
+        let f1_data = bundle.get_all(Path::new("f1")).await?;
         assert_eq!(&*f1_data, &[123u8, 76u8]);
 
-        let f2_data = bundle_storage.get_all(Path::new("f2")).await?;
+        let f2_data = bundle.get_all(Path::new("f2")).await?;
         assert_eq!(&f2_data[..], &[99, 55, 44]);
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn bundle_storage_test() -> anyhow::Result<()> {
-        let temp_dir = tempfile::tempdir()?;
-        let test_filepath1 = temp_dir.path().join("f1");
-        let test_filepath2 = temp_dir.path().join("f2");
-
-        let mut file1 = File::create(&test_filepath1)?;
-        file1.write_all(&[123, 76])?;
-
-        let mut file2 = File::create(&test_filepath2)?;
-        file2.write_all(&[99, 55, 44])?;
-
-        let buffer = SplitPayloadBuilder::get_split_payload(
-            &[test_filepath1.clone(), test_filepath2.clone()],
-            &[],
-            None,
-            &[1, 3, 3, 7],
-        )?
-        .read_all()
-        .await?;
-
-        let (file_ranges, hotcache) = BundleFileRanges::open_from_split_bytes(buffer.clone())?;
-        assert_eq!(hotcache.as_ref(), &[1, 3, 3, 7]);
-
-        let bundle_filepath = Path::new("bundle");
-        let ram_storage = RamStorageBuilder::default()
-            .put(&bundle_filepath.to_string_lossy(), &buffer)
-            .build();
-
-        let bundle_storage = BundleStorage {
-            file_ranges,
-            bundle_filepath: bundle_filepath.to_path_buf(),
-            storage: Arc::new(ram_storage),
-        };
-        let f1_data = bundle_storage.get_all(Path::new("f1")).await?;
-        assert_eq!(&*f1_data, &[123u8, 76u8]);
-
-        let f2_data = bundle_storage.get_all(Path::new("f2")).await?;
-        assert_eq!(&f2_data[..], &[99, 55, 44]);
-
-        let copy_to_file = temp_dir.path().join("copy_file");
-        bundle_storage
-            .copy_to_file(Path::new("f2"), &copy_to_file)
-            .await?;
-        let file_content = fs::read(copy_to_file).unwrap();
-        assert_eq!(&f2_data[..], file_content);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn bundlestorage_test_empty() -> anyhow::Result<()> {
+    async fn split_bundle_test_empty() -> anyhow::Result<()> {
         let buffer = SplitPayloadBuilder::get_split_payload(&[], &[], None, &[])?
             .read_all()
             .await?;
@@ -860,13 +747,13 @@ mod tests {
         let ram_storage = RamStorageBuilder::default()
             .put(&bundle_filepath.to_string_lossy(), &buffer)
             .build();
-        let bundle_storage = BundleStorage {
-            file_ranges,
+        let bundle = SplitBundle::from_parts(
+            SplitStorageReader::for_test(Arc::new(ram_storage)),
             bundle_filepath,
-            storage: Arc::new(ram_storage),
-        };
+            file_ranges,
+        );
 
-        assert_eq!(bundle_storage.exists(Path::new("blub")).await?, false);
+        assert!(!bundle.inner.file_ranges.exists(Path::new("blub")));
 
         Ok(())
     }
@@ -889,10 +776,11 @@ mod tests {
                 .put("split", &split_bytes)
                 .build(),
         );
-        let (storage, counters) = CountingStorage::instrument_storage(inner_storage);
+        let reader = SplitStorageReader::for_test(inner_storage);
+        let counters = reader.download_counters().clone();
 
-        let (target_bytes, footer_range) = BundleStorage::fetch_file_from_split(
-            storage,
+        let (target_bytes, footer_range) = SplitBundle::fetch_file_from_split(
+            &reader,
             PathBuf::from("target"),
             Path::new("split"),
             split_bytes.len() as u64,
@@ -920,10 +808,11 @@ mod tests {
                 .put("split", &split_bytes)
                 .build(),
         );
-        let (storage, counters) = CountingStorage::instrument_storage(inner_storage);
+        let reader = SplitStorageReader::for_test(inner_storage);
+        let counters = reader.download_counters().clone();
 
-        let (target_bytes, footer_range) = BundleStorage::fetch_file_from_split(
-            storage,
+        let (target_bytes, footer_range) = SplitBundle::fetch_file_from_split(
+            &reader,
             PathBuf::from("target"),
             Path::new("split"),
             split_bytes.len() as u64,

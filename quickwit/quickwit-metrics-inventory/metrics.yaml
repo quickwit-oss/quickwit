@@ -34,34 +34,6 @@ quickwit_cache_in_cache_num_bytes:
   module: quickwit_storage::metrics
   kind: gauge
   description: Number of bytes in cache by component
-quickwit_cache_virtual_cache_evict_bytes:
-  module: quickwit_storage::metrics
-  kind: counter
-  description: Number of cache entry evicted in bytes by component
-quickwit_cache_virtual_cache_evict_total:
-  module: quickwit_storage::metrics
-  kind: counter
-  description: Number of cache entry evicted by component
-quickwit_cache_virtual_cache_hits_bytes:
-  module: quickwit_storage::metrics
-  kind: counter
-  description: Number of cache hits in bytes by component
-quickwit_cache_virtual_cache_hits_total:
-  module: quickwit_storage::metrics
-  kind: counter
-  description: Number of cache hits by component
-quickwit_cache_virtual_cache_misses_total:
-  module: quickwit_storage::metrics
-  kind: counter
-  description: Number of cache misses by component
-quickwit_cache_virtual_in_cache_count:
-  module: quickwit_storage::metrics
-  kind: gauge
-  description: Count of in cache by component
-quickwit_cache_virtual_in_cache_num_bytes:
-  module: quickwit_storage::metrics
-  kind: gauge
-  description: Number of bytes in cache by component
 quickwit_cli_thread_unpark_duration_microseconds:
   module: quickwit_cli::metrics
   kind: histogram
@@ -781,7 +753,7 @@ quickwit_storage_object_storage_get_slice_in_flight_num_bytes:
 quickwit_storage_object_storage_gets_total:
   module: quickwit_storage::metrics
   kind: counter
-  description: Number of objects fetched. Might be lower than get_slice_timeout_outcome if queries are debounced.
+  description: Number of objects fetched. Might be higher than get_slice_timeout_outcome if timed-out reads are retried.
 quickwit_storage_object_storage_put_attempt_errors_total:
   module: quickwit_storage::metrics
   kind: counter

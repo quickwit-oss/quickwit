@@ -202,7 +202,7 @@ impl From<quickwit_directories::OutOfMemoryError> for SearchError {
     }
 }
 
-/// Hidden contract: in the search path, only the `CachingDirectory` returns
+/// Hidden contract: in the search path, only `SplitDirectory` returns
 /// `io::ErrorKind::OutOfMemory`, when the split search would go over its warmup memory limit. If
 /// another source ever returned that kind, the split would not be
 /// retried either, which is fine for a memory problem.

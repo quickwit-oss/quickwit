@@ -127,7 +127,8 @@ async fn fetch_fields_metadata(
     storage: Arc<dyn Storage>,
     split_footer: &SplitIdAndFooterOffsets,
 ) -> anyhow::Result<OwnedBytes> {
-    let (_, split_bundle) = open_split_bundle(searcher_ctx, storage, split_footer).await?;
+    let reader = searcher_ctx.split_storage_reader(storage);
+    let (_, split_bundle) = open_split_bundle(reader, split_footer).await?;
     let serialized_entries = split_bundle
         .get_all(Path::new(SPLIT_FIELDS_FILE_NAME))
         .await

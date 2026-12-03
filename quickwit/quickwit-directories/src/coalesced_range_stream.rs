@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
-use quickwit_storage::{OwnedBytes, Storage};
+use quickwit_storage::{OwnedBytes, SplitBundle};
 use tantivy_common::VInt;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
@@ -84,8 +84,12 @@ async fn coalesce_ranges(
 }
 
 /// Download nearby ranges together and yield each range's bytes in input order.
-pub(super) fn download_ranges<'a>(
-    storage: &'a dyn Storage,
+///
+/// Opens each coalesced download through [`SplitBundle::get_slice_stream`], which checks
+/// `storage_cache` once for the coalesced range before falling through to `split_cache`,
+/// `stream_debouncer`, and object storage.
+pub(crate) fn stream_ranges<'a>(
+    bundle: &'a SplitBundle,
     path: &'a Path,
     ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
 ) -> BoxStream<'a, io::Result<OwnedBytes>> {
@@ -96,7 +100,7 @@ pub(super) fn download_ranges<'a>(
         let stream: Box<dyn AsyncRead + Send + Unpin> = if download_range.is_empty() {
             Box::new(tokio::io::empty())
         } else {
-            storage.get_slice_stream(path, download_range).await?
+            bundle.get_slice_stream(path, download_range).await?
         };
         let download = futures::stream::try_unfold(
             (BufReader::new(stream), encoded_ranges),
@@ -127,13 +131,27 @@ pub(super) fn download_ranges<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use quickwit_storage::{MockStorage, StorageErrorKind};
+    use quickwit_common::uri::Uri;
+    use quickwit_storage::{BundleFileRanges, MockStorage, SplitStorageReader, StorageErrorKind};
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    fn test_bundle(storage: MockStorage, file_len: u64) -> SplitBundle {
+        let reader = SplitStorageReader::for_test(Arc::new(storage));
+        let mut files = HashMap::new();
+        files.insert(PathBuf::from("file"), 0..file_len);
+        SplitBundle::from_parts(
+            reader,
+            PathBuf::from("split.split"),
+            BundleFileRanges { files },
+        )
+    }
 
     #[tokio::test]
     async fn emits_in_order_across_gaps_and_overlaps() {
@@ -141,15 +159,19 @@ mod tests {
         let mut expected_downloads = [3..11, 8..11, 1..3].into_iter();
         let mut storage = MockStorage::default();
         storage
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///test"));
+        storage
             .expect_get_slice_stream()
             .times(3)
             .returning(move |_, range| {
                 assert_eq!(range, expected_downloads.next().unwrap());
                 Ok(Box::new(&content[range]))
             });
+        let bundle = test_bundle(storage, content.len() as u64);
         let ranges = [3..5, 8..11, 8..11, 1..3];
-        let mut stream = download_ranges(
-            &storage,
+        let mut stream = stream_ranges(
+            &bundle,
             Path::new("file"),
             Box::new(ranges.clone().into_iter()),
         );
@@ -171,8 +193,12 @@ mod tests {
             contiguous_end + MAX_GAP_BYTES..contiguous_end + MAX_GAP_BYTES + RANGE_LEN;
         let past_gap_limit =
             at_gap_limit.end + MAX_GAP_BYTES + 1..at_gap_limit.end + MAX_GAP_BYTES + 1 + RANGE_LEN;
+        let file_len = past_gap_limit.end as u64;
         let mut expected_downloads = [0..at_gap_limit.end, past_gap_limit.clone()].into_iter();
         let mut storage = MockStorage::default();
+        storage
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///test"));
         storage
             .expect_get_slice_stream()
             .times(2)
@@ -180,10 +206,11 @@ mod tests {
                 assert_eq!(range, expected_downloads.next().unwrap());
                 Ok(Box::new(tokio::io::repeat(7u8).take(range.len() as u64)))
             });
+        let bundle = test_bundle(storage, file_len);
         let ranges = (0..NUM_CONTIGUOUS_RANGES)
             .map(|i| i * RANGE_LEN..(i + 1) * RANGE_LEN)
             .chain([at_gap_limit, past_gap_limit]);
-        let mut stream = download_ranges(&storage, Path::new("file"), Box::new(ranges));
+        let mut stream = stream_ranges(&bundle, Path::new("file"), Box::new(ranges));
         for _ in 0..NUM_CONTIGUOUS_RANGES + 2 {
             let bytes = stream.try_next().await.unwrap().unwrap();
             assert_eq!((bytes.len(), bytes[0]), (RANGE_LEN, 7));
@@ -195,6 +222,7 @@ mod tests {
     async fn yields_first_range_before_download_finishes_and_drop_closes_reader() {
         let (range_len, num_first_download_ranges) = (1024, 100);
         let after_gap = num_first_download_ranges * range_len + MAX_GAP_BYTES + 1;
+        let file_len = (after_gap + range_len) as u64;
         let num_pulled_ranges = Arc::new(AtomicUsize::new(0));
         let pulled_counter = num_pulled_ranges.clone();
         let ranges = (0..num_first_download_ranges)
@@ -203,16 +231,20 @@ mod tests {
             .inspect(move |_| {
                 pulled_counter.fetch_add(1, Ordering::Relaxed);
             });
-        let (reader, mut writer) = tokio::io::duplex(range_len);
+        let (reader_pipe, mut writer) = tokio::io::duplex(range_len);
         let mut storage = MockStorage::default();
+        storage
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///test"));
         storage
             .expect_get_slice_stream()
             .once()
             .return_once(move |_, range| {
                 assert_eq!(range, 0..num_first_download_ranges * range_len);
-                Ok(Box::new(reader))
+                Ok(Box::new(reader_pipe))
             });
-        let mut stream = download_ranges(&storage, Path::new("file"), Box::new(ranges));
+        let bundle = test_bundle(storage, file_len);
+        let mut stream = stream_ranges(&bundle, Path::new("file"), Box::new(ranges));
         assert_eq!(num_pulled_ranges.load(Ordering::Relaxed), 0);
         // Send only the first range. Waiting for the whole download would stall.
         let first_range_bytes = vec![42u8; range_len];
@@ -224,6 +256,7 @@ mod tests {
             .unwrap();
         assert_eq!(bytes.as_slice(), first_range_bytes);
         drop(stream);
+        tokio::task::yield_now().await;
         assert_eq!(
             num_pulled_ranges.load(Ordering::Relaxed),
             num_first_download_ranges + 1
@@ -238,6 +271,9 @@ mod tests {
     async fn propagates_open_and_truncation_errors() {
         let mut storage = MockStorage::default();
         storage
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///test"));
+        storage
             .expect_get_slice_stream()
             .times(3)
             .returning(|_, range| match range.start {
@@ -245,16 +281,17 @@ mod tests {
                 1 => Ok(Box::new(&b"0123"[..])),
                 _ => Ok(Box::new(&b"012345678"[..])),
             });
+        let bundle = test_bundle(storage, 100);
         let mut missing_stream =
-            download_ranges(&storage, Path::new("file"), Box::new(std::iter::once(0..1)));
+            stream_ranges(&bundle, Path::new("file"), Box::new(std::iter::once(0..1)));
         assert_eq!(
             missing_stream.try_next().await.unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         // Truncated in gap (start=1, 4 bytes) and in range (start=2, 9 bytes).
         for start in [1, 2] {
-            let mut stream = download_ranges(
-                &storage,
+            let mut stream = stream_ranges(
+                &bundle,
                 Path::new("file"),
                 Box::new([start..start + 2, start + 8..start + 10].into_iter()),
             );

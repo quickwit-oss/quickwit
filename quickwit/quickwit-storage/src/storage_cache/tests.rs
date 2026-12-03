@@ -26,8 +26,8 @@ use tokio::sync::watch;
 use super::open_storage_cache;
 use crate::storage::SendableAsync;
 use crate::{
-    BulkDeleteError, MockStorage, OwnedBytes, PutPayload, RamStorageBuilder, Storage,
-    StorageErrorKind, StorageResult, wrap_storage_with_storage_cache,
+    BulkDeleteError, MockStorage, OwnedBytes, PutPayload, RamStorageBuilder, SplitStorageReader,
+    Storage, StorageErrorKind, StorageResult,
 };
 
 async fn memory_cache() -> feuer::Cache {
@@ -105,19 +105,20 @@ async fn test_download_errors_are_forwarded_and_retried() {
     lower
         .expect_get_slice_into()
         .times(2)
-        .returning(move |path, range, buffer| {
+        .returning(move |path, range, mut buffer| {
             assert_eq!(path, Path::new(SPLIT_PATH));
             assert_eq!(range, 1..4);
-            assert_eq!(buffer.len(), 3);
+            assert_eq!(buffer.as_ref().len(), 3);
             attempts += 1;
             if attempts == 1 {
                 return Err(StorageErrorKind::NotFound.with_error(anyhow::anyhow!("missing split")));
             }
-            buffer.copy_from_slice(b"bcd");
-            Ok(())
+            buffer.as_mut().copy_from_slice(b"bcd");
+            Ok(buffer)
         });
-    let storage = wrap_storage_with_storage_cache(memory_cache().await, Arc::new(lower));
-    let error = storage
+    let reader =
+        SplitStorageReader::for_test(Arc::new(lower)).with_storage_cache(memory_cache().await);
+    let error = reader
         .get_slice(Path::new(SPLIT_PATH), 1..4)
         .await
         .unwrap_err();
@@ -125,7 +126,7 @@ async fn test_download_errors_are_forwarded_and_retried() {
     assert!(error.to_string().contains("missing split"));
     for _ in 0..2 {
         assert_eq!(
-            storage
+            reader
                 .get_slice(Path::new(SPLIT_PATH), 1..4)
                 .await
                 .unwrap()
@@ -136,48 +137,14 @@ async fn test_download_errors_are_forwarded_and_retried() {
 }
 
 #[tokio::test]
-async fn test_writes_are_unsupported() {
+async fn test_metadata_and_stream_reads_are_forwarded() {
     let fixture = Fixture::new(true).await;
     let path = Path::new(SPLIT_PATH);
-    let put_error = fixture
-        .storage
-        .put(path, Box::new(b"x".to_vec()))
-        .await
-        .unwrap_err();
-    assert_eq!(put_error.kind(), StorageErrorKind::Io);
-    assert!(
-        put_error
-            .to_string()
-            .contains("Unsupported operation. FeuerStorage only supports async reads")
-    );
-    assert_eq!(
-        fixture.storage.delete(path).await.unwrap_err().kind(),
-        StorageErrorKind::Io
-    );
-    let bulk_error = fixture.storage.bulk_delete(&[path]).await.unwrap_err();
-    assert_eq!(
-        bulk_error.error.as_ref().unwrap().kind(),
-        StorageErrorKind::Io
-    );
-}
-
-#[tokio::test]
-async fn test_other_reads_are_forwarded() {
-    let fixture = Fixture::new(true).await;
-    let path = Path::new(SPLIT_PATH);
-    fixture.storage.check_connectivity().await.unwrap();
     assert_eq!(fixture.storage.uri(), fixture.lower.uri());
     assert_eq!(
         fixture.storage.file_num_bytes(path).await.unwrap(),
         SPLIT_BYTES.len() as u64
     );
-    assert_eq!(
-        fixture.storage.get_all(path).await.unwrap().as_slice(),
-        SPLIT_BYTES
-    );
-    let mut copied = Vec::new();
-    fixture.storage.copy_to(path, &mut copied).await.unwrap();
-    assert_eq!(copied, SPLIT_BYTES);
     let mut stream = fixture.storage.get_slice_stream(path, 1..4).await.unwrap();
     let mut streamed = Vec::new();
     stream.read_to_end(&mut streamed).await.unwrap();
@@ -203,15 +170,16 @@ async fn test_object_keys_do_not_alias() {
                     actual_path == Path::new(path) && range == &(0..4)
                 })
                 .times(1)
-                .returning(move |_, _, buffer| {
-                    buffer.copy_from_slice(payload);
-                    Ok(())
+                .returning(move |_, _, mut buffer| {
+                    buffer.as_mut().copy_from_slice(payload);
+                    Ok(buffer)
                 });
         }
-        let storage = wrap_storage_with_storage_cache(cache.clone(), Arc::new(lower));
+        let reader =
+            SplitStorageReader::for_test(Arc::new(lower)).with_storage_cache(cache.clone());
         for _ in 0..2 {
             assert_eq!(
-                storage
+                reader
                     .get_slice(Path::new("a.split"), 0..4)
                     .await
                     .unwrap()
@@ -219,7 +187,7 @@ async fn test_object_keys_do_not_alias() {
                 expected
             );
             assert_eq!(
-                storage
+                reader
                     .get_slice(Path::new("b.split"), 0..4)
                     .await
                     .unwrap()
@@ -263,12 +231,12 @@ impl Storage for LowerProbe {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
         self.get_slice_calls.fetch_add(1, Ordering::Relaxed);
         self.download_address
-            .store(buffer.as_ptr() as usize, Ordering::Relaxed);
-        assert_eq!(buffer.len(), range.len());
+            .store(buffer.as_ref().as_ptr() as usize, Ordering::Relaxed);
+        assert_eq!(buffer.as_ref().len(), range.len());
         let mut gate = self.gate.clone();
         gate.wait_for(|open| *open).await.unwrap();
         self.inner.get_slice_into(path, range, buffer).await
@@ -304,7 +272,7 @@ impl Storage for LowerProbe {
 }
 
 struct Fixture {
-    storage: Arc<dyn Storage>,
+    storage: SplitStorageReader,
     lower: Arc<LowerProbe>,
     gate_tx: watch::Sender<bool>,
 }
@@ -323,7 +291,8 @@ impl Fixture {
             download_address: AtomicUsize::new(0),
             gate: gate_rx,
         });
-        let storage = wrap_storage_with_storage_cache(memory_cache().await, lower.clone());
+        let storage =
+            SplitStorageReader::for_test(lower.clone()).with_storage_cache(memory_cache().await);
         Self {
             storage,
             lower,

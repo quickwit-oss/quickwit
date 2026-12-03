@@ -25,14 +25,11 @@ hyper = { workspace = true }
 itertools = { workspace = true, optional = true }
 lru = { workspace = true }
 md5 = { workspace = true }
-mini-moka = { workspace = true }
 mixtrics = { workspace = true }
 mockall = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 pin-project = { workspace = true }
-quick_cache = { workspace = true }
 regex = { workspace = true }
-rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 stable_deref_trait = { workspace = true }
@@ -70,7 +67,6 @@ http = { workspace = true }
 metrics = { workspace = true }
 metrics-util = { workspace = true }
 mockall = { workspace = true }
-proptest = { workspace = true }
 # `default-features = false` to make sure we get HTTPS from OpenDAL's requested features
 reqwest = { version = "0.13", default-features = false }
 # Used by the HTTPS TLS regression test to inject a custom reqwest client via

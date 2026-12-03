@@ -32,7 +32,7 @@ const GROWTH_DENOMINATOR: u64 = 10;
 
 /// Warmup memory of a single split search.
 ///
-/// Shared (`Arc<SplitWarmupMemory>`) between the split's `SearchPermit` and its `CachingDirectory`,
+/// Shared (`Arc<SplitWarmupMemory>`) between the split's `SearchPermit` and its `SplitDirectory`,
 /// which reserves memory before each cache miss. The reservation is freed when the last of them
 /// is dropped, so it lives as long as the cache that holds the warmup data.
 pub(crate) struct SplitWarmupMemory {

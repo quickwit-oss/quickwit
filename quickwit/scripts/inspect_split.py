@@ -10,8 +10,8 @@ A split is laid out from the tail as:
     [ 4 bytes LE u32: hotcache length ]
     [ optional 16-byte split footer trailer: footer start (u64), version (u32), QWFT ]
 
-See `BundleStorage::open_from_split_bytes` in
-`quickwit/quickwit-storage/src/bundle_storage.rs` for the authoritative reader.
+See `SplitBundle::open_from_split_bytes` in
+`quickwit/quickwit-storage/src/split_bundle.rs` for the authoritative reader.
 """
 
 import argparse

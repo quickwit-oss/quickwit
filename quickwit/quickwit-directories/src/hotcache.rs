@@ -15,31 +15,28 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
-use futures::stream::BoxStream;
 use quickwit_storage::VersionedComponent;
 use serde::{Deserialize, Serialize};
 use tantivy::directory::error::OpenReadError;
-use tantivy::directory::{FileHandle, FileSlice, OwnedBytes};
+use tantivy::directory::{FileHandle, OwnedBytes};
 use tantivy::error::DataCorruption;
 use tantivy::{Directory, HasLen, Index, IndexReader, ReloadPolicy, TantivyError};
 
-use crate::{CachingDirectory, DebugProxyDirectory};
-
 #[derive(Clone, Copy, Default)]
 #[repr(u32)]
-pub enum HotDirectoryVersions {
+pub(crate) enum HotcacheVersions {
     #[default]
     V1 = 1,
 }
 
-impl VersionedComponent for HotDirectoryVersions {
+impl VersionedComponent for HotcacheVersions {
     const MAGIC_NUMBER: u32 = 2_557_869_106u32;
-    type Component = HotDirectoryMeta;
+    type Component = HotcacheMeta;
 
     fn to_version_code(self) -> u32 {
         self as u32
@@ -52,17 +49,17 @@ impl VersionedComponent for HotDirectoryVersions {
         }
     }
 
-    fn deserialize_impl(&self, bytes: &mut OwnedBytes) -> anyhow::Result<HotDirectoryMeta> {
+    fn deserialize_impl(&self, bytes: &mut OwnedBytes) -> anyhow::Result<HotcacheMeta> {
         match self {
             Self::V1 => {
                 if bytes.len() < 4 {
                     bail!("data too short (len={})", bytes.len());
                 }
                 let len = bytes.read_u32() as usize;
-                let hot_directory_meta = postcard::from_bytes(&bytes.as_slice()[..len])
-                    .context("failed to deserialize hot directory meta")?;
+                let hotcache_meta = postcard::from_bytes(&bytes.as_slice()[..len])
+                    .context("failed to deserialize hotcache meta")?;
                 bytes.advance(len);
-                Ok(hot_directory_meta)
+                Ok(hotcache_meta)
             }
         }
     }
@@ -75,7 +72,7 @@ impl VersionedComponent for HotDirectoryVersions {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct HotDirectoryMeta {
+pub(crate) struct HotcacheMeta {
     file_lengths: HashMap<PathBuf, u64>,
     slice_offsets: Vec<(PathBuf, u64)>,
 }
@@ -88,28 +85,18 @@ struct SliceCacheIndexEntry {
 }
 
 impl SliceCacheIndexEntry {
-    pub fn len(&self) -> usize {
-        self.range().len()
-    }
-
     pub fn range(&self) -> Range<usize> {
         self.start..self.stop
     }
 }
 
 #[derive(Serialize, Deserialize, Default)]
-pub struct SliceCacheIndex {
+struct SliceCacheIndex {
     total_len: u64,
     slices: Vec<SliceCacheIndexEntry>,
 }
-impl SliceCacheIndex {
-    pub fn is_complete(&self) -> bool {
-        if self.slices.len() != 1 {
-            return false;
-        }
-        self.slices[0].len() as u64 == self.total_len
-    }
 
+impl SliceCacheIndex {
     pub fn get(&self, byte_range: Range<usize>) -> Option<usize> {
         let entry_idx = match self
             .slices
@@ -154,11 +141,11 @@ impl StaticDirectoryCacheBuilder {
             offset += buf.len() as u64;
             data_buffer.extend_from_slice(&buf);
         }
-        let hot_directory_metas = HotDirectoryMeta {
+        let hotcache_meta = HotcacheMeta {
             file_lengths: self.file_lengths,
             slice_offsets: data_idx,
         };
-        let buffer = HotDirectoryVersions::serialize(&hot_directory_metas);
+        let buffer = HotcacheVersions::serialize(&hotcache_meta);
         wrt.write_all(&buffer)?;
         wrt.write_all(&data_buffer)?;
         Ok(())
@@ -166,17 +153,17 @@ impl StaticDirectoryCacheBuilder {
 }
 
 #[derive(Debug)]
-struct StaticDirectoryCache {
+pub(crate) struct StaticDirectoryCache {
     file_lengths: HashMap<PathBuf, u64>,
     slices: HashMap<PathBuf, Arc<StaticSliceCache>>,
 }
 
 impl StaticDirectoryCache {
     pub fn open(mut bytes: OwnedBytes) -> anyhow::Result<StaticDirectoryCache> {
-        let HotDirectoryMeta {
+        let HotcacheMeta {
             mut slice_offsets,
             file_lengths,
-        } = HotDirectoryVersions::try_read_component(&mut bytes)?;
+        } = HotcacheVersions::try_read_component(&mut bytes)?;
         slice_offsets.push((PathBuf::default(), bytes.len() as u64));
         let slices = slice_offsets
             .windows(2)
@@ -201,6 +188,15 @@ impl StaticDirectoryCache {
         self.file_lengths.get(path).copied()
     }
 
+    pub fn num_bytes_without_doc_store(&self) -> u64 {
+        self.file_lengths
+            .iter()
+            .filter(|(path, _)| !path.to_string_lossy().ends_with("store"))
+            .map(|(_, file_length)| *file_length)
+            .sum()
+    }
+
+    #[cfg(test)]
     pub fn get_file_lengths(&self) -> Vec<(PathBuf, u64)> {
         let mut entries = self
             .file_lengths
@@ -212,15 +208,15 @@ impl StaticDirectoryCache {
     }
 }
 
-/// A SliceCache is a static toring
-pub struct StaticSliceCache {
+/// Static slice cache for a single file inside a split hotcache.
+pub(crate) struct StaticSliceCache {
     bytes: OwnedBytes,
     index: SliceCacheIndex,
 }
 
 impl Default for StaticSliceCache {
-    fn default() -> StaticSliceCache {
-        StaticSliceCache {
+    fn default() -> Self {
+        Self {
             bytes: OwnedBytes::empty(),
             index: SliceCacheIndex::default(),
         }
@@ -243,13 +239,6 @@ impl StaticSliceCache {
         Ok(StaticSliceCache { bytes: body, index })
     }
 
-    pub fn try_read_all(&self) -> Option<OwnedBytes> {
-        if !self.index.is_complete() {
-            return None;
-        }
-        Some(self.bytes.clone())
-    }
-
     pub fn try_read_bytes(&self, byte_range: Range<usize>) -> Option<OwnedBytes> {
         if byte_range.is_empty() {
             return Some(OwnedBytes::empty());
@@ -258,6 +247,12 @@ impl StaticSliceCache {
             return Some(self.bytes.slice(start..start + byte_range.len()));
         }
         None
+    }
+}
+
+impl fmt::Debug for StaticSliceCache {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "StaticSliceCache()")
     }
 }
 
@@ -333,142 +328,62 @@ impl StaticSliceCacheBuilder {
     }
 }
 
-impl fmt::Debug for StaticSliceCache {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "SliceCache()")
-    }
+/// Private recording wrapper used by [`write_hotcache`] to capture the byte ranges read while
+/// opening an index.
+#[derive(Clone, Debug)]
+struct HotcacheRecorder {
+    underlying: Arc<dyn Directory>,
+    recorded_ranges: Arc<Mutex<HashMap<PathBuf, HashSet<Range<usize>>>>>,
 }
 
-/// The hot directory accelerates a given directory,
-/// by placing a static cache in front of a directory.
-///
-/// The `HotDirectory` does not implement write operations. It has been
-/// designed for quickwit in order to regroup all of the small random
-/// read operations required to open an index.
-/// All of these operations are gather into a single file called the
-/// hotcache.
-#[derive(Clone)]
-pub struct HotDirectory {
-    inner: Arc<InnerHotDirectory>,
+#[derive(Debug)]
+struct HotcacheFileHandle {
+    path: PathBuf,
+    underlying: Arc<dyn FileHandle>,
+    recorded_ranges: Arc<Mutex<HashMap<PathBuf, HashSet<Range<usize>>>>>,
 }
 
-impl HotDirectory {
-    /// Wraps an index, with a static cache serialized into `hot_cache_bytes`.
-    pub fn open<D: Directory>(
-        underlying: D,
-        hot_cache_bytes: OwnedBytes,
-    ) -> anyhow::Result<HotDirectory> {
-        let static_cache = StaticDirectoryCache::open(hot_cache_bytes)?;
-        Ok(HotDirectory {
-            inner: Arc::new(InnerHotDirectory {
-                underlying: Box::new(underlying),
-                cache: Arc::new(static_cache),
-            }),
-        })
+impl HasLen for HotcacheFileHandle {
+    fn len(&self) -> usize {
+        self.underlying.len()
     }
-
-    /// Get all the files in the directory and their sizes.
-    ///
-    /// The actual cached data is a very small fraction of this length.
-    pub fn get_file_lengths(&self) -> Vec<(PathBuf, u64)> {
-        self.inner.cache.get_file_lengths()
-    }
-
-    /// Sum of the file lengths, the doc store files excluded.
-    pub fn num_bytes_without_doc_store(&self) -> u64 {
-        self.get_file_lengths()
-            .iter()
-            .filter(|(path, _)| !path.to_string_lossy().ends_with("store"))
-            .map(|(_, file_length)| *file_length)
-            .sum()
-    }
-}
-
-struct FileSliceWithCache {
-    underlying: FileSlice,
-    static_cache: Arc<StaticSliceCache>,
-    file_length: u64,
 }
 
 #[async_trait]
-impl FileHandle for FileSliceWithCache {
+impl FileHandle for HotcacheFileHandle {
     fn read_bytes(&self, byte_range: Range<usize>) -> io::Result<OwnedBytes> {
-        if let Some(found_bytes) = self.static_cache.try_read_bytes(byte_range.clone()) {
-            return Ok(found_bytes);
-        }
-        self.underlying.read_bytes_slice(byte_range)
-    }
-
-    async fn read_bytes_async(&self, byte_range: Range<usize>) -> io::Result<OwnedBytes> {
-        if let Some(found_bytes) = self.static_cache.try_read_bytes(byte_range.clone()) {
-            return Ok(found_bytes);
-        }
-        self.underlying.read_bytes_slice_async(byte_range).await
-    }
-
-    fn stream_ranges(
-        &self,
-        ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
-    ) -> BoxStream<'_, io::Result<OwnedBytes>> {
-        self.underlying.stream_ranges(ranges)
+        let owned_bytes = self.underlying.read_bytes(byte_range.clone())?;
+        self.recorded_ranges
+            .lock()
+            .unwrap()
+            .entry(self.path.clone())
+            .or_default()
+            .insert(byte_range);
+        Ok(owned_bytes)
     }
 }
 
-impl fmt::Debug for FileSliceWithCache {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "FileSliceWithCache({:?})", self.underlying)
-    }
-}
-
-impl HasLen for FileSliceWithCache {
-    fn len(&self) -> usize {
-        self.file_length as usize
-    }
-}
-
-struct InnerHotDirectory {
-    underlying: Box<dyn Directory>,
-    cache: Arc<StaticDirectoryCache>,
-}
-
-impl fmt::Debug for HotDirectory {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "HotDirectory(dir={:?}, cache={:?})",
-            self.inner.underlying.as_ref(),
-            self.inner.cache.as_ref()
-        )
-    }
-}
-
-impl Directory for HotDirectory {
+impl Directory for HotcacheRecorder {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        let file_length = self
-            .inner
-            .cache
-            .get_file_length(path)
-            .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_owned()))?;
-        let underlying_filehandle = self.inner.underlying.get_file_handle(path)?;
-        let underlying = FileSlice::new_with_num_bytes(underlying_filehandle, file_length as usize);
-        let file_slice_with_cache = FileSliceWithCache {
+        let underlying = self.underlying.get_file_handle(path)?;
+        Ok(Arc::new(HotcacheFileHandle {
+            path: path.to_path_buf(),
             underlying,
-            static_cache: self.inner.cache.get_slice(path),
-            file_length,
-        };
-        Ok(Arc::new(file_slice_with_cache))
+            recorded_ranges: self.recorded_ranges.clone(),
+        }))
     }
 
-    fn exists(&self, path: &std::path::Path) -> Result<bool, OpenReadError> {
-        Ok(self.inner.cache.get_file_length(path).is_some())
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        self.underlying.exists(path)
     }
 
-    fn atomic_read(&self, path: &std::path::Path) -> Result<Vec<u8>, OpenReadError> {
-        let slice_cache = self.inner.cache.get_slice(path);
-        if let Some(all_bytes) = slice_cache.try_read_all() {
-            return Ok(all_bytes.as_slice().to_owned());
-        }
-        self.inner.underlying.atomic_read(path)
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let file_handle = self.get_file_handle(path)?;
+        let len = file_handle.len();
+        let owned_bytes = file_handle
+            .read_bytes(0..len)
+            .map_err(|io_error| OpenReadError::wrap_io_error(io_error, path.to_path_buf()))?;
+        Ok(owned_bytes.as_slice().to_vec())
     }
 
     crate::read_only_directory!();
@@ -484,18 +399,15 @@ fn list_index_files(index: &Index) -> tantivy::Result<HashSet<PathBuf>> {
 
 /// Given a tantivy directory, automatically identify the parts that should be loaded on startup
 /// and writes a static cache file called hotcache in the `output`.
-///
-/// See [`HotDirectory`] for more information.
 pub fn write_hotcache<D: Directory>(
     directory: D,
     output: &mut dyn io::Write,
 ) -> tantivy::Result<()> {
-    // We use the caching directory here in order to defensively ensure that
-    // the content of the directory that will be written in the hotcache is precisely
-    // the same that was read on the first pass.
-    let caching_directory = CachingDirectory::new_unbounded(Arc::new(directory));
-    let debug_proxy_directory = DebugProxyDirectory::wrap(caching_directory);
-    let index = Index::open(debug_proxy_directory.clone())?;
+    let recorder = HotcacheRecorder {
+        underlying: Arc::new(directory),
+        recorded_ranges: Arc::new(Mutex::new(HashMap::default())),
+    };
+    let index = Index::open(recorder.clone())?;
     let schema = index.schema();
     let reader: IndexReader = index
         .reader_builder()
@@ -511,18 +423,11 @@ pub fn write_hotcache<D: Directory>(
         }
     }
     let mut cache_builder = StaticDirectoryCacheBuilder::default();
-    let read_operations = debug_proxy_directory.drain_read_operations();
-    let mut per_file_slices: HashMap<PathBuf, HashSet<Range<usize>>> = HashMap::default();
-    for read_operation in read_operations {
-        per_file_slices
-            .entry(read_operation.path)
-            .or_default()
-            .insert(read_operation.offset..read_operation.offset + read_operation.num_bytes);
-    }
     let index_files = list_index_files(&index)?;
+    let per_file_slices = recorder.recorded_ranges.lock().unwrap();
     for file_path in index_files {
-        let file_slice_res = debug_proxy_directory.open_read(&file_path);
-        if let Err(tantivy::directory::error::OpenReadError::FileDoesNotExist(_)) = file_slice_res {
+        let file_slice_res = recorder.underlying.open_read(&file_path);
+        if let Err(OpenReadError::FileDoesNotExist(_)) = file_slice_res {
             continue;
         }
         let file_slice = file_slice_res?;
@@ -531,7 +436,7 @@ pub fn write_hotcache<D: Directory>(
             for byte_range in intervals {
                 let len = byte_range.len();
                 // We do not want to store slices that are too large in the hotcache,
-                // but on the other hand, the term dictionray index and the docstore
+                // but on the other hand, the term dictionary index and the docstore
                 // index are required for quickwit to work.
                 //
                 // Warning: we need to work on string here because `Path::ends_with`
@@ -553,14 +458,18 @@ pub fn write_hotcache<D: Directory>(
 }
 
 #[cfg(test)]
-mod tests {
-    use rand::RngExt;
-    use tantivy::directory::RamDirectory;
-    use tantivy::schema::{
-        BytesOptions, FieldEntry, Schema, TextFieldIndexing, TextOptions, Value,
-    };
-    use tantivy::{Index, TantivyDocument};
+pub(crate) fn empty_hotcache_for_files(files: &[(PathBuf, u64)]) -> Vec<u8> {
+    let mut builder = StaticDirectoryCacheBuilder::default();
+    for (path, len) in files {
+        builder.add_file(path, *len);
+    }
+    let mut output = Vec::new();
+    builder.write(&mut output).unwrap();
+    output
+}
 
+#[cfg(test)]
+mod tests {
     use super::*;
 
     #[test]
@@ -678,7 +587,7 @@ mod tests {
 
     #[test]
     fn test_slice_entry_serialization() -> anyhow::Result<()> {
-        let slice_entry = super::SliceCacheIndexEntry {
+        let slice_entry = SliceCacheIndexEntry {
             start: 1,
             stop: 5,
             addr: 4,
@@ -734,98 +643,5 @@ mod tests {
                 .as_ref(),
             b"name"
         );
-    }
-
-    fn create_tantivy_dir_with_hotcache<'a, V>(
-        field_entry: FieldEntry,
-        field_value: V,
-    ) -> (HotDirectory, usize)
-    where
-        V: Value<'a>,
-    {
-        let field_name = field_entry.name().to_string();
-        let mut schema_builder = Schema::builder();
-        schema_builder.add_field(field_entry);
-        let schema = schema_builder.build();
-
-        let ram_directory = RamDirectory::create();
-        let index = Index::open_or_create(ram_directory.clone(), schema.clone()).unwrap();
-
-        let mut index_writer = index.writer(15_000_000).unwrap();
-        let field = schema.get_field(&field_name).unwrap();
-        let mut new_doc = TantivyDocument::default();
-        new_doc.add_field_value(field, field_value);
-        index_writer.add_document(new_doc).unwrap();
-        index_writer.commit().unwrap();
-
-        let mut hotcache_bytes: Vec<u8> = Vec::new();
-        write_hotcache(ram_directory.clone(), &mut hotcache_bytes).unwrap();
-        let hotcache_bytes = OwnedBytes::new(hotcache_bytes);
-        let hot_directory = HotDirectory::open(ram_directory.clone(), hotcache_bytes).unwrap();
-        (hot_directory, ram_directory.total_mem_usage())
-    }
-
-    #[test]
-    fn test_num_bytes_without_doc_store_excludes_store() {
-        // We don't want to make assertions on absolute index sizes (it might
-        // change in future Tantivy versions), but rather verify that the store
-        // is properly excluded from the computed size.
-
-        // We use random bytes so that the store can't compress them
-        let mut payload = vec![0u8; 1024];
-        rand::rng().fill(&mut payload[..]);
-
-        let (hotcache_directory_stored_payload, directory_size_stored_payload) =
-            create_tantivy_dir_with_hotcache(
-                FieldEntry::new_bytes("payload".to_string(), BytesOptions::default().set_stored()),
-                &payload,
-            );
-        let size_with_stored_payload =
-            hotcache_directory_stored_payload.num_bytes_without_doc_store();
-
-        let (hotcache_directory_index_only, directory_size_index_only) =
-            create_tantivy_dir_with_hotcache(
-                FieldEntry::new_bytes("payload".to_string(), BytesOptions::default()),
-                &payload,
-            );
-        let size_index_only = hotcache_directory_index_only.num_bytes_without_doc_store();
-
-        assert!(directory_size_stored_payload > directory_size_index_only + 1000);
-        assert!(size_with_stored_payload.abs_diff(size_index_only) < 10);
-    }
-
-    #[test]
-    fn test_num_bytes_without_doc_store_varies_with_data() {
-        // We don't want to make assertions on absolute index sizes (it might
-        // change in future Tantivy versions), but rather verify that an index
-        // with more data is indeed bigger.
-
-        let indexing_options =
-            TextOptions::default().set_indexing_options(TextFieldIndexing::default());
-
-        let (hotcache_directory_larger, directory_size_larger) = create_tantivy_dir_with_hotcache(
-            FieldEntry::new_text("text".to_string(), indexing_options.clone()),
-            "Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium \
-             doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore \
-             veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam \
-             voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur \
-             magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, \
-             qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non \
-             numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat \
-             voluptatem. Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis \
-             suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur? Quis autem vel eum \
-             iure reprehenderit qui in ea voluptate velit esse quam nihil molestiae consequatur, \
-             vel illum qui dolorem eum fugiat quo voluptas nulla pariatur?",
-        );
-        let larger_size = hotcache_directory_larger.num_bytes_without_doc_store();
-
-        let (hotcache_directory_smaller, directory_size_smaller) = create_tantivy_dir_with_hotcache(
-            FieldEntry::new_text("text".to_string(), indexing_options),
-            "hi",
-        );
-        let smaller_size = hotcache_directory_smaller.num_bytes_without_doc_store();
-
-        assert!(directory_size_larger > directory_size_smaller + 100);
-        assert!(larger_size > smaller_size + 100);
     }
 }

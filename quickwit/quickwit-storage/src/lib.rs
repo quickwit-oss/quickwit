@@ -24,21 +24,21 @@
 //! - distributed filesystems.
 //! - etc.
 //!
-//! The `BundleStorage` bundles together multiple files into a single file.
-mod cache;
-mod counting_storage;
+//! The `SplitBundle` and `SplitStorageReader` types provide a static read pipeline over bundled
+//! split files.
 mod debouncer;
 mod file_descriptor_cache;
 pub mod metrics;
+mod split_bundle;
+mod split_storage_reader;
 mod storage;
-mod timeout_and_retry_storage;
-pub use debouncer::AsyncDebouncer;
-pub(crate) use debouncer::DebouncedStorage;
+mod timeout_and_retry;
+pub use debouncer::StreamDebouncer;
+pub use split_storage_reader::{DownloadCounters, SplitStorageReader};
 
 pub use self::payload::PutPayload;
 pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
 
-mod bundle_storage;
 mod error;
 mod feuer_cache;
 
@@ -60,21 +60,10 @@ mod versioned_component;
 pub use feuer_cache::{FeuerCache, FeuerIoQueues};
 use quickwit_common::uri::Uri;
 pub use split_cache::SearchSplitCache;
-pub use storage_cache::{
-    attach_storage_cache_access_trace, open_storage_cache, wrap_storage_with_storage_cache,
-};
+pub use storage_cache::{attach_storage_cache_access_trace, open_storage_cache};
 pub use tantivy::directory::OwnedBytes;
 pub use versioned_component::VersionedComponent;
 
-pub use self::bundle_storage::{
-    BundleFileRanges, BundleStorage, locate_split_footer_range, strip_split_footer_trailer,
-};
-#[cfg(any(test, feature = "testsuite"))]
-pub use self::cache::MockStorageCache;
-pub use self::cache::{
-    ByteRangeCache, FileByteRangeCache, MemorySizedCache, StorageCache, wrap_storage_with_cache,
-};
-pub use self::counting_storage::{CountingStorage, DownloadCounters};
 pub use self::local_file_storage::{LocalFileStorage, LocalFileStorageFactory};
 #[cfg(feature = "azure")]
 pub use self::object_storage::{AzureBlobStorage, AzureBlobStorageFactory};
@@ -87,6 +76,7 @@ pub use self::opendal_storage::GoogleCloudStorageFactory;
 pub use self::opendal_storage::test_config_helpers;
 pub use self::ram_storage::{RamStorage, RamStorageBuilder};
 pub use self::split::{SplitPayload, SplitPayloadBuilder};
+pub use self::split_bundle::{BundleFileRanges, SplitBundle, strip_split_footer_trailer};
 #[cfg(any(test, feature = "testsuite"))]
 pub use self::storage::MockStorage;
 #[cfg(any(test, feature = "testsuite"))]
@@ -98,7 +88,6 @@ pub use self::test_suite::{
     storage_test_multi_part_upload, storage_test_single_part_upload, storage_test_suite,
     test_write_and_bulk_delete,
 };
-pub use self::timeout_and_retry_storage::TimeoutAndRetryStorage;
 pub use crate::error::{
     BulkDeleteError, DeleteFailure, StorageError, StorageErrorKind, StorageResolverError,
     StorageResult,
@@ -198,9 +187,9 @@ pub(crate) mod test_suite {
             .await?;
         let payload = storage.get_slice(test_path, 3..6).await?;
         assert_eq!(&payload[..], b"def");
-        let mut buffer = [0; 3];
-        storage.get_slice_into(test_path, 3..6, &mut buffer).await?;
-        assert_eq!(&buffer, b"def");
+        let buffer = crate::storage::allocate_test_buffer(3);
+        let buffer = storage.get_slice_into(test_path, 3..6, buffer).await?;
+        assert_eq!(buffer.as_ref(), b"def");
         Ok(())
     }
 

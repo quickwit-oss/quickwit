@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use quickwit_common::split_file;
 use quickwit_common::uri::Uri;
 use quickwit_config::SplitCacheLimits;
@@ -36,7 +35,6 @@ use tracing::{error, info, instrument, warn};
 use crate::file_descriptor_cache::{FileDescriptorCache, SplitFile};
 use crate::split_cache::download_task::spawn_download_task;
 use crate::split_cache::split_table::SplitTable;
-use crate::{Storage, StorageCache, wrap_storage_with_cache};
 
 /// On disk Cache of splits for searchers.
 ///
@@ -126,13 +124,31 @@ impl SearchSplitCache {
         delete_evicted_splits(&self.root_path, splits_to_evict);
     }
 
-    /// Wraps a storage with our split cache.
-    pub fn wrap_storage(self_arc: Arc<Self>, storage: Arc<dyn Storage>) -> Arc<dyn Storage> {
-        let cache = Arc::new(SplitCacheBackingStorage {
-            split_cache: self_arc,
-            storage_root_uri: storage.uri().clone(),
-        });
-        wrap_storage_with_cache(cache, storage)
+    /// Reads a byte slice from a locally cached split file if present.
+    pub async fn get_slice(
+        &self,
+        storage_root_uri: &Uri,
+        path: &Path,
+        byte_range: Range<usize>,
+    ) -> Option<OwnedBytes> {
+        let result = match self.get_split_file(storage_root_uri, path).await {
+            Some(file) => file.get_range(byte_range).await.ok(),
+            None => None,
+        };
+        crate::metrics::SEARCHER_SPLIT_CACHE.record_get(result.as_ref().map(|bytes| bytes.len()));
+        result
+    }
+
+    /// Streams a byte slice from a locally cached split file if present.
+    pub async fn get_slice_stream(
+        &self,
+        storage_root_uri: &Uri,
+        path: &Path,
+        byte_range: Range<usize>,
+    ) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        let file = self.get_split_file(storage_root_uri, path).await;
+        crate::metrics::SEARCHER_SPLIT_CACHE.record_get(file.as_ref().map(|_| byte_range.len()));
+        Some(Box::new(file?.get_range_stream(byte_range)))
     }
 
     /// Report the split cache about the existence of new splits.
@@ -151,18 +167,17 @@ impl SearchSplitCache {
 
     // Returns a split guard object. As long as it is not dropped, the
     // split won't be evinced from the cache.
-    async fn get_split_file(&self, split_id: SplitId, storage_uri: &Uri) -> Option<SplitFile> {
+    async fn get_split_file(&self, storage_uri: &Uri, path: &Path) -> Option<SplitFile> {
+        let split_id = split_id_from_path(path)?;
         // We touch before even checking the fd cache in order to update the file's last access time
         // for the file cache.
-        let num_bytes_opt: Option<u64> = self
+        let _num_bytes = self
             .split_table
             .lock()
             .unwrap()
-            .touch(split_id.clone(), storage_uri);
-
-        let num_bytes = num_bytes_opt?;
+            .touch(split_id.clone(), storage_uri)?;
         self.fd_cache
-            .get_or_open_split_file(&self.root_path, split_id, num_bytes)
+            .get_or_open_split_file(&self.root_path, split_id)
             .await
             .ok()
     }
@@ -193,63 +208,6 @@ fn split_id_from_path(split_path: &Path) -> Option<SplitId> {
     Some(SplitId::from(split_id_str))
 }
 
-struct SplitCacheBackingStorage {
-    split_cache: Arc<SearchSplitCache>,
-    storage_root_uri: Uri,
-}
-
-impl SplitCacheBackingStorage {
-    async fn get_split_file(&self, path: &Path) -> Option<SplitFile> {
-        self.split_cache
-            .get_split_file(split_id_from_path(path)?, &self.storage_root_uri)
-            .await
-    }
-
-    fn record_hit_metrics(&self, hit_num_bytes: Option<usize>) {
-        let split_metrics = &crate::metrics::SEARCHER_SPLIT_CACHE.cache_metrics;
-        if let Some(num_bytes) = hit_num_bytes {
-            split_metrics.hits_num_items.inc();
-            split_metrics.hits_num_bytes.inc_by(num_bytes as u64);
-        } else {
-            split_metrics.misses_num_items.inc();
-        }
-    }
-}
-
-#[async_trait]
-impl StorageCache for SplitCacheBackingStorage {
-    async fn get(&self, path: &Path, byte_range: Range<usize>) -> Option<OwnedBytes> {
-        let result = match self.get_split_file(path).await {
-            Some(file) => file.get_range(byte_range).await.ok(),
-            None => None,
-        };
-        self.record_hit_metrics(result.as_ref().map(|bytes| bytes.len()));
-        result
-    }
-
-    async fn get_slice_stream(
-        &self,
-        path: &Path,
-        byte_range: Range<usize>,
-    ) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
-        let file = self.get_split_file(path).await;
-        self.record_hit_metrics(file.as_ref().map(|_| byte_range.len()));
-        Some(Box::new(file?.get_range_stream(byte_range)))
-    }
-
-    async fn get_all(&self, path: &Path) -> Option<OwnedBytes> {
-        let result = match self.get_split_file(path).await {
-            Some(file) => file.get_all().await.ok(),
-            None => None,
-        };
-        self.record_hit_metrics(result.as_ref().map(|bytes| bytes.len()));
-        result
-    }
-
-    async fn put(&self, _path: PathBuf, _byte_range: Range<usize>, _bytes: OwnedBytes) {}
-    async fn put_all(&self, _path: PathBuf, _bytes: OwnedBytes) {}
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
@@ -259,7 +217,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use crate::{RamStorage, StorageResolver};
+    use crate::{RamStorage, SplitStorageReader, StorageResolver};
 
     #[tokio::test]
     async fn split_cache_stream_reads_on_demand_across_eviction() {
@@ -280,15 +238,15 @@ mod tests {
             },
         )
         .unwrap();
-        let storage =
-            SearchSplitCache::wrap_storage(cache.clone(), Arc::new(RamStorage::default()));
-        let mut reader = storage.get_slice_stream(path, 7..range_end).await.unwrap();
-        assert_eq!(reader.read_u8().await.unwrap(), b'a');
+        let reader = SplitStorageReader::for_test(Arc::new(RamStorage::default()))
+            .with_split_cache(cache.clone());
+        let mut stream = reader.get_slice_stream(path, 7..range_end).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
         cache.evict(&[SplitId::from("cached")]);
         // Change the unread tail through the open descriptor to detect eager buffering.
         file.write_all_at(b"bc", range_end as u64 - 1).unwrap();
         let mut remaining_bytes = Vec::new();
-        reader.read_to_end(&mut remaining_bytes).await.unwrap();
+        stream.read_to_end(&mut remaining_bytes).await.unwrap();
         assert_eq!(
             (remaining_bytes.len(), remaining_bytes.last()),
             (range_end - 8, Some(&b'b'))

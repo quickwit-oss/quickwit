@@ -28,7 +28,7 @@ use quickwit_proto::metastore::{
     SplitRecoveryMetadata, StageSplitsRequest,
 };
 use quickwit_proto::types::SplitId;
-use quickwit_storage::{BundleStorage, RamStorage, Storage};
+use quickwit_storage::{RamStorage, SplitBundle, SplitStorageReader};
 
 use crate::test_utils::TestSandbox;
 
@@ -41,8 +41,11 @@ async fn recover_and_publish_split(
     let split_filename = quickwit_common::split_file(original_metadata.split_id());
     let split_path = Path::new(&split_filename);
     let storage = test_sandbox.storage();
-    let (split_bundle, _hotcache, footer_offsets) =
-        BundleStorage::open_from_storage(storage, split_path.to_path_buf()).await?;
+    let (split_bundle, _hotcache, footer_offsets) = SplitBundle::open(
+        SplitStorageReader::for_test(storage),
+        split_path.to_path_buf(),
+    )
+    .await?;
     let serialized_recovery_metadata = split_bundle
         .get_all(Path::new(SPLIT_RECOVERY_METADATA_FILE_NAME))
         .await?;

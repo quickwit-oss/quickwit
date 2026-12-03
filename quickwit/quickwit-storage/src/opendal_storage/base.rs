@@ -267,12 +267,12 @@ impl Storage for OpendalStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        if buffer.is_empty() {
-            return Ok(());
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        if buffer.as_ref().is_empty() {
+            return Ok(buffer);
         }
-        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
+        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.as_ref().len());
         crate::default_get_slice_into(self, path, range, buffer).await
     }
 

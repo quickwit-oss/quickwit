@@ -15,10 +15,8 @@
 //! Storage and cache metrics following
 //! [Prometheus naming conventions](https://prometheus.io/docs/practices/naming/).
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::LazyLock;
 
-use quickwit_config::CacheConfig;
 use quickwit_metrics::{
     Counter, Gauge, GaugeGuard, LabelNames, Labels, LazyCounter, LazyGauge, LazyHistogram, counter,
     gauge, label_names, label_values, labels, lazy_counter, lazy_gauge, lazy_histogram,
@@ -31,8 +29,6 @@ const ACTION_PUT_OBJECT: Labels<1> = labels!("action" => "put_object");
 const ACTION_UPLOAD_PART: Labels<1> = labels!("action" => "upload_part");
 const OUTCOME_NAME: LabelNames<1> = label_names!("outcome");
 const COMPONENT_NAME: LabelNames<1> = label_names!("component_name");
-const COMPONENT_CAPACITY_POLICY: LabelNames<3> =
-    label_names!("component_name", "capacity", "policy");
 pub(crate) const ERROR_CLASS: LabelNames<1> = label_names!("class");
 
 static GET_SLICE_TIMEOUT_OUTCOME_TOTAL: LazyCounter = lazy_counter!(
@@ -97,7 +93,7 @@ pub(crate) static OBJECT_STORAGE_UPLOAD_PART_DURATION: LazyHistogram =
 
 pub(crate) static OBJECT_STORAGE_GET_TOTAL: LazyCounter = lazy_counter!(
         name: "object_storage_gets_total",
-        description: "Number of objects fetched. Might be lower than get_slice_timeout_outcome if queries are debounced.",
+        description: "Number of objects fetched. Might be higher than get_slice_timeout_outcome if timed-out reads are retried.",
         subsystem: "storage",
 );
 
@@ -161,21 +157,12 @@ pub(crate) static OBJECT_STORAGE_UPLOAD_NUM_BYTES: LazyCounter = lazy_counter!(
         subsystem: "storage",
 );
 
-/// Metrics for a named cache component (e.g. "fastfields", "splitfooter").
+/// Metrics for a named cache component (e.g. "partial_request", "predicate").
 ///
 /// Each `CacheMetrics` instance holds a set of counters and gauges scoped to a
-/// `component_name` label. It also supports virtual sub-caches keyed by
-/// [`CacheConfig`], which add `capacity` and `policy` labels.
-pub struct CacheMetrics {
-    component_name: String,
-    pub(crate) cache_metrics: SingleCacheMetrics,
-    virtual_caches_metrics: RwLock<HashMap<CacheConfig, SingleCacheMetrics>>,
-}
-
-/// Per-cache counters and gauges tracking items in cache, hits, misses, and
-/// evictions.
+/// `component_name` label.
 #[derive(Clone)]
-pub struct SingleCacheMetrics {
+pub struct CacheMetrics {
     /// Current number of items stored in the cache.
     pub(crate) in_cache_count: Gauge,
     /// Current number of bytes stored in the cache.
@@ -195,20 +182,15 @@ pub struct SingleCacheMetrics {
 impl CacheMetrics {
     /// Creates a new `CacheMetrics` for the given component name.
     pub fn for_component(component_name: &str) -> Self {
-        let component_name = component_name.to_string();
-        let labels = label_values!(COMPONENT_NAME => component_name.clone());
+        let labels = label_values!(COMPONENT_NAME => component_name.to_string());
         CacheMetrics {
-            component_name,
-            cache_metrics: SingleCacheMetrics {
-                in_cache_count: gauge!(parent: CACHE_IN_CACHE_COUNT, labels: [labels]),
-                in_cache_num_bytes: gauge!(parent: CACHE_IN_CACHE_NUM_BYTES, labels: [labels]),
-                hits_num_items: counter!(parent: CACHE_HITS_TOTAL, labels: [labels]),
-                hits_num_bytes: counter!(parent: CACHE_HITS_BYTES, labels: [labels]),
-                misses_num_items: counter!(parent: CACHE_MISSES_TOTAL, labels: [labels]),
-                evict_num_items: counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]),
-                evict_num_bytes: counter!(parent: CACHE_EVICT_BYTES, labels: [labels]),
-            },
-            virtual_caches_metrics: RwLock::default(),
+            in_cache_count: gauge!(parent: CACHE_IN_CACHE_COUNT, labels: [labels]),
+            in_cache_num_bytes: gauge!(parent: CACHE_IN_CACHE_NUM_BYTES, labels: [labels]),
+            hits_num_items: counter!(parent: CACHE_HITS_TOTAL, labels: [labels]),
+            hits_num_bytes: counter!(parent: CACHE_HITS_BYTES, labels: [labels]),
+            misses_num_items: counter!(parent: CACHE_MISSES_TOTAL, labels: [labels]),
+            evict_num_items: counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]),
+            evict_num_bytes: counter!(parent: CACHE_EVICT_BYTES, labels: [labels]),
         }
     }
 
@@ -216,45 +198,11 @@ impl CacheMetrics {
     pub fn record_get(&self, num_bytes: Option<usize>) {
         match num_bytes {
             Some(num_bytes) => {
-                self.cache_metrics.hits_num_items.inc();
-                self.cache_metrics.hits_num_bytes.inc_by(num_bytes as u64);
+                self.hits_num_items.inc();
+                self.hits_num_bytes.inc_by(num_bytes as u64);
             }
-            None => self.cache_metrics.misses_num_items.inc(),
+            None => self.misses_num_items.inc(),
         }
-    }
-
-    /// Returns metrics for a virtual sub-cache identified by `config`.
-    ///
-    /// Virtual caches share the same parent component but add `capacity` and
-    /// `policy` labels. Instances are cached and reused across calls.
-    pub(crate) fn virtual_cache(&self, config: &CacheConfig) -> SingleCacheMetrics {
-        if let Some(virtual_cache_metrics) = self.virtual_caches_metrics.read().unwrap().get(config)
-        {
-            return virtual_cache_metrics.clone();
-        }
-
-        let labels = label_values!(
-            COMPONENT_CAPACITY_POLICY =>
-            self.component_name.clone(),
-            config.memory_capacity().as_u64().to_string(),
-            config.policy().to_string(),
-        );
-        let new_virtual_cache_metrics = SingleCacheMetrics {
-            in_cache_count: gauge!(parent: VIRTUAL_CACHE_IN_CACHE_COUNT, labels: [labels]),
-            in_cache_num_bytes: gauge!(parent: VIRTUAL_CACHE_IN_CACHE_NUM_BYTES, labels: [labels]),
-            hits_num_items: counter!(parent: VIRTUAL_CACHE_HITS_TOTAL, labels: [labels]),
-            hits_num_bytes: counter!(parent: VIRTUAL_CACHE_HITS_BYTES, labels: [labels]),
-            misses_num_items: counter!(parent: VIRTUAL_CACHE_MISSES_TOTAL, labels: [labels]),
-            evict_num_items: counter!(parent: VIRTUAL_CACHE_EVICT_TOTAL, labels: [labels]),
-            evict_num_bytes: counter!(parent: VIRTUAL_CACHE_EVICT_BYTES, labels: [labels]),
-        };
-
-        self.virtual_caches_metrics
-            .write()
-            .unwrap()
-            .entry(config.clone())
-            .or_insert(new_virtual_cache_metrics)
-            .clone()
     }
 }
 
@@ -300,48 +248,6 @@ static CACHE_EVICT_BYTES: LazyCounter = lazy_counter!(
         subsystem: "cache",
 );
 
-static VIRTUAL_CACHE_IN_CACHE_COUNT: LazyGauge = lazy_gauge!(
-        name: "virtual_in_cache_count",
-        description: "Count of in cache by component",
-        subsystem: "cache",
-);
-
-static VIRTUAL_CACHE_IN_CACHE_NUM_BYTES: LazyGauge = lazy_gauge!(
-        name: "virtual_in_cache_num_bytes",
-        description: "Number of bytes in cache by component",
-        subsystem: "cache",
-);
-
-static VIRTUAL_CACHE_HITS_TOTAL: LazyCounter = lazy_counter!(
-        name: "virtual_cache_hits_total",
-        description: "Number of cache hits by component",
-        subsystem: "cache",
-);
-
-static VIRTUAL_CACHE_HITS_BYTES: LazyCounter = lazy_counter!(
-        name: "virtual_cache_hits_bytes",
-        description: "Number of cache hits in bytes by component",
-        subsystem: "cache",
-);
-
-static VIRTUAL_CACHE_MISSES_TOTAL: LazyCounter = lazy_counter!(
-        name: "virtual_cache_misses_total",
-        description: "Number of cache misses by component",
-        subsystem: "cache",
-);
-
-static VIRTUAL_CACHE_EVICT_TOTAL: LazyCounter = lazy_counter!(
-        name: "virtual_cache_evict_total",
-        description: "Number of cache entry evicted by component",
-        subsystem: "cache",
-);
-
-static VIRTUAL_CACHE_EVICT_BYTES: LazyCounter = lazy_counter!(
-        name: "virtual_cache_evict_bytes",
-        description: "Number of cache entry evicted in bytes by component",
-        subsystem: "cache",
-);
-
 pub(crate) static FD_CACHE_METRICS: LazyLock<CacheMetrics> =
     LazyLock::new(|| CacheMetrics::for_component("fd"));
 
@@ -355,15 +261,6 @@ pub static PREDICATE_CACHE: LazyLock<CacheMetrics> =
 
 pub(crate) static SEARCHER_SPLIT_CACHE: LazyLock<CacheMetrics> =
     LazyLock::new(|| CacheMetrics::for_component("searcher_split"));
-
-/// Cache metrics for split footer caches (used to cache split metadata).
-pub static SPLIT_FOOTER_CACHE: LazyLock<CacheMetrics> =
-    LazyLock::new(|| CacheMetrics::for_component("splitfooter"));
-
-#[cfg(test)]
-/// Cache metrics for tests.
-pub static CACHE_METRICS_FOR_TESTS: LazyLock<CacheMetrics> =
-    LazyLock::new(|| CacheMetrics::for_component("fortest"));
 
 pub(crate) fn object_storage_get_slice_in_flight_guards(
     get_request_size: usize,

@@ -28,7 +28,6 @@ use reqsign_google::{
 use tracing::info;
 
 use super::OpendalStorage;
-use crate::debouncer::DebouncedStorage;
 use crate::{Storage, StorageFactory, StorageResolverError};
 
 // Matches opendal's DEFAULT_GCS_SCOPE, which is more restrictive than `cloud-platform` used by
@@ -40,7 +39,7 @@ pub struct GoogleCloudStorageFactory {
     storage_config: GoogleCloudStorageConfig,
     // this is technically an unbounded cache, the bound is the number of indexes that have existed
     // since node start, which should be low enough this isn't catastrophic
-    storage_cache: Mutex<HashMap<Uri, Arc<DebouncedStorage<OpendalStorage>>>>,
+    storage_cache: Mutex<HashMap<Uri, Arc<OpendalStorage>>>,
 }
 
 impl GoogleCloudStorageFactory {
@@ -65,7 +64,7 @@ impl StorageFactory for GoogleCloudStorageFactory {
             if let Some(storage) = cache.get(uri) {
                 storage.clone()
             } else {
-                let storage = Arc::new(DebouncedStorage::new(from_uri(&self.storage_config, uri)?));
+                let storage = Arc::new(from_uri(&self.storage_config, uri)?);
                 cache.insert(uri.clone(), storage.clone());
                 storage
             }

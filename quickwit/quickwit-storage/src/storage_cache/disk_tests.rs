@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{config_for_test, open_storage_cache};
-use crate::{RamStorageBuilder, wrap_storage_with_storage_cache};
+use crate::{RamStorageBuilder, SplitStorageReader};
 
 #[tokio::test]
 async fn test_disk_enabled_cache_configuration_and_reads() {
@@ -41,10 +41,10 @@ async fn test_disk_enabled_cache_configuration_and_reads() {
             .put("a.split", b"abcde")
             .build(),
     );
-    let storage = wrap_storage_with_storage_cache(cache, lower);
+    let reader = SplitStorageReader::for_test(lower).with_storage_cache(cache);
     for _ in 0..2 {
         assert_eq!(
-            storage
+            reader
                 .get_slice(Path::new("a.split"), 1..4)
                 .await
                 .unwrap()

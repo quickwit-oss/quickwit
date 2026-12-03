@@ -3196,8 +3196,8 @@ dependencies = [
 
 [[package]]
 name = "feuer"
-version = "0.23.0-dev"
-source = "git+https://github.com/PSeitz/feuer?rev=cff661183a34a0522350e1928da862d32b41a87c#cff661183a34a0522350e1928da862d32b41a87c"
+version = "0.1.0"
+source = "git+https://github.com/PSeitz/feuer?rev=e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34#e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34"
 dependencies = [
  "bytes",
  "feuer-historian",
@@ -3212,8 +3212,8 @@ dependencies = [
 
 [[package]]
 name = "feuer-historian"
-version = "0.23.0-dev"
-source = "git+https://github.com/PSeitz/feuer?rev=cff661183a34a0522350e1928da862d32b41a87c#cff661183a34a0522350e1928da862d32b41a87c"
+version = "0.1.0"
+source = "git+https://github.com/PSeitz/feuer?rev=e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34#e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34"
 dependencies = [
  "feuer-utils",
  "parking_lot",
@@ -3222,8 +3222,8 @@ dependencies = [
 
 [[package]]
 name = "feuer-memory"
-version = "0.23.0-dev"
-source = "git+https://github.com/PSeitz/feuer?rev=cff661183a34a0522350e1928da862d32b41a87c#cff661183a34a0522350e1928da862d32b41a87c"
+version = "0.1.0"
+source = "git+https://github.com/PSeitz/feuer?rev=e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34#e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34"
 dependencies = [
  "bytes",
  "bytesize",
@@ -3237,8 +3237,8 @@ dependencies = [
 
 [[package]]
 name = "feuer-storage"
-version = "0.23.0-dev"
-source = "git+https://github.com/PSeitz/feuer?rev=cff661183a34a0522350e1928da862d32b41a87c#cff661183a34a0522350e1928da862d32b41a87c"
+version = "0.1.0"
+source = "git+https://github.com/PSeitz/feuer?rev=e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34#e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34"
 dependencies = [
  "bytes",
  "feuer-historian",
@@ -3257,8 +3257,8 @@ dependencies = [
 
 [[package]]
 name = "feuer-utils"
-version = "0.23.0-dev"
-source = "git+https://github.com/PSeitz/feuer?rev=cff661183a34a0522350e1928da862d32b41a87c#cff661183a34a0522350e1928da862d32b41a87c"
+version = "0.1.0"
+source = "git+https://github.com/PSeitz/feuer?rev=e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34#e2e68d3cabc45885b1fcd26ed4a91d66f33c8d34"
 dependencies = [
  "bytesize",
  "getrandom 0.4.3",
@@ -7579,15 +7579,16 @@ dependencies = [
  "async-trait",
  "futures",
  "postcard",
+ "proptest",
  "quickwit-common",
  "quickwit-storage",
  "rand 0.10.3",
+ "rustc-hash",
  "serde",
  "tantivy",
  "tantivy-common",
  "tantivy-fst",
  "tempfile",
- "time",
  "tokio",
  "tracing",
 ]
@@ -8262,15 +8263,12 @@ dependencies = [
  "md5",
  "metrics",
  "metrics-util",
- "mini-moka",
  "mixtrics",
  "mockall",
  "opendal",
  "opendal-http-transport-reqwest",
  "percent-encoding",
  "pin-project",
- "proptest",
- "quick_cache",
  "quickwit-aws",
  "quickwit-common",
  "quickwit-config",
@@ -8280,7 +8278,6 @@ dependencies = [
  "reqsign-core",
  "reqsign-google",
  "reqwest 0.13.5",
- "rustc-hash",
  "rustls 0.23.46",
  "serde",
  "serde_json",

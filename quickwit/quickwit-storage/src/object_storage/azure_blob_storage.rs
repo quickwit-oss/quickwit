@@ -47,7 +47,6 @@ use tokio_util::io::StreamReader;
 use tracing::{instrument, warn};
 use ulid::Ulid;
 
-use crate::debouncer::DebouncedStorage;
 use crate::metrics::object_storage_get_slice_in_flight_guards;
 use crate::object_storage::azure_credentials::{
     AzureCredential, build_container_client, resolve_credential,
@@ -104,7 +103,7 @@ impl StorageFactory for AzureBlobStorageFactory {
             credential,
             Some(transport),
         )?;
-        Ok(Arc::new(DebouncedStorage::new(storage)))
+        Ok(Arc::new(storage))
     }
 }
 
@@ -539,12 +538,12 @@ impl Storage for AzureBlobStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        if buffer.is_empty() {
-            return Ok(());
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        if buffer.as_ref().is_empty() {
+            return Ok(buffer);
         }
-        let num_bytes = buffer.len();
+        let num_bytes = buffer.as_ref().len();
         let name = self.blob_name(path);
         // The retry callback is Fn. Each attempt exclusively borrows the same output buffer.
         let buffer = tokio::sync::Mutex::new(buffer);
@@ -552,7 +551,7 @@ impl Storage for AzureBlobStorage {
             let _timer = HistogramTimer::new(&crate::metrics::OBJECT_STORAGE_GET_OBJECT_DURATION);
             let _in_flight_guards = object_storage_get_slice_in_flight_guards(num_bytes);
             let mut buffer = buffer.lock().await;
-            let mut remaining = &mut **buffer;
+            let mut remaining = buffer.as_mut();
             // Keep Azure errors intact so HTTP failures retain their retry classification.
             let download_response = self
                 .container_client
@@ -578,7 +577,7 @@ impl Storage for AzureBlobStorage {
         })
         .await?;
         crate::metrics::OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.inc_by(num_bytes as u64);
-        Ok(())
+        Ok(buffer.into_inner())
     }
 
     #[instrument(name = "storage.azure.get_slice_stream", level = "debug", skip(self, range), fields(range.start = range.start, range.end = range.end))]
@@ -1083,19 +1082,24 @@ mod tests {
                 retry_params: RetryParams::for_test(),
             };
             storage
-                .get_slice_into(Path::new("blob"), 2..2, &mut [])
+                .get_slice_into(
+                    Path::new("blob"),
+                    2..2,
+                    crate::storage::allocate_test_buffer(0),
+                )
                 .await
                 .unwrap();
             assert_eq!(client.0.lock().unwrap().len(), attempts);
-            let mut buffer = [0; 5];
+            let buffer = crate::storage::allocate_test_buffer(5);
             let result = storage
-                .get_slice_into(Path::new("blob"), 2..7, &mut buffer)
+                .get_slice_into(Path::new("blob"), 2..7, buffer)
                 .await;
             if let Some(kind) = error_kind {
-                assert_eq!(result.unwrap_err().kind(), kind);
+                let err = result.err().expect("expected error");
+                assert_eq!(err.kind(), kind);
             } else {
-                result.unwrap();
-                assert_eq!(&buffer, b"world");
+                let buffer = result.unwrap();
+                assert_eq!(buffer.as_ref(), b"world");
             }
             assert!(client.0.lock().unwrap().is_empty());
         }

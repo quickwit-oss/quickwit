@@ -1000,7 +1000,7 @@ mod tests {
             .initialize_storage_caches(&quickwit_storage::StorageResolver::unconfigured())
             .await
             .unwrap();
-        assert!(context.storage_cache_opt.is_some());
+        assert!(context.storage_cache.config().disk_capacity() > 0);
         assert!(context.predicate_cache.is_enabled());
         for file_name in ["storage_cache", "predicate_cache", "partial_response_cache"] {
             assert!(directory.path().join(file_name).is_file());
