@@ -343,15 +343,21 @@ def filter_test(prefixes, test_name):
             return True
     return False
 
-def filter_tests(prefixes, test_names):
-    print("Filtering tests prefixes: %s" % prefixes)
-    if prefixes is None or len(prefixes) == 0:
-        return test_names
-    return [
-        test_name
-        for test_name in test_names
-        if filter_test(prefixes, test_name)
-    ]
+def filter_tests(prefixes, test_names, exclude_prefixes=None):
+    print("Filtering tests prefixes: %s (exclude: %s)" % (prefixes, exclude_prefixes))
+    if prefixes:
+        test_names = [
+            test_name
+            for test_name in test_names
+            if filter_test(prefixes, test_name)
+        ]
+    if exclude_prefixes:
+        test_names = [
+            test_name
+            for test_name in test_names
+            if not filter_test(exclude_prefixes, test_name)
+        ]
+    return test_names
 
 class QuickwitRunner:
     def __init__(self, quickwit_bin_path):
@@ -391,6 +397,7 @@ def main():
     )
     arg_parser.add_argument("--engine", help="Targeted engine (elastic/quickwit).", default="quickwit")
     arg_parser.add_argument("--test", help="Specific prefix to select the tests to run. If not specified, all tests are run.", nargs="*")
+    arg_parser.add_argument("--exclude", help="Specific prefix to exclude from the tests to run.", nargs="*")
     arg_parser.add_argument("--binary", help="Specific the quickwit binary to run.", nargs="?")
     parsed_args = arg_parser.parse_args()
 
@@ -406,7 +413,7 @@ def main():
     quickwit_process
 
     scenario_filepaths = glob.glob("scenarii/**/*.yaml", recursive=True)
-    scenario_filepaths = list(filter_tests(parsed_args.test, scenario_filepaths))
+    scenario_filepaths = list(filter_tests(parsed_args.test, scenario_filepaths, parsed_args.exclude))
     return run(scenario_filepaths, engine=parsed_args.engine)
 
 if __name__ == "__main__":

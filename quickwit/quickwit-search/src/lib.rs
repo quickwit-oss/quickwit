@@ -17,9 +17,11 @@
 #![allow(clippy::bool_assert_comparison)]
 #![deny(clippy::disallowed_methods)]
 
+mod calculated_fields;
 mod client;
 mod cluster_client;
 mod collector;
+mod cost;
 mod error;
 mod fetch_docs;
 mod find_trace_ids_collector;
@@ -41,7 +43,11 @@ pub(crate) mod top_k_collector;
 
 mod metrics;
 mod search_permit_provider;
+mod split_warmup_memory;
+mod warmup_memory;
 
+#[cfg(test)]
+mod storage_cache_layer_tests;
 #[cfg(test)]
 mod tests;
 
@@ -61,7 +67,7 @@ use std::hash::{Hash, Hasher};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 
-pub use find_trace_ids_collector::{FindTraceIdsCollector, Span};
+pub use find_trace_ids_collector::{FindTraceIdsCollector, MAX_NUM_TRACES, Span};
 use quickwit_config::SearcherConfig;
 use quickwit_doc_mapper::tag_pruning::TagFilterAst;
 use quickwit_metastore::{
@@ -82,6 +88,7 @@ pub use crate::client::{
     SearchServiceClient, create_search_client_from_channel, create_search_client_from_grpc_addr,
 };
 pub use crate::cluster_client::ClusterClient;
+pub use crate::cost::compute_query_complexity_factor;
 pub use crate::error::{SearchError, parse_grpc_error};
 use crate::fetch_docs::fetch_docs;
 pub use crate::invoker::LambdaLeafSearchInvoker;
@@ -216,6 +223,7 @@ fn extract_split_and_footer_offsets(split_metadata: &SplitMetadata) -> SplitIdAn
             .as_ref()
             .map(|time_range| *time_range.end()),
         num_docs: split_metadata.num_docs as u64,
+        is_mature: split_metadata.is_mature(tantivy::time::OffsetDateTime::now_utc()),
     }
 }
 
