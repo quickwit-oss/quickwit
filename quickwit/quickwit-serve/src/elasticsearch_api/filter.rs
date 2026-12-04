@@ -31,6 +31,7 @@ use crate::elasticsearch_api::model::{
 use crate::search_api::{extract_index_id_patterns, extract_index_id_patterns_default};
 
 const BODY_LENGTH_LIMIT: ByteSize = ByteSize::mib(1);
+pub(crate) const QUERY_SOURCE_HEADER: &str = "x-query-source";
 
 // TODO: Make all elastic endpoint models `utoipa` compatible
 // and register them here.
@@ -231,22 +232,25 @@ pub(crate) fn elastic_cat_indices_filter() -> BoxedFilter<(CatIndexQueryParams,)
 
 #[utoipa::path(get, tag = "Search", path = "/{index}/_search")]
 pub(crate) fn elastic_index_search_filter()
--> BoxedFilter<(Vec<String>, SearchQueryParams, SearchBody)> {
+-> BoxedFilter<(Vec<String>, SearchQueryParams, SearchBody, Option<String>)> {
     warp::path!("_elastic" / String / "_search")
         .and_then(extract_index_id_patterns)
         .and(get_or_post())
         .and(warp::query())
         .and(json_or_empty())
+        .and(warp::header::optional::<String>(QUERY_SOURCE_HEADER))
         .boxed()
 }
 
 #[utoipa::path(post, tag = "Search", path = "/_msearch")]
-pub(crate) fn elastic_multi_search_filter() -> BoxedFilter<(Bytes, MultiSearchQueryParams)> {
+pub(crate) fn elastic_multi_search_filter()
+-> BoxedFilter<(Bytes, MultiSearchQueryParams, Option<String>)> {
     warp::path!("_elastic" / "_msearch")
         .and(warp::body::content_length_limit(BODY_LENGTH_LIMIT.as_u64()))
         .and(warp::body::bytes())
         .and(warp::post())
         .and(warp::query())
+        .and(warp::header::optional::<String>(QUERY_SOURCE_HEADER))
         .boxed()
 }
 
