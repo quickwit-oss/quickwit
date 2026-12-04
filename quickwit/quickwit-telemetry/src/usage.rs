@@ -13,14 +13,16 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::mem;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use enum_iterator::{Sequence, all};
 use serde::{Deserialize, Serialize};
 
 use crate::payload::TelemetryEvent;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize, Sequence,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiKind {
     ElasticsearchSearch,
@@ -35,34 +37,39 @@ pub enum ApiKind {
 }
 
 struct UsageCounts {
-    num_api_requests: BTreeMap<ApiKind, u64>,
+    /// Indexed by `ApiKind as usize`, which is the position of the variant in the enum.
+    num_api_requests: [AtomicU64; ApiKind::CARDINALITY],
 }
 
 impl UsageCounts {
     const fn new() -> Self {
         Self {
-            num_api_requests: BTreeMap::new(),
+            num_api_requests: [const { AtomicU64::new(0) }; ApiKind::CARDINALITY],
         }
     }
 
-    fn record_api_request(&mut self, api_kind: ApiKind) {
-        *self.num_api_requests.entry(api_kind).or_default() += 1;
+    fn record_api_request(&self, api_kind: ApiKind) {
+        self.num_api_requests[api_kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns the bucketed counts of the APIs that received requests, and resets the counts.
-    fn take(&mut self) -> BTreeMap<ApiKind, String> {
-        mem::take(&mut self.num_api_requests)
-            .into_iter()
-            .map(|(api_kind, num_requests)| (api_kind, magnitude_bucket(num_requests)))
-            .collect()
+    fn take(&self) -> BTreeMap<ApiKind, String> {
+        let mut api_usage = BTreeMap::new();
+        for api_kind in all::<ApiKind>() {
+            let num_requests = self.num_api_requests[api_kind as usize].swap(0, Ordering::Relaxed);
+            if num_requests > 0 {
+                api_usage.insert(api_kind, magnitude_bucket(num_requests));
+            }
+        }
+        api_usage
     }
 }
 
-static USAGE_COUNTS: Mutex<UsageCounts> = Mutex::new(UsageCounts::new());
+static USAGE_COUNTS: UsageCounts = UsageCounts::new();
 
 pub fn record_api_request(api_kind: ApiKind) {
     if crate::is_telemetry_enabled() {
-        USAGE_COUNTS.lock().unwrap().record_api_request(api_kind);
+        USAGE_COUNTS.record_api_request(api_kind);
     }
 }
 
@@ -85,7 +92,7 @@ impl TelemetryEvent {
         if let TelemetryEvent::Running { api_usage }
         | TelemetryEvent::EndCommand { api_usage, .. } = self
         {
-            *api_usage = USAGE_COUNTS.lock().unwrap().take();
+            *api_usage = USAGE_COUNTS.take();
         }
     }
 }
@@ -108,7 +115,7 @@ mod tests {
 
     #[test]
     fn test_usage_counts_reports_buckets_and_resets() {
-        let mut usage_counts = UsageCounts::new();
+        let usage_counts = UsageCounts::new();
         usage_counts.record_api_request(ApiKind::NativeSearch);
         for _ in 0..12 {
             usage_counts.record_api_request(ApiKind::ElasticsearchIngest);
@@ -122,6 +129,17 @@ mod tests {
             ])
         );
         assert!(usage_counts.take().is_empty());
+    }
+
+    #[test]
+    fn test_usage_counts_covers_every_api_kind() {
+        let usage_counts = UsageCounts::new();
+        for api_kind in all::<ApiKind>() {
+            usage_counts.record_api_request(api_kind);
+        }
+        let api_usage = usage_counts.take();
+        assert_eq!(api_usage.len(), ApiKind::CARDINALITY);
+        assert!(api_usage.values().all(|bucket| bucket == "1-9"));
     }
 
     #[test]
