@@ -181,6 +181,52 @@ impl QueryAst {
             }
         }
     }
+
+    /// Calls `visit` on each direct child of this node.
+    pub fn visit_children_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut QueryAst)) {
+        match self {
+            QueryAst::Bool(bool_query) => {
+                for child in bool_query
+                    .must
+                    .iter_mut()
+                    .chain(bool_query.should.iter_mut())
+                    .chain(bool_query.must_not.iter_mut())
+                    .chain(bool_query.filter.iter_mut())
+                {
+                    visit(child);
+                }
+            }
+            QueryAst::Boost { underlying, .. } => visit(underlying),
+            QueryAst::Cache(cache_node) => visit(&mut cache_node.inner),
+            QueryAst::Term(_)
+            | QueryAst::TermSet(_)
+            | QueryAst::FullText(_)
+            | QueryAst::PhrasePrefix(_)
+            | QueryAst::Range(_)
+            | QueryAst::MatchAll
+            | QueryAst::MatchNone
+            | QueryAst::UserInput(_)
+            | QueryAst::FieldPresence(_)
+            | QueryAst::Wildcard(_)
+            | QueryAst::Regex(_)
+            | QueryAst::CalcField(_) => {}
+        }
+    }
+
+    /// Visits each node before its children.
+    ///
+    /// Descends into a node's children when `visit` returns `true` and skips its subtree when
+    /// `visit` returns `false`.
+    pub fn visit_mut(&mut self, mut visit: impl FnMut(&mut QueryAst) -> bool) {
+        let mut to_visit = vec![self];
+        while let Some(node) = to_visit.pop() {
+            if visit(node) {
+                let children_start = to_visit.len();
+                node.visit_children_mut(|child| to_visit.push(child));
+                to_visit[children_start..].reverse();
+            }
+        }
+    }
 }
 
 /// Context used when building a tantivy ast.

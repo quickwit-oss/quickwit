@@ -872,7 +872,7 @@ async fn leaf_search_single_split(
             cache: ctx.searcher_context.predicate_cache.clone(),
             split_id: split.split_id.clone(),
         }
-        .resolve(&mut query_ast_for_build)
+        .lookup_cache_nodes(&mut query_ast_for_build)
         .await;
     }
     let doc_mapper = ctx.doc_mapper.clone();
@@ -3273,7 +3273,7 @@ mod tests {
                     cache: cache.clone(),
                     split_id: "split".into(),
                 }
-                .resolve(&mut ast)
+                .lookup_cache_nodes(&mut ast)
                 .await;
                 let (_, warmup_info, ast) = doc_mapper
                     .query_and_ast(searcher.schema().clone(), ast, false)

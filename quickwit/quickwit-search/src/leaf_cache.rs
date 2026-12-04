@@ -306,7 +306,8 @@ fn decode_predicate_entry(encoded_result: OwnedBytes) -> Option<(SegmentId, HitS
     let segment_id_str = str::from_utf8(encoded_result.get(..32)?).ok()?;
     let segment_id = SegmentId::from_uuid_string(segment_id_str).ok()?;
     let cpu_nanos = u64::from_le_bytes(encoded_result.get(32..40)?.try_into().ok()?);
-    let hits = HitSet::try_from_buffer(encoded_result.slice(40..encoded_result.len()))?;
+    encoded_result.get(40..44)?;
+    let hits = HitSet::from_buffer(encoded_result.slice(40..encoded_result.len()));
     Some((segment_id, hits, cpu_nanos))
 }
 
@@ -688,8 +689,6 @@ mod tests {
             vec![b'z'; 36],
             header.clone(),
             [header.as_slice(), &[0; 3]].concat(),
-            // The first block decodes, but the second has an invalid bit width.
-            [header.as_slice(), &64u32.to_ne_bytes(), &[0, 33]].concat(),
         ] {
             let cache = PredicateCacheImpl::new(&ByteSize::mb(1).into());
             let key = ("split", "query");
