@@ -8,6 +8,9 @@ In order to facilitate migrations and integrations with existing tools,
 Quickwit offers an Elasticsearch/Opensearch compatible API.
 This API is incomplete. This page lists the available features and endpoints.
 
+AI clients can use a read-only subset of these operations through the
+[MCP API](mcp-api.md).
+
 ## Supported endpoints
 
 All the API endpoints start with the `api/v1/_elastic/` prefix.
@@ -382,6 +385,8 @@ POST api/v1/_elastic/_field_caps
 ```
 
 The [field capabilities API](https://www.elastic.co/guide/en/elasticsearch/reference/current/search-field-caps.html) returns information about the capabilities of fields among multiple indices.
+
+Each leaf request stops after collecting the field limit (10,000 by default, configured with `QW_FIELD_LIST_SIZE_LIMIT`).
 
 #### Supported Query string parameters
 

@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
-use futures::StreamExt;
 use mrecordlog::error::CreateQueueError;
 use quickwit_cluster::Cluster;
 use quickwit_common::metrics::IN_FLIGHT_INGESTER_PERSIST;
@@ -30,20 +29,18 @@ use quickwit_common::pubsub::{EventBroker, EventSubscriber};
 use quickwit_common::rate_limiter::{RateLimiter, RateLimiterSettings};
 use quickwit_common::{ServiceStream, rate_limited_error, rate_limited_warn};
 use quickwit_metrics::{GaugeGuard, counter, label_values};
-use quickwit_proto::control_plane::{
-    AdviseResetShardsRequest, ControlPlaneService, ControlPlaneServiceClient,
-};
+use quickwit_proto::control_plane::ControlPlaneServiceClient;
 use quickwit_proto::indexing::ShardPositionsUpdate;
 use quickwit_proto::ingest::ingester::*;
 use quickwit_proto::ingest::{
-    CommitTypeV2, DocBatchV2, IngestV2Error, IngestV2Result, ParseFailure, Shard, ShardIds,
+    CommitTypeV2, DocBatchV2, IngestV2Error, IngestV2Result, ParseFailure, Shard,
 };
 use quickwit_proto::types::{
     IndexUid, NodeId, Position, QueueId, ShardId, SourceId, SubrequestId, queue_id, split_queue_id,
 };
 use serde_json::{Value as JsonValue, json};
-use tokio::sync::Semaphore;
-use tokio::time::{sleep, timeout};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 use tracing::{Span, debug, error, info, instrument, warn};
 
 use super::broadcast::{BroadcastIngesterCapacityScoreTask, BroadcastLocalShardsTask};
@@ -55,21 +52,15 @@ use super::mrecordlog_utils::{
     AppendDocBatchError, append_non_empty_doc_batch, check_enough_capacity, wal_stats,
 };
 use super::rate_meter::RateMeter;
+use super::reconcile::ReconcileShardsTask;
 use super::state::{IngesterState, InnerIngesterState, WeakIngesterState};
 use crate::estimate_size;
 use crate::ingest_v2::doc_mapper::get_or_try_build_doc_mapper;
 use crate::ingest_v2::metrics::{
-    RESET_SHARDS_OPERATIONS_TOTAL, STATUS, report_wal_limits, report_wal_usage,
+    DECOMMISSION_FAILED, DECOMMISSION_SUCCEEDED, report_wal_limits, report_wal_usage,
 };
 use crate::metrics::{DOCS_BYTES_TOTAL, DOCS_TOTAL, VALIDITY};
 use crate::mrecordlog_async::MultiRecordLogAsync;
-
-/// Minimum interval between two reset shards operations.
-const MIN_RESET_SHARDS_INTERVAL: Duration = if cfg!(any(test, feature = "testsuite")) {
-    Duration::ZERO
-} else {
-    Duration::from_mins(1)
-};
 
 /// Duration after which persist requests time out with
 /// [`quickwit_proto::ingest::IngestV2Error::Timeout`].
@@ -93,14 +84,11 @@ fn get_batch_num_bytes() -> usize {
 #[derive(Clone)]
 pub struct Ingester {
     self_node_id: NodeId,
-    control_plane: ControlPlaneServiceClient,
     state: IngesterState,
     disk_capacity: ByteSize,
     memory_capacity: ByteSize,
     rate_limiter_settings: RateLimiterSettings,
-    // This semaphore ensures that the ingester that not run two reset shards operations
-    // concurrently.
-    reset_shards_permits: Arc<Semaphore>,
+    reconcile_shards_notify: Arc<Notify>,
 }
 
 impl fmt::Debug for Ingester {
@@ -112,6 +100,53 @@ impl fmt::Debug for Ingester {
 impl Ingester {
     pub fn status(&self) -> IngesterStatus {
         *self.state.status_rx.borrow()
+    }
+
+    pub async fn wait_for_status(
+        &self,
+        status: IngesterStatus,
+        timeout_after: Duration,
+    ) -> anyhow::Result<()> {
+        let mut status_rx = self.state.status_rx.clone();
+        let wait_for_status = status_rx.wait_for(|current_status| *current_status == status);
+
+        match timeout(timeout_after, wait_for_status).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => anyhow::bail!("ingester status channel closed"),
+            Err(_) => anyhow::bail!(
+                "timed out while waiting for ingester to transition to status {status} after {}",
+                timeout_after.pretty_display(),
+            ),
+        }
+    }
+
+    /// Waits for an ingester to reach the `Decommissioned` status, if one is present.
+    pub async fn wait_for_decommission(&self, timeout_after: Duration) -> anyhow::Result<()> {
+        let now = Instant::now();
+
+        match self
+            .wait_for_status(IngesterStatus::Decommissioned, timeout_after)
+            .await
+        {
+            Ok(()) => {
+                DECOMMISSION_SUCCEEDED.inc();
+                info!(
+                    "successfully decommissioned ingester in {}",
+                    now.elapsed().pretty_display()
+                );
+                Ok(())
+            }
+            Err(error) => {
+                DECOMMISSION_FAILED.inc();
+                let error = error.context(format!(
+                    "failed to decommission ingester after {}",
+                    timeout_after.pretty_display()
+                ));
+                error!(%error, "failed to decommission ingester");
+                self.emit_remaining_wal_stats().await;
+                Err(error)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,21 +172,25 @@ impl Ingester {
         let weak_state = state.weak();
         BroadcastLocalShardsTask::spawn(cluster.clone(), weak_state.clone());
         BroadcastIngesterCapacityScoreTask::spawn(cluster, weak_state.clone());
-        CloseIdleShardsTask::spawn(weak_state, idle_shard_timeout);
+        CloseIdleShardsTask::spawn(weak_state.clone(), idle_shard_timeout);
 
+        let reconcile_shards_notify = Arc::new(Notify::new());
+        ReconcileShardsTask::spawn(
+            self_node_id.clone(),
+            control_plane,
+            weak_state,
+            reconcile_shards_notify.clone(),
+        );
         report_wal_limits(disk_capacity, memory_capacity);
 
         let ingester = Self {
             self_node_id,
-            control_plane,
             state,
             disk_capacity,
             memory_capacity,
             rate_limiter_settings,
-            reset_shards_permits: Arc::new(Semaphore::new(1)),
+            reconcile_shards_notify,
         };
-        ingester.background_reset_shards();
-
         Ok(ingester)
     }
 
@@ -209,123 +248,6 @@ impl Ingester {
             .build();
         entry.insert(shard);
         Ok(())
-    }
-
-    /// Resets the local shards in a separate background task.
-    fn background_reset_shards(&self) {
-        let mut ingester = self.clone();
-
-        let future = async move {
-            ingester.reset_shards().await;
-        };
-        tokio::spawn(future);
-    }
-
-    /// Resets the local shards at most once by minute by querying the control plane for the shards
-    /// that should be deleted or truncated and then performing the requested operations.
-    ///
-    /// This operation should be triggered very rarely when the ingester has not been able to delete
-    /// or truncate its shards by other means (RPCs from indexers, gossip, etc.).
-    #[instrument(name = "ingester.reset_shards", skip_all)]
-    async fn reset_shards(&mut self) {
-        let Ok(_permit) = self.reset_shards_permits.try_acquire() else {
-            return;
-        };
-        self.state.wait_for_ready().await;
-
-        info!("resetting shards");
-        let now = Instant::now();
-
-        let mut per_source_shard_ids: HashMap<(IndexUid, SourceId), Vec<ShardId>> = HashMap::new();
-
-        let state_guard = self
-            .state
-            .lock_fully("reset_shards_init")
-            .await
-            .expect("ingester should be ready");
-
-        for queue_id in state_guard.mrecordlog.list_queues() {
-            let Some((index_uid, source_id, shard_id)) = split_queue_id(queue_id) else {
-                // `split_queue_id` already logs an error.
-                continue;
-            };
-            per_source_shard_ids
-                .entry((index_uid, source_id))
-                .or_default()
-                .push(shard_id);
-        }
-        drop(state_guard);
-
-        let shard_ids = per_source_shard_ids
-            .into_iter()
-            .map(|((index_uid, source_id), shard_ids)| ShardIds {
-                index_uid: Some(index_uid),
-                source_id,
-                shard_ids,
-            })
-            .collect();
-
-        let advise_reset_shards_request = AdviseResetShardsRequest {
-            ingester_id: self.self_node_id.to_string(),
-            shard_ids,
-        };
-        let advise_reset_shards_future = self
-            .control_plane
-            .advise_reset_shards(advise_reset_shards_request);
-        let advise_reset_shards_result =
-            timeout(Duration::from_secs(30), advise_reset_shards_future).await;
-
-        match advise_reset_shards_result {
-            Ok(Ok(advise_reset_shards_response)) => {
-                let mut state_guard = self
-                    .state
-                    .lock_fully("reset_shards_apply")
-                    .await
-                    .expect("ingester should be ready");
-
-                state_guard
-                    .reset_shards(&advise_reset_shards_response)
-                    .await;
-
-                info!(
-                    "deleted {} and truncated {} shard(s) in {}",
-                    advise_reset_shards_response.shards_to_delete.len(),
-                    advise_reset_shards_response.shards_to_truncate.len(),
-                    now.elapsed().pretty_display()
-                );
-                counter!(
-                    parent: RESET_SHARDS_OPERATIONS_TOTAL,
-                    labels: [label_values!(STATUS => "success")],
-                )
-                .inc();
-
-                let wal_usage = state_guard.mrecordlog.resource_usage();
-                report_wal_usage(wal_usage, self.disk_capacity, self.memory_capacity);
-            }
-            Ok(Err(error)) => {
-                warn!("advise reset shards request failed: {error}");
-
-                counter!(
-                    parent: RESET_SHARDS_OPERATIONS_TOTAL,
-                    labels: [label_values!(STATUS => "error")],
-                )
-                .inc();
-            }
-            Err(_) => {
-                warn!("advise reset shards request timed out");
-
-                counter!(
-                    parent: RESET_SHARDS_OPERATIONS_TOTAL,
-                    labels: [label_values!(STATUS => "timeout")],
-                )
-                .inc();
-            }
-        };
-        // We still hold the permit while sleeping so we effectively rate limit the reset shards
-        // operation to once per [`MIN_RESET_SHARDS_INTERVAL`].
-        if let Some(sleep_for) = MIN_RESET_SHARDS_INTERVAL.checked_sub(now.elapsed()) {
-            sleep(sleep_for).await;
-        }
     }
 
     pub fn subscribe(&self, event_broker: &EventBroker) {
@@ -409,11 +331,6 @@ impl Ingester {
                     continue;
                 };
                 let shard_id = shard.shard_id.clone();
-
-                // A router can only know about a newly opened shard if it has been informed by the
-                // control plane, which confirms that the shard was correctly opened in the
-                // metastore.
-                shard.is_advertisable = true;
                 let doc_mapper = shard.doc_mapper_opt.clone().expect("shard should be open");
                 let validate_docs = shard.validate_docs;
                 let from_position_exclusive = shard.replication_position_inclusive.clone();
@@ -631,8 +548,13 @@ impl Ingester {
             as u32;
         drop(state_guard);
 
-        if disk_used >= self.disk_capacity.as_u64() * 90 / 100 {
-            self.background_reset_shards();
+        // Weird edge cases of dangling shards can constrain either memory or disk but not
+        // necessarily both. Resetting shards reconciles shard state with the control
+        // plane's view.
+        if disk_used >= self.disk_capacity.as_u64() * 90 / 100
+            || memory_used >= self.memory_capacity.as_u64() * 90 / 100
+        {
+            self.reconcile_shards_notify.notify_one();
         }
         report_wal_usage(wal_usage, self.disk_capacity, self.memory_capacity);
 
@@ -696,32 +618,16 @@ impl Ingester {
         Ok(service_stream)
     }
 
-    async fn open_observation_stream_inner(
-        &self,
-        _open_observation_stream_request: OpenObservationStreamRequest,
-    ) -> IngestV2Result<IngesterServiceStream<ObservationMessage>> {
-        let status_stream = ServiceStream::from(self.state.status_rx.clone());
-        let self_node_id = self.self_node_id.clone();
+    async fn emit_remaining_wal_stats(&self) {
         let mrecordlog = self.state.mrecordlog();
-        let observation_stream =
-            ServiceStream::new(Box::pin(Box::pin(status_stream.then(move |status| {
-                let self_node_id = self_node_id.clone();
-                let mrecordlog = mrecordlog.clone();
-                async move {
-                    let mrecordlog_guard = mrecordlog.read().await;
-                    let (wal_memory_used_bytes, wal_disk_used_bytes, wal_num_records) =
-                        wal_stats(mrecordlog_guard.as_ref());
-                    let observation_message = ObservationMessage {
-                        node_id: self_node_id.to_string(),
-                        status: status as i32,
-                        wal_memory_used_bytes,
-                        wal_disk_used_bytes,
-                        wal_num_records,
-                    };
-                    Ok(observation_message)
-                }
-            }))));
-        Ok(observation_stream)
+        let mrecordlog_guard = mrecordlog.read().await;
+        let (wal_memory_used_bytes, wal_disk_used_bytes, wal_num_records) =
+            wal_stats(mrecordlog_guard.as_ref());
+        error!(
+            "{wal_num_records} record(s) remaining in WAL, using {} of memory and {} of disk",
+            ByteSize(wal_memory_used_bytes),
+            ByteSize(wal_disk_used_bytes),
+        );
     }
 
     async fn init_shards_inner(
@@ -834,6 +740,74 @@ impl Ingester {
         Ok(response)
     }
 
+    async fn advertise_shards_inner(
+        &self,
+        advertise_shards_request: AdvertiseShardsRequest,
+    ) -> IngestV2Result<AdvertiseShardsResponse> {
+        let mut state_guard = self.state.lock_partially("advertise_shards").await?;
+
+        let mut successes = Vec::with_capacity(advertise_shards_request.shard_pkeys.len());
+
+        for shard_pkey in advertise_shards_request.shard_pkeys {
+            let queue_id = shard_pkey.queue_id();
+
+            if let Some(shard) = state_guard.shards.get_mut(&queue_id) {
+                shard.is_advertisable = true;
+                successes.push(shard_pkey);
+            }
+        }
+        info!("advertised {} shards", successes.len());
+        let response = AdvertiseShardsResponse { successes };
+        Ok(response)
+    }
+
+    /// retain_shards is a legacy API called by the control plane in older versions to reconcile
+    /// ingester state with the control plane's. It's kept for compatibility reasons. The newer API,
+    /// request_reconcile_shards, triggers ingester-initiated reconciliation, which replaces
+    /// retain_shards.
+    async fn retain_shards_v1(
+        &self,
+        request: RetainShardsRequest,
+    ) -> IngestV2Result<RetainShardsResponse> {
+        let retain_queue_ids: HashSet<QueueId> = request
+            .retain_shards_for_sources
+            .into_iter()
+            .flat_map(|retain_shards_for_source: RetainShardsForSource| {
+                let index_uid = retain_shards_for_source.index_uid().clone();
+                retain_shards_for_source
+                    .shard_ids
+                    .into_iter()
+                    .map(move |shard_id| {
+                        queue_id(&index_uid, &retain_shards_for_source.source_id, &shard_id)
+                    })
+            })
+            .collect();
+        let mut state_guard = self.state.lock_fully("retain_shards").await?;
+        let remove_queue_ids: HashSet<QueueId> = state_guard
+            .shards
+            .keys()
+            .filter(move |shard_id| !retain_queue_ids.contains(*shard_id))
+            .map(ToString::to_string)
+            .collect();
+        info!(queues=?remove_queue_ids, "removing queues");
+        for queue_id in remove_queue_ids {
+            state_guard
+                .delete_shard(&queue_id, "control-plane-retain-shards-rpc")
+                .await;
+        }
+        state_guard.check_decommissioning_status().await;
+        Ok(RetainShardsResponse {})
+    }
+
+    /// This is v2 of the retain_shards API, in which the control plane asks the ingester to make
+    /// an advise_reset_shards_v2 call, in order to reconcile control plane state with what's
+    /// physically on the ingester.
+    fn request_reconcile_shards(&self) -> IngestV2Result<RetainShardsResponse> {
+        info!("control plane requested reconcile shards");
+        self.reconcile_shards_notify.notify_one();
+        Ok(RetainShardsResponse {})
+    }
+
     pub async fn debug_info(&self) -> JsonValue {
         let state_guard = match self.state.lock_fully("debug_info").await {
             Ok(state_guard) => state_guard,
@@ -901,14 +875,6 @@ impl IngesterService for Ingester {
             .await
     }
 
-    async fn open_observation_stream(
-        &self,
-        open_observation_stream_request: OpenObservationStreamRequest,
-    ) -> IngestV2Result<IngesterServiceStream<ObservationMessage>> {
-        self.open_observation_stream_inner(open_observation_stream_request)
-            .await
-    }
-
     async fn init_shards(
         &self,
         init_shards_request: InitShardsRequest,
@@ -920,34 +886,11 @@ impl IngesterService for Ingester {
         &self,
         request: RetainShardsRequest,
     ) -> IngestV2Result<RetainShardsResponse> {
-        let retain_queue_ids: HashSet<QueueId> = request
-            .retain_shards_for_sources
-            .into_iter()
-            .flat_map(|retain_shards_for_source: RetainShardsForSource| {
-                let index_uid = retain_shards_for_source.index_uid().clone();
-                retain_shards_for_source
-                    .shard_ids
-                    .into_iter()
-                    .map(move |shard_id| {
-                        queue_id(&index_uid, &retain_shards_for_source.source_id, &shard_id)
-                    })
-            })
-            .collect();
-        let mut state_guard = self.state.lock_fully("retain_shards").await?;
-        let remove_queue_ids: HashSet<QueueId> = state_guard
-            .shards
-            .keys()
-            .filter(move |shard_id| !retain_queue_ids.contains(*shard_id))
-            .map(ToString::to_string)
-            .collect();
-        info!(queues=?remove_queue_ids, "removing queues");
-        for queue_id in remove_queue_ids {
-            state_guard
-                .delete_shard(&queue_id, "control-plane-retain-shards-rpc")
-                .await;
+        if request.api_version == RETAIN_SHARDS_V2 {
+            self.request_reconcile_shards()
+        } else {
+            self.retain_shards_v1(request).await
         }
-        state_guard.check_decommissioning_status().await;
-        Ok(RetainShardsResponse {})
     }
 
     async fn truncate_shards(
@@ -962,6 +905,13 @@ impl IngesterService for Ingester {
         close_shards_request: CloseShardsRequest,
     ) -> IngestV2Result<CloseShardsResponse> {
         self.close_shards_inner(close_shards_request).await
+    }
+
+    async fn advertise_shards(
+        &self,
+        advertise_shards_request: AdvertiseShardsRequest,
+    ) -> IngestV2Result<AdvertiseShardsResponse> {
+        self.advertise_shards_inner(advertise_shards_request).await
     }
 
     async fn decommission(
@@ -1141,9 +1091,10 @@ mod tests {
     #![allow(clippy::mutable_key_type)]
 
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
     use bytes::Bytes;
+    use futures::StreamExt;
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test_with_id};
     use quickwit_common::shared_consts::INGESTER_SHARDS_PREFIX;
     use quickwit_common::test_utils::wait_until_predicate;
@@ -1166,7 +1117,6 @@ mod tests {
     use crate::ingest_v2::broadcast::ShardInfos;
     use crate::ingest_v2::doc_mapper::try_build_doc_mapper;
     use crate::ingest_v2::fetch::tests::{into_fetch_eof, into_fetch_payload};
-    use crate::ingest_v2::helpers::wait_for_ingester_status;
 
     pub(super) struct IngesterForTest {
         node_id: NodeId,
@@ -1259,7 +1209,8 @@ mod tests {
             .await
             .unwrap();
 
-            wait_for_ingester_status(&ingester, IngesterStatus::Ready, Duration::from_secs(1))
+            ingester
+                .wait_for_status(IngesterStatus::Ready, Duration::from_secs(1))
                 .await
                 .unwrap();
 
@@ -1590,6 +1541,25 @@ mod tests {
         };
         ingester.init_shards(init_shards_request).await.unwrap();
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![
+                ShardPKey {
+                    index_uid: Some(index_uid_0.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                },
+                ShardPKey {
+                    index_uid: Some(index_uid_1.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                },
+            ],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Force as i32,
@@ -1697,6 +1667,18 @@ mod tests {
         assert_eq!(response.successes.len(), 1);
         assert_eq!(response.failures.len(), 0);
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(0)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Force as i32,
@@ -1766,6 +1748,18 @@ mod tests {
         let response = ingester.init_shards(init_shards_request).await.unwrap();
         assert_eq!(response.successes.len(), 1);
         assert_eq!(response.failures.len(), 0);
+
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(0)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
 
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
@@ -1842,6 +1836,18 @@ mod tests {
         assert_eq!(response.successes.len(), 1);
         assert_eq!(response.failures.len(), 0);
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(0)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Force as i32,
@@ -1905,6 +1911,18 @@ mod tests {
         assert_eq!(response.successes.len(), 1);
         assert_eq!(response.failures.len(), 0);
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(0)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Force as i32,
@@ -1966,6 +1984,18 @@ mod tests {
         assert_eq!(response.successes.len(), 1);
         assert_eq!(response.failures.len(), 0);
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(0)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Force as i32,
@@ -2004,7 +2034,9 @@ mod tests {
         let mut state_guard = ingester.state.lock_fully("test").await.unwrap();
         let index_uid = IndexUid::for_test("test-index", 0);
         let source_id = SourceId::from("test-source");
-        let shard = IngesterShard::builder(index_uid.clone(), source_id, ShardId::from(1)).build();
+        let shard = IngesterShard::builder(index_uid.clone(), source_id, ShardId::from(1))
+            .advertisable()
+            .build();
         let queue_id = shard.queue_id();
         state_guard.shards.insert(queue_id.clone(), shard);
 
@@ -2066,6 +2098,7 @@ mod tests {
         // Insert a dangling shard, i.e. a shard without a corresponding queue.
         let shard = IngesterShard::builder(index_uid.clone(), source_id.clone(), ShardId::from(1))
             .with_doc_mapper(doc_mapper)
+            .advertisable()
             .build();
         state_guard.shards.insert(shard.queue_id(), shard);
         drop(state_guard);
@@ -2192,6 +2225,18 @@ mod tests {
 
         drop(state_guard);
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(1)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Auto as i32,
@@ -2270,6 +2315,18 @@ mod tests {
             .unwrap();
 
         drop(state_guard);
+
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(1)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
 
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
@@ -2353,6 +2410,25 @@ mod tests {
         };
         ingester.init_shards(init_shards_request).await.unwrap();
 
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![
+                ShardPKey {
+                    index_uid: Some(index_uid_0.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                },
+                ShardPKey {
+                    index_uid: Some(index_uid_1.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                },
+            ],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
         let persist_request = PersistRequest {
             ingester_id: ingester_ctx.node_id.to_string(),
             commit_type: CommitTypeV2::Force as i32,
@@ -2395,6 +2471,434 @@ mod tests {
         assert_eq!(source_shard_updates[1].open_shard_count, 1);
 
         assert!(routing_update.closed_shards.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ingester_advertise_shards() {
+        let (ingester_ctx, ingester) = IngesterForTest::default().build().await;
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id = SourceId::from("test-source");
+        let queue_id_01 = queue_id(&index_uid, &source_id, &ShardId::from(1));
+
+        let doc_mapping_uid = DocMappingUid::random();
+        let doc_mapping_json = format!(
+            r#"{{
+                "doc_mapping_uid": "{doc_mapping_uid}"
+            }}"#
+        );
+        let init_shards_request = InitShardsRequest {
+            subrequests: vec![InitShardSubrequest {
+                subrequest_id: 0,
+                shard: Some(Shard {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                    shard_state: ShardState::Open as i32,
+                    ingester_id: ingester_ctx.node_id.to_string(),
+                    doc_mapping_uid: Some(doc_mapping_uid),
+                    ..Default::default()
+                }),
+                doc_mapping_json,
+                validate_docs: true,
+            }],
+        };
+        ingester.init_shards(init_shards_request).await.unwrap();
+
+        let persist_request = PersistRequest {
+            ingester_id: ingester_ctx.node_id.to_string(),
+            commit_type: CommitTypeV2::Auto as i32,
+            subrequests: vec![PersistSubrequest {
+                subrequest_id: 0,
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+            }],
+        };
+        let persist_response = ingester.persist(persist_request.clone()).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 0);
+        assert_eq!(persist_response.failures.len(), 1);
+
+        let persist_failure = &persist_response.failures[0];
+        assert_eq!(persist_failure.subrequest_id, 0);
+        assert_eq!(
+            persist_failure.reason(),
+            PersistFailureReason::NoShardsAvailable
+        );
+
+        let state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let shard_01 = state_guard.shards.get(&queue_id_01).unwrap();
+        shard_01.assert_is_open();
+        shard_01.assert_replication_position(Position::Beginning);
+        assert!(!shard_01.is_advertisable);
+
+        state_guard
+            .mrecordlog
+            .assert_records_eq(&queue_id_01, .., &[]);
+        drop(state_guard);
+
+        let shard_pkey_01 = ShardPKey {
+            index_uid: Some(index_uid.clone()),
+            source_id: source_id.clone(),
+            shard_id: Some(ShardId::from(1)),
+        };
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![
+                shard_pkey_01.clone(),
+                ShardPKey {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(99)),
+                },
+            ],
+        };
+        let advertise_shards_response = ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+        assert_eq!(
+            advertise_shards_response.successes,
+            std::slice::from_ref(&shard_pkey_01)
+        );
+
+        let state_guard = ingester.state.lock_partially("test").await.unwrap();
+        assert_eq!(state_guard.shards.len(), 1);
+        assert!(
+            state_guard
+                .shards
+                .get(&queue_id_01)
+                .unwrap()
+                .is_advertisable
+        );
+        drop(state_guard);
+
+        let persist_response = ingester.persist(persist_request).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+        assert_eq!(persist_response.failures.len(), 0);
+
+        let persist_success = &persist_response.successes[0];
+        assert_eq!(persist_success.subrequest_id, 0);
+        assert_eq!(persist_success.index_uid(), &index_uid);
+        assert_eq!(persist_success.shard_id(), ShardId::from(1));
+        assert_eq!(
+            persist_success.replication_position_inclusive,
+            Some(Position::offset(0u64))
+        );
+
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![shard_pkey_01.clone()],
+        };
+        let advertise_shards_response = ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+        assert_eq!(advertise_shards_response.successes, [shard_pkey_01]);
+
+        let state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let shard_01 = state_guard.shards.get(&queue_id_01).unwrap();
+        assert!(shard_01.is_advertisable);
+        shard_01.assert_replication_position(Position::offset(0u64));
+
+        state_guard.mrecordlog.assert_records_eq(
+            &queue_id_01,
+            ..,
+            &[(0, [0, 0], r#"{"doc": "test-doc-010"}"#)],
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingester_persist_prefers_advertised_shards() {
+        let (ingester_ctx, ingester) = IngesterForTest::default().build().await;
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id = SourceId::from("test-source");
+        let queue_id_01 = queue_id(&index_uid, &source_id, &ShardId::from(1));
+        let queue_id_02 = queue_id(&index_uid, &source_id, &ShardId::from(2));
+
+        let doc_mapping_uid = DocMappingUid::random();
+        let doc_mapping_json = format!(
+            r#"{{
+                "doc_mapping_uid": "{doc_mapping_uid}"
+            }}"#
+        );
+        let init_shards_request = InitShardsRequest {
+            subrequests: vec![
+                InitShardSubrequest {
+                    subrequest_id: 0,
+                    shard: Some(Shard {
+                        index_uid: Some(index_uid.clone()),
+                        source_id: source_id.clone(),
+                        shard_id: Some(ShardId::from(1)),
+                        shard_state: ShardState::Open as i32,
+                        ingester_id: ingester_ctx.node_id.to_string(),
+                        doc_mapping_uid: Some(doc_mapping_uid),
+                        ..Default::default()
+                    }),
+                    doc_mapping_json: doc_mapping_json.clone(),
+                    validate_docs: true,
+                },
+                InitShardSubrequest {
+                    subrequest_id: 1,
+                    shard: Some(Shard {
+                        index_uid: Some(index_uid.clone()),
+                        source_id: source_id.clone(),
+                        shard_id: Some(ShardId::from(2)),
+                        shard_state: ShardState::Open as i32,
+                        ingester_id: ingester_ctx.node_id.to_string(),
+                        doc_mapping_uid: Some(doc_mapping_uid),
+                        ..Default::default()
+                    }),
+                    doc_mapping_json,
+                    validate_docs: true,
+                },
+            ],
+        };
+        ingester.init_shards(init_shards_request).await.unwrap();
+
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(1)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
+        let persist_request = PersistRequest {
+            ingester_id: ingester_ctx.node_id.to_string(),
+            commit_type: CommitTypeV2::Auto as i32,
+            subrequests: vec![PersistSubrequest {
+                subrequest_id: 0,
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+            }],
+        };
+        let persist_response = ingester.persist(persist_request.clone()).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+        assert_eq!(persist_response.failures.len(), 0);
+
+        let persist_success = &persist_response.successes[0];
+        assert_eq!(persist_success.shard_id(), ShardId::from(1));
+        assert_eq!(
+            persist_success.replication_position_inclusive,
+            Some(Position::offset(0u64))
+        );
+
+        let persist_response = ingester.persist(persist_request).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+        assert_eq!(persist_response.failures.len(), 0);
+
+        let persist_success = &persist_response.successes[0];
+        assert_eq!(persist_success.shard_id(), ShardId::from(1));
+        assert_eq!(
+            persist_success.replication_position_inclusive,
+            Some(Position::offset(1u64))
+        );
+
+        let state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let shard_01 = state_guard.shards.get(&queue_id_01).unwrap();
+        assert!(shard_01.is_advertisable);
+        shard_01.assert_replication_position(Position::offset(1u64));
+
+        let shard_02 = state_guard.shards.get(&queue_id_02).unwrap();
+        shard_02.assert_is_open();
+        assert!(!shard_02.is_advertisable);
+        shard_02.assert_replication_position(Position::Beginning);
+
+        state_guard
+            .mrecordlog
+            .assert_records_eq(&queue_id_02, .., &[]);
+    }
+
+    #[tokio::test]
+    async fn test_ingester_open_fetch_stream_advertises_shard() {
+        let (ingester_ctx, ingester) = IngesterForTest::default().build().await;
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id = SourceId::from("test-source");
+        let queue_id_01 = queue_id(&index_uid, &source_id, &ShardId::from(1));
+
+        let doc_mapping_uid = DocMappingUid::random();
+        let doc_mapping_json = format!(
+            r#"{{
+                "doc_mapping_uid": "{doc_mapping_uid}"
+            }}"#
+        );
+        let init_shards_request = InitShardsRequest {
+            subrequests: vec![InitShardSubrequest {
+                subrequest_id: 0,
+                shard: Some(Shard {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                    shard_state: ShardState::Open as i32,
+                    ingester_id: ingester_ctx.node_id.to_string(),
+                    doc_mapping_uid: Some(doc_mapping_uid),
+                    ..Default::default()
+                }),
+                doc_mapping_json,
+                validate_docs: true,
+            }],
+        };
+        ingester.init_shards(init_shards_request).await.unwrap();
+
+        let state_guard = ingester.state.lock_partially("test").await.unwrap();
+        assert!(
+            !state_guard
+                .shards
+                .get(&queue_id_01)
+                .unwrap()
+                .is_advertisable
+        );
+        drop(state_guard);
+
+        let open_fetch_stream_request = OpenFetchStreamRequest {
+            client_id: "test-client".to_string(),
+            index_uid: Some(index_uid.clone()),
+            source_id: source_id.clone(),
+            shard_id: Some(ShardId::from(1)),
+            from_position_exclusive: Some(Position::Beginning),
+        };
+        let _fetch_stream = ingester
+            .open_fetch_stream(open_fetch_stream_request)
+            .await
+            .unwrap();
+
+        let state_guard = ingester.state.lock_partially("test").await.unwrap();
+        assert!(
+            state_guard
+                .shards
+                .get(&queue_id_01)
+                .unwrap()
+                .is_advertisable
+        );
+        drop(state_guard);
+
+        let persist_request = PersistRequest {
+            ingester_id: ingester_ctx.node_id.to_string(),
+            commit_type: CommitTypeV2::Auto as i32,
+            subrequests: vec![PersistSubrequest {
+                subrequest_id: 0,
+                index_uid: Some(index_uid.clone()),
+                source_id,
+                doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+            }],
+        };
+        let persist_response = ingester.persist(persist_request).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+        assert_eq!(persist_response.failures.len(), 0);
+
+        let persist_success = &persist_response.successes[0];
+        assert_eq!(persist_success.shard_id(), ShardId::from(1));
+        assert_eq!(
+            persist_success.replication_position_inclusive,
+            Some(Position::offset(0u64))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingester_persist_resets_shards_on_memory_pressure() {
+        let num_advise_reset_shards_calls = Arc::new(AtomicUsize::new(0));
+        let num_advise_reset_shards_calls_clone = num_advise_reset_shards_calls.clone();
+
+        let mut mock_control_plane = MockControlPlaneService::new();
+        mock_control_plane
+            .expect_advise_reset_shards()
+            .times(2)
+            .returning(move |_| {
+                num_advise_reset_shards_calls_clone.fetch_add(1, Ordering::Relaxed);
+                Ok(AdviseResetShardsResponse::default())
+            });
+        let control_plane = ControlPlaneServiceClient::from_mock(mock_control_plane);
+
+        let memory_capacity = ByteSize::kb(10);
+        let disk_capacity = ByteSize::gb(1);
+        let (ingester_ctx, ingester) = IngesterForTest::default()
+            .with_control_plane(control_plane)
+            .with_memory_capacity(memory_capacity)
+            .with_disk_capacity(disk_capacity)
+            .build()
+            .await;
+
+        wait_until_predicate(
+            || async { num_advise_reset_shards_calls.load(Ordering::Relaxed) == 1 },
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("startup reset shards should complete");
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id = SourceId::from("test-source");
+
+        let doc_mapping_uid = DocMappingUid::random();
+        let doc_mapping_json = format!(
+            r#"{{
+                "doc_mapping_uid": "{doc_mapping_uid}"
+            }}"#
+        );
+        let init_shards_request = InitShardsRequest {
+            subrequests: vec![InitShardSubrequest {
+                subrequest_id: 0,
+                shard: Some(Shard {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                    shard_state: ShardState::Open as i32,
+                    ingester_id: ingester_ctx.node_id.to_string(),
+                    doc_mapping_uid: Some(doc_mapping_uid),
+                    ..Default::default()
+                }),
+                doc_mapping_json,
+                validate_docs: false,
+            }],
+        };
+        ingester.init_shards(init_shards_request).await.unwrap();
+
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(1)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
+        let large_doc: &'static str = format!(r#"{{"doc": "{}"}}"#, "x".repeat(9_400)).leak();
+        let persist_request = PersistRequest {
+            ingester_id: ingester_ctx.node_id.to_string(),
+            commit_type: CommitTypeV2::Auto as i32,
+            subrequests: vec![PersistSubrequest {
+                subrequest_id: 0,
+                index_uid: Some(index_uid.clone()),
+                source_id,
+                doc_batch: Some(DocBatchV2::for_test([large_doc])),
+            }],
+        };
+        let persist_response = ingester.persist(persist_request).await.unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+        assert_eq!(persist_response.failures.len(), 0);
+
+        let state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let wal_usage = state_guard.mrecordlog.resource_usage();
+        assert!(wal_usage.memory_used_bytes as u64 >= memory_capacity.as_u64() * 90 / 100);
+        assert!((wal_usage.disk_used_bytes as u64) < disk_capacity.as_u64() * 90 / 100);
+        drop(state_guard);
+
+        wait_until_predicate(
+            || async { num_advise_reset_shards_calls.load(Ordering::Relaxed) == 2 },
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("persist should trigger a reset shards request under memory pressure");
     }
 
     #[tokio::test]
@@ -2778,7 +3282,7 @@ mod tests {
                         source_id: "test-source".to_string(),
                         shard_ids: vec![ShardId::from(1)],
                     }],
-                    shards_to_truncate: vec![ShardIdPositions {
+                    shards_to_keep: vec![ShardIdPositions {
                         index_uid: Some(IndexUid::for_test("test-index", 0)),
                         source_id: "test-source".to_string(),
                         shard_positions: vec![ShardIdPosition {
@@ -2786,12 +3290,13 @@ mod tests {
                             publish_position_inclusive: Some(Position::offset(1u64)),
                         }],
                     }],
+                    reconcile_shards_to_force_delete: Vec::new(),
                 };
                 Ok(response)
             });
         let control_plane = ControlPlaneServiceClient::from_mock(mock_control_plane);
 
-        let (_ingester_ctx, mut ingester) = IngesterForTest::default()
+        let (_ingester_ctx, ingester) = IngesterForTest::default()
             .with_control_plane(control_plane)
             .build()
             .await;
@@ -2863,7 +3368,18 @@ mod tests {
 
         drop(state_guard);
 
-        ingester.reset_shards().await;
+        ingester.reconcile_shards_notify.notify_one();
+
+        wait_until_predicate(
+            || async {
+                let state_guard = ingester.state.lock_partially("test").await.unwrap();
+                state_guard.shards.len() == 1
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
 
         let state_guard = ingester.state.lock_partially("test").await.unwrap();
         assert_eq!(state_guard.shards.len(), 1);
@@ -2948,6 +3464,7 @@ mod tests {
                 source_id,
                 shard_ids: vec![ShardId::from(17u64)],
             }],
+            api_version: 0,
         };
         ingester.retain_shards(retain_shards_request).await.unwrap();
 
@@ -2956,6 +3473,48 @@ mod tests {
             assert_eq!(state_guard.shards.len(), 1);
             assert!(state_guard.shards.contains_key(&queue_id_17));
         }
+    }
+
+    #[tokio::test]
+    async fn test_ingester_retain_shards_v2() {
+        let num_advise_reset_shards_calls = Arc::new(AtomicUsize::new(0));
+        let num_advise_reset_shards_calls_clone = num_advise_reset_shards_calls.clone();
+
+        let mut mock_control_plane = MockControlPlaneService::new();
+        mock_control_plane
+            .expect_advise_reset_shards()
+            .returning(move |_| {
+                num_advise_reset_shards_calls_clone.fetch_add(1, Ordering::Relaxed);
+                Ok(AdviseResetShardsResponse::default())
+            });
+        let control_plane = ControlPlaneServiceClient::from_mock(mock_control_plane);
+
+        let (_ingester_ctx, ingester) = IngesterForTest::default()
+            .with_control_plane(control_plane)
+            .build()
+            .await;
+
+        wait_until_predicate(
+            || async { num_advise_reset_shards_calls.load(Ordering::Relaxed) == 1 },
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        let retain_shards_request = RetainShardsRequest {
+            retain_shards_for_sources: Vec::new(),
+            api_version: RETAIN_SHARDS_V2,
+        };
+        ingester.retain_shards(retain_shards_request).await.unwrap();
+
+        wait_until_predicate(
+            || async { num_advise_reset_shards_calls.load(Ordering::Relaxed) == 2 },
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -3041,6 +3600,7 @@ mod tests {
         let state_guard = ingester.state.lock_partially("test").await.unwrap();
         let shard = state_guard.shards.get(&queue_id).unwrap();
         shard.assert_is_closed();
+        drop(state_guard);
 
         let fetch_response = timeout(Duration::from_millis(100), fetch_stream.next())
             .await
@@ -3053,33 +3613,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ingester_open_observation_stream() {
-        let (ingester_ctx, ingester) = IngesterForTest::default().build().await;
-        assert_eq!(ingester.status(), IngesterStatus::Ready);
+    async fn test_ingester_wait_for_status() {
+        let (_ingester_ctx, ingester) = IngesterForTest::default().build().await;
 
-        let mut observation_stream = ingester
-            .open_observation_stream(OpenObservationStreamRequest {})
+        ingester
+            .wait_for_status(IngesterStatus::Ready, Duration::from_millis(50))
             .await
             .unwrap();
-        let observation = observation_stream.next().await.unwrap().unwrap();
-        assert_eq!(observation.node_id, ingester_ctx.node_id);
-        assert_eq!(observation.status(), IngesterStatus::Ready);
 
-        let mut state_guard = ingester.state.lock_fully("test").await.unwrap();
-        state_guard
-            .set_status(IngesterStatus::Decommissioning)
-            .await;
-        drop(state_guard);
-        assert_eq!(ingester.status(), IngesterStatus::Decommissioning);
+        let error = ingester
+            .wait_for_status(IngesterStatus::Decommissioning, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
 
-        let observation = observation_stream.next().await.unwrap().unwrap();
-        assert_eq!(observation.node_id, ingester_ctx.node_id);
-        assert_eq!(observation.status(), IngesterStatus::Decommissioning);
-
-        drop(ingester);
-
-        let observation_opt = observation_stream.next().await;
-        assert!(observation_opt.is_none());
+        let ingester_clone = ingester.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut state_guard = ingester_clone.state.lock_fully("test").await.unwrap();
+            state_guard
+                .set_status(IngesterStatus::Decommissioning)
+                .await;
+        });
+        ingester
+            .wait_for_status(IngesterStatus::Decommissioning, Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3098,24 +3657,13 @@ mod tests {
         state_guard.shards.insert(queue_id.clone(), shard);
         drop(state_guard);
 
-        let mut observation_stream = ingester
-            .open_observation_stream(OpenObservationStreamRequest {})
+        ingester.decommission(DecommissionRequest {}).await.unwrap();
+        assert_eq!(ingester.status(), IngesterStatus::Retiring);
+
+        ingester
+            .wait_for_status(IngesterStatus::Decommissioning, Duration::from_secs(1))
             .await
             .unwrap();
-
-        ingester.decommission(DecommissionRequest {}).await.unwrap();
-
-        let next_observation = observation_stream.next().await.unwrap().unwrap();
-        let next_status = next_observation.status();
-        assert_eq!(next_status, IngesterStatus::Retiring);
-
-        wait_for_ingester_status(
-            &ingester,
-            IngesterStatus::Decommissioning,
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap();
 
         let state_guard = ingester.state.lock_fully("test").await.unwrap();
         let shard = state_guard.shards.get(&queue_id).unwrap();
@@ -3605,5 +4153,27 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn test_ingester_wait_for_decommission() {
+        let (_ingester_ctx, ingester) = IngesterForTest::default().build().await;
+
+        let error = ingester
+            .wait_for_decommission(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to decommission ingester")
+        );
+
+        ingester.decommission(DecommissionRequest {}).await.unwrap();
+        ingester
+            .wait_for_decommission(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(ingester.status(), IngesterStatus::Decommissioned);
     }
 }

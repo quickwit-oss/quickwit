@@ -58,6 +58,10 @@ fn default_cluster_id() -> ConfigValue<String, QW_CLUSTER_ID> {
     ConfigValue::with_default(DEFAULT_CLUSTER_ID.to_string())
 }
 
+fn default_extra_cluster_ids() -> ConfigValue<List, QW_EXTRA_CLUSTER_IDS> {
+    ConfigValue::with_default(List::default())
+}
+
 fn default_node_id() -> ConfigValue<String, QW_NODE_ID> {
     let node_id = match get_short_hostname() {
         Ok(short_hostname) => short_hostname,
@@ -183,6 +187,8 @@ impl From<VersionedNodeConfig> for NodeConfigBuilder {
 struct NodeConfigBuilder {
     #[serde(default = "default_cluster_id")]
     cluster_id: ConfigValue<String, QW_CLUSTER_ID>,
+    #[serde(default = "default_extra_cluster_ids")]
+    extra_cluster_ids: ConfigValue<List, QW_EXTRA_CLUSTER_IDS>,
     #[serde(default = "default_node_id")]
     node_id: ConfigValue<String, QW_NODE_ID>,
     #[serde(default = "default_availability_zone")]
@@ -352,6 +358,7 @@ impl NodeConfigBuilder {
             .resolve_optional(env_vars)?
             .unwrap_or_else(|| default_index_root_uri(&data_dir_uri));
 
+        self.metastore_configs.validate()?;
         self.storage_configs.validate()?;
         self.storage_configs.apply_flavors();
         self.ingest_api_config.validate()?;
@@ -374,6 +381,7 @@ impl NodeConfigBuilder {
 
         let node_config = NodeConfig {
             cluster_id: self.cluster_id.resolve(env_vars)?,
+            extra_cluster_ids: self.extra_cluster_ids.resolve(env_vars)?.0,
             node_id,
             availability_zone,
             enabled_services: resolved_enabled_services,
@@ -409,6 +417,9 @@ impl NodeConfigBuilder {
 
 fn validate(node_config: &NodeConfig) -> anyhow::Result<()> {
     validate_identifier("cluster", &node_config.cluster_id)?;
+    for cluster_id in &node_config.extra_cluster_ids {
+        validate_identifier("extra cluster", cluster_id)?;
+    }
     validate_node_id(&node_config.node_id)?;
 
     if node_config.cluster_id == DEFAULT_CLUSTER_ID {
@@ -518,6 +529,7 @@ impl Default for NodeConfigBuilder {
     fn default() -> Self {
         Self {
             cluster_id: default_cluster_id(),
+            extra_cluster_ids: default_extra_cluster_ids(),
             node_id: default_node_id(),
             availability_zone: ConfigValue::none(),
             enabled_services: default_enabled_services(),
@@ -671,6 +683,7 @@ pub fn node_config_for_tests_from_ports(
     };
     NodeConfig {
         cluster_id: default_cluster_id().unwrap(),
+        extra_cluster_ids: Vec::new(),
         node_id,
         availability_zone,
         enabled_services,
@@ -878,7 +891,6 @@ mod tests {
                 cpu_capacity: IndexerConfig::default_cpu_capacity(),
                 enable_cooperative_indexing: false,
                 max_merge_write_throughput: Some(ByteSize::mb(100)),
-                parquet_merge_use_streaming_engine: true,
             }
         );
         assert_eq!(
@@ -893,14 +905,16 @@ mod tests {
             SearcherConfig {
                 aggregation_memory_limit: ByteSize::gb(1),
                 aggregation_bucket_limit: 500_000,
-                fast_field_cache: CacheConfig::default_with_capacity(ByteSize::gb(10)),
-                split_footer_cache: CacheConfig::default_with_capacity(ByteSize::gb(1)),
-                partial_request_cache: CacheConfig::default_with_capacity(ByteSize::mb(64)),
-                predicate_cache: CacheConfig::default_with_capacity(ByteSize::mb(256)),
+                legacy_fast_field_cache: Some(ByteSize::gb(10).into()),
+                legacy_split_footer_cache: Some(ByteSize::gb(1).into()),
+                partial_request_cache: CacheConfig::default_with_memory_capacity(ByteSize::mb(64)),
+                predicate_cache: CacheConfig::default_with_memory_capacity(ByteSize::mb(256)),
                 max_num_concurrent_split_searches: 150,
                 max_splits_per_search: None,
                 _max_num_concurrent_split_streams: Some(serde::de::IgnoredAny),
                 split_cache: None,
+                storage_cache: None,
+                storage_cache_directory: None,
                 request_timeout_secs: NonZeroU64::new(30).unwrap(),
                 leaf_request_timeout_secs: NonZeroU64::new(30).unwrap(),
                 storage_timeout_policy: Some(crate::StorageTimeoutPolicy {
@@ -911,6 +925,7 @@ mod tests {
                 use_metastore_read_replica: true,
                 warmup_memory_budget: ByteSize::gb(100),
                 warmup_single_split_initial_allocation: ByteSize::mb(300),
+                warmup_single_split_max_allocation: None,
                 lambda: Some(LambdaConfig {
                     function_name: "quickwit-lambda-leaf-search".to_string(),
                     max_splits_per_invocation: NonZeroUsize::new(10).unwrap(),
@@ -1079,6 +1094,10 @@ mod tests {
         let config_yaml = "version: 0.8";
         let mut env_vars = HashMap::new();
         env_vars.insert("QW_CLUSTER_ID".to_string(), "test-cluster".to_string());
+        env_vars.insert(
+            "QW_EXTRA_CLUSTER_IDS".to_string(),
+            "test-cluster,renamed-cluster".to_string(),
+        );
         env_vars.insert("QW_NODE_ID".to_string(), "test-node".to_string());
         env_vars.insert(
             "QW_ENABLED_SERVICES".to_string(),
@@ -1113,6 +1132,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(config.cluster_id, "test-cluster");
+        assert_eq!(
+            config.extra_cluster_ids,
+            vec!["test-cluster".to_string(), "renamed-cluster".to_string()]
+        );
         assert_eq!(config.node_id, "test-node");
         assert_eq!(config.enabled_services.len(), 2);
         assert_eq!(
@@ -1168,6 +1191,49 @@ mod tests {
             "postgresql://test-user:test-password@test-host:4321/test-db"
         );
         assert_eq!(config.default_index_root_uri, "s3://quickwit-indexes/prod");
+    }
+
+    #[tokio::test]
+    async fn test_extra_cluster_ids_yaml_and_env_override() {
+        let config_yaml = b"version: 0.8\nextra_cluster_ids: [old-cluster]";
+        let config =
+            load_node_config_with_env(ConfigFormat::Yaml, config_yaml, &HashMap::new(), None)
+                .await
+                .unwrap();
+        assert_eq!(config.extra_cluster_ids, ["old-cluster"]);
+
+        let env_vars = HashMap::from([(
+            "QW_EXTRA_CLUSTER_IDS".to_string(),
+            "new-cluster,another-cluster".to_string(),
+        )]);
+        let config = load_node_config_with_env(ConfigFormat::Yaml, config_yaml, &env_vars, None)
+            .await
+            .unwrap();
+        assert_eq!(config.extra_cluster_ids, ["new-cluster", "another-cluster"]);
+
+        let config =
+            load_node_config_with_env(ConfigFormat::Yaml, b"version: 0.8", &HashMap::new(), None)
+                .await
+                .unwrap();
+        assert!(config.extra_cluster_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_extra_cluster_ids_rejects_invalid_cluster_id() {
+        let mut env_vars = HashMap::new();
+        env_vars.insert("QW_CLUSTER_ID".to_string(), "current-cluster".to_string());
+        env_vars.insert(
+            "QW_EXTRA_CLUSTER_IDS".to_string(),
+            "valid-cluster,invalid cluster".to_string(),
+        );
+
+        let error = load_node_config_with_env(ConfigFormat::Yaml, b"version: 0.8", &env_vars, None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("extra cluster ID `invalid cluster` is invalid"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -1267,6 +1333,55 @@ mod tests {
         load_node_config_with_env(ConfigFormat::Toml, file_content.as_bytes(), &env_vars, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_node_config_rejects_min_connections_greater_than_max_connections() {
+        let config_yaml = r#"
+            version: 0.8
+            metastore:
+              postgres:
+                min_connections: 11
+                max_connections: 10
+        "#;
+        let error = load_node_config_with_env(
+            ConfigFormat::Yaml,
+            config_yaml.as_bytes(),
+            &Default::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`min_connections` must be less than or equal to `max_connections`"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_node_config_rejects_invalid_acquire_connection_timeout() {
+        let config_yaml = r#"
+            version: 0.8
+            metastore:
+              postgres:
+                acquire_connection_timeout: invalid
+        "#;
+        let error = load_node_config_with_env(
+            ConfigFormat::Yaml,
+            config_yaml.as_bytes(),
+            &Default::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse `acquire_connection_timeout` value `invalid`"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[tokio::test]

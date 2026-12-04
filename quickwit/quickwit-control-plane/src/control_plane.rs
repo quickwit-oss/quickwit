@@ -195,7 +195,8 @@ impl Actor for ControlPlane {
 
         let _rebuild_plan_waiter = self.rebuild_plan_debounced(ctx);
 
-        self.ingest_controller.sync_with_all_ingesters(&self.model);
+        self.ingest_controller
+            .request_reconcile_with_all_ingesters(&self.model);
 
         ctx.schedule_self_msg(CONTROL_PLAN_LOOP_INTERVAL, ControlPlaneLoop);
 
@@ -669,7 +670,7 @@ impl Handler<DeleteIndexRequest> for ControlPlane {
         self.model.delete_index(&index_uid);
 
         self.ingest_controller
-            .sync_with_ingesters(&ingester_needing_resync, &self.model);
+            .request_reconcile_with_ingesters(&ingester_needing_resync, &self.model);
 
         // TODO: Refine the event. Notify index will have the effect to reload the entire state from
         // the metastore. We should update the state of the control plane.
@@ -842,7 +843,7 @@ impl Handler<DeleteSourceRequest> for ControlPlane {
             };
 
         self.ingest_controller
-            .sync_with_ingesters(&ingesters_needing_resync, &self.model);
+            .request_reconcile_with_ingesters(&ingesters_needing_resync, &self.model);
 
         self.model.delete_source(&source_uid);
         let _rebuild_plan_waiter = self.rebuild_plan_debounced(ctx);
@@ -1075,8 +1076,8 @@ mod tests {
         MockIndexingService,
     };
     use quickwit_proto::ingest::ingester::{
-        CloseShardsResponse, IngesterServiceClient, IngesterStatus, InitShardSuccess,
-        InitShardsResponse, MockIngesterService, RetainShardsResponse,
+        AdvertiseShardsResponse, CloseShardsResponse, IngesterServiceClient, IngesterStatus,
+        InitShardSuccess, InitShardsResponse, MockIngesterService, RetainShardsResponse,
     };
     use quickwit_proto::ingest::{Shard, ShardPKey, ShardState};
     use quickwit_proto::metastore::{
@@ -1775,6 +1776,15 @@ mod tests {
                     failures: Vec::new(),
                 })
             });
+        mock_ready_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            });
 
         let ingester_pool = IngesterPool::default();
         ingester_pool.insert(
@@ -2265,6 +2275,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_control_plane_survives_local_shards_update_for_deleted_index() {
+        quickwit_common::setup_logging_for_tests();
+        // Real time on purpose: accelerated time would let the supervisor respawn the actor and
+        // hide the panic.
+        let universe = Universe::default();
+        let node_id = NodeId::from_str("test-control-plane");
+        let indexer_pool = IndexerPool::default();
+        let ingester_pool = IngesterPool::default();
+
+        let mut index = IndexMetadata::for_test("test-index-0", "ram:///test-index-0");
+        let mut source = SourceConfig::ingest_v2();
+        source.enabled = true;
+        index.add_source(source).unwrap();
+        let index_uid = index.index_uid.clone();
+
+        let mut mock_metastore = MockMetastoreService::new();
+        let index_clone = index.clone();
+        mock_metastore
+            .expect_list_indexes_metadata()
+            .returning(move |_| {
+                Ok(ListIndexesMetadataResponse::for_test(vec![
+                    index_clone.clone(),
+                ]))
+            });
+        mock_metastore.expect_list_shards().returning(|_| {
+            Ok(ListShardsResponse {
+                subresponses: Vec::new(),
+            })
+        });
+        let index_uid_clone = index_uid.clone();
+        mock_metastore.expect_delete_index().times(1).returning(
+            move |delete_index_request: DeleteIndexRequest| {
+                assert_eq!(delete_index_request.index_uid(), &index_uid_clone);
+                Ok(EmptyResponse {})
+            },
+        );
+
+        let cluster_config = ClusterConfig::for_test();
+        let (control_plane_mailbox, _control_plane_handle, _readiness_rx) = ControlPlane::spawn(
+            &universe,
+            cluster_config,
+            node_id,
+            indexer_pool,
+            ingester_pool,
+            MetastoreServiceClient::from_mock(mock_metastore),
+        );
+        control_plane_mailbox
+            .ask(DeleteIndexRequest {
+                index_uid: Some(index_uid.clone()),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let local_shards_update = LocalShardsUpdate {
+            ingester_id: NodeId::from_str("test-ingester"),
+            source_uid: SourceUid {
+                index_uid,
+                source_id: INGEST_V2_SOURCE_ID.to_string(),
+            },
+            shard_infos: BTreeSet::new(),
+        };
+        control_plane_mailbox
+            .ask(local_shards_update)
+            .await
+            .unwrap()
+            .unwrap();
+
+        universe.assert_quit().await;
+    }
+
+    #[tokio::test]
     async fn test_delete_source() {
         quickwit_common::setup_logging_for_tests();
         let universe = Universe::default();
@@ -2563,6 +2645,21 @@ mod tests {
             };
             Ok(response)
         });
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+
+                let shard_pkey = &request.shard_pkeys[0];
+                assert_eq!(shard_pkey.index_uid(), &("test-index", 0));
+                assert_eq!(shard_pkey.source_id, INGEST_V2_SOURCE_ID);
+                assert_eq!(shard_pkey.shard_id(), ShardId::from(0u64));
+
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            });
         let ingester =
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
         ingester_pool.insert(ingester_id, ingester);
@@ -2717,6 +2814,21 @@ mod tests {
             };
             Ok(response)
         });
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+
+                let shard_pkey = &request.shard_pkeys[0];
+                assert_eq!(shard_pkey.index_uid(), &("test-index", 0));
+                assert_eq!(shard_pkey.source_id, INGEST_V2_SOURCE_ID);
+                assert_eq!(shard_pkey.shard_id(), ShardId::from(0u64));
+
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            });
         let ingester =
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
         ingester_pool.insert(ingester_id, ingester);

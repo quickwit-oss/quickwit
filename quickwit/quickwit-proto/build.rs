@@ -223,6 +223,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path("src/codegen/quickwit/search_descriptor.bin")
         .protoc_arg("--experimental_allow_proto3_optional")
         .field_attribute("SearchRequest.priority", "#[serde(default)]")
+        .field_attribute("SearchRequest.query_source", "#[serde(default)]")
+        .field_attribute("SearchRequest.calculated_fields", "#[serde(default)]")
+        .field_attribute("SplitIdAndFooterOffsets.is_mature", "#[serde(default)]")
         // Box the large `LeafSearchResponse` variant so the oneof stays small
         // (the `Error` variant only carries a `String`).
         .boxed("LambdaSingleSplitResult.outcome.response");
@@ -259,19 +262,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::path::PathBuf::from("protos/third-party/jaeger"),
                 std::path::PathBuf::from("protos/third-party"),
             ],
-        )?;
-
-    // Event Store sort schema proto.
-    let sortschema_prost_config = prost_build::Config::default();
-    tonic_prost_build::configure()
-        .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
-        .out_dir("src/codegen/sortschema")
-        .compile_with_config(
-            sortschema_prost_config,
-            &[std::path::PathBuf::from(
-                "protos/event_store_sortschema/event_store_sortschema.proto",
-            )],
-            &[std::path::PathBuf::from("protos/event_store_sortschema")],
         )?;
 
     // OTEL proto
