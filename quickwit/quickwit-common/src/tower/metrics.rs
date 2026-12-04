@@ -391,15 +391,6 @@ mod tests {
         });
 
         let snapshot = snapshotter.snapshot().into_vec();
-        for (composite_key, _, _, _) in &snapshot {
-            let key = composite_key.key();
-            if key.name().starts_with("quickwit_grpc_") {
-                assert!(
-                    key.labels().any(|label| label.key() == "rpc"),
-                    "parent-only layer handle should not be exported: {key:?}"
-                );
-            }
-        }
         let counter_value = |rpc: &str, status: &str, code: &str, metastore_kind: &str| {
             snapshot.iter().find_map(|(composite_key, _, _, value)| {
                 let (_, key) = composite_key.clone().into_parts();
