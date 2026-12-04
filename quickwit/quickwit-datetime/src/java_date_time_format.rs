@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use time::error::{Format, TryFromParsed};
 use time::format_description::modifier::{
     CalendarYearFullExtendedRange, Day, Hour24, IsoYearFullExtendedRange, Minute, MonthNumerical,
-    Padding, Second, Subsecond, SubsecondDigits, WeekNumberIso, WeekdayMonday,
+    OffsetHour, Padding, Second, Subsecond, SubsecondDigits, WeekNumberIso, WeekdayMonday,
 };
 use time::format_description::{Component, OwnedFormatItem};
 use time::parsing::Parsed;
@@ -83,7 +83,9 @@ fn build_zone_offset(_: &str) -> Option<OwnedFormatItem> {
 
     // Offset in '+/-HH:MM' format
     let offset_with_delimiter_items: Box<[OwnedFormatItem]> = vec![
-        OwnedFormatItem::Component(Component::OffsetHour(Default::default())),
+        OwnedFormatItem::Component(Component::OffsetHour(
+            OffsetHour::default().with_sign_is_mandatory(true),
+        )),
         OwnedFormatItem::StringLiteral(Box::from(":")),
         OwnedFormatItem::Component(Component::OffsetMinute(Default::default())),
     ]
@@ -92,7 +94,9 @@ fn build_zone_offset(_: &str) -> Option<OwnedFormatItem> {
 
     // Offset in '+/-HHMM' format
     let offset_items: Box<[OwnedFormatItem]> = vec![
-        OwnedFormatItem::Component(Component::OffsetHour(Default::default())),
+        OwnedFormatItem::Component(Component::OffsetHour(
+            OffsetHour::default().with_sign_is_mandatory(true),
+        )),
         OwnedFormatItem::Component(Component::OffsetMinute(Default::default())),
     ]
     .into_boxed_slice();
@@ -270,15 +274,15 @@ fn resolve_java_datetime_format_alias(java_datetime_format: &str) -> &str {
             let mut m = HashMap::new();
             m.insert(
                 "date_optional_time",
-                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS][Z]]]]]]",
+                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS]]][Z]]]]",
             );
             m.insert(
                 "strict_date_optional_time",
-                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS][Z]]]]]]",
+                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS]]][Z]]]]",
             );
             m.insert(
                 "strict_date_optional_time_nanos",
-                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSSSSS][Z]]]]]]",
+                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSSSSS]]][Z]]]]",
             );
             m.insert("basic_date", "yyyyMMdd");
 
@@ -588,6 +592,11 @@ mod tests {
             "2021-01-21T03:01:22.312+01:00",
             datetime!(2021-01-21 03:01:22.312 +1),
         );
+        test_parse_java_datetime_aux(
+            "date_optional_time",
+            "2021-01-21T03:01+01:00",
+            datetime!(2021-01-21 03:01 +1),
+        );
     }
 
     #[test]
@@ -709,7 +718,8 @@ mod tests {
             "2019-03-23T21:35:46.123+00:00",
             "2019-03-23T21:36:46.123+03:00",
             "2019-03-23T21:37:46.123+0300",
-            "2019-03-23T21:38:46+00:00",
+            "2019-03-23T21:38:46+03:00",
+            "2019-03-23T21:39+03:00",
         ];
         let expected = [
             datetime!(2019-01-01 00:00:00 UTC),
@@ -721,7 +731,8 @@ mod tests {
             datetime!(2019-03-23 21:35:46.123 UTC),
             datetime!(2019-03-23 21:36:46.123 +03:00:00),
             datetime!(2019-03-23 21:37:46.123 +03:00:00),
-            datetime!(2019-03-23 21:38:46 UTC),
+            datetime!(2019-03-23 21:38:46 +03:00:00),
+            datetime!(2019-03-23 21:39 +03:00:00),
         ];
         for (date_str, &expected_dt) in dates.iter().zip(expected.iter()) {
             let parsed_dt = parser
@@ -729,6 +740,9 @@ mod tests {
                 .unwrap_or_else(|error| panic!("failed to parse {date_str}: {error}"));
             assert_eq!(parsed_dt, expected_dt);
         }
+        parser
+            .parse_date_time("2019-03-23T21:38:460300")
+            .unwrap_err();
     }
 
     #[test]
@@ -743,7 +757,7 @@ mod tests {
             "2019-03-23T21:35:46.123456789+00:00",
             "2019-03-23T21:36:46.123456789+03:00",
             "2019-03-23T21:37:46.123456789+0300",
-            "2019-03-23T21:38:46+00:00",
+            "2019-03-23T21:38:46+03:00",
         ];
         let expected = [
             datetime!(2019-01-01 00:00:00 UTC),
@@ -753,7 +767,7 @@ mod tests {
             datetime!(2019-03-23 21:35:46.123456789 UTC),
             datetime!(2019-03-23 21:36:46.123456789 +03:00:00),
             datetime!(2019-03-23 21:37:46.123456789 +03:00:00),
-            datetime!(2019-03-23 21:38:46 UTC),
+            datetime!(2019-03-23 21:38:46 +03:00:00),
         ];
         for (date_str, &expected_dt) in dates.iter().zip(expected.iter()) {
             let parsed_dt = parser
