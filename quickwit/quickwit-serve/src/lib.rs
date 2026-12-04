@@ -116,8 +116,8 @@ use quickwit_proto::metastore::{
 use quickwit_proto::search::ReportSplitsRequest;
 use quickwit_proto::types::NodeId;
 use quickwit_search::{
-    SearchJobPlacer, SearchService, SearchServiceClient, SearcherContext, SearcherNode,
-    SearcherPool, create_search_client_from_channel, start_searcher_service,
+    DisabledSearchService, SearchJobPlacer, SearchService, SearchServiceClient, SearcherContext,
+    SearcherNode, SearcherPool, create_search_client_from_channel, start_searcher_service,
 };
 use quickwit_storage::{SearchSplitCache, StorageResolver};
 pub use quickwit_telemetry_exporters::{EnvFilterReloadFn, do_nothing_env_filter_reload_fn};
@@ -199,9 +199,7 @@ struct QuickwitServices {
     pub otlp_logs_service_opt: Option<OtlpGrpcLogsService>,
 
     pub otlp_traces_service_opt: Option<OtlpGrpcTracesService>,
-    /// We do have a search service even on nodes that are not running `search`.
-    /// It is only used to serve the rest API calls and will only execute
-    /// the root requests.
+    /// Uses [`DisabledSearchService`] when `QuickwitService::Searcher` is disabled on this node.
     pub search_service: Arc<dyn SearchService>,
 
     pub env_filter_reload_fn: EnvFilterReloadFn,
@@ -728,22 +726,28 @@ pub async fn serve_quickwit(
         }
     }
 
-    let search_split_cache_opt: Option<Arc<SearchSplitCache>> =
-        if let Some(split_cache_limits) = node_config.searcher_config.split_cache {
-            let search_split_cache = SearchSplitCache::with_root_path(
-                node_config.data_dir_path.join("searcher-split-cache"),
-                storage_resolver.clone(),
-                split_cache_limits,
-            )
-            .context("failed to load searcher split cache")?;
-            Some(search_split_cache)
-        } else {
-            None
-        };
+    let searcher_pool = SearcherPool::default();
+    let search_job_placer = SearchJobPlacer::new(searcher_pool.clone());
 
-    // Initialize Lambda invoker if enabled and searcher service is running
-    let mut searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
-        if let Some(lambda_config) = &node_config.searcher_config.lambda {
+    let search_service: Arc<dyn SearchService> = if node_config
+        .is_service_enabled(QuickwitService::Searcher)
+    {
+        let search_split_cache_opt: Option<Arc<SearchSplitCache>> =
+            if let Some(split_cache_limits) = node_config.searcher_config.split_cache {
+                let search_split_cache = SearchSplitCache::with_root_path(
+                    node_config.data_dir_path.join("searcher-split-cache"),
+                    storage_resolver.clone(),
+                    split_cache_limits,
+                )
+                .context("failed to load searcher split cache")?;
+                Some(search_split_cache)
+            } else {
+                None
+            };
+
+        // Initialize Lambda invoker if enabled and searcher service is running
+        let mut searcher_context = if let Some(lambda_config) = &node_config.searcher_config.lambda
+        {
             #[cfg(feature = "lambda")]
             {
                 info!("initializing AWS Lambda invoker for search");
@@ -766,52 +770,51 @@ pub async fn serve_quickwit(
                 node_config.searcher_config.clone(),
                 search_split_cache_opt,
             )
-        }
-    } else {
-        SearcherContext::new_without_invoker(
-            node_config.searcher_config.clone(),
-            search_split_cache_opt,
-        )
-    };
+        };
 
-    if node_config.is_service_enabled(QuickwitService::Searcher) {
         searcher_context
             .initialize_storage_caches(&storage_resolver)
             .await
             .context("failed to open searcher storage caches")?;
-    }
 
-    let searcher_context = Arc::new(searcher_context);
+        let read_replica_metastore_client_opt = local_metastore_server
+            .resolve_read_only_client(&cluster, &node_config)
+            .await?;
 
-    let read_replica_metastore_client_opt = local_metastore_server
-        .resolve_read_only_client(&cluster, &node_config)
-        .await?;
+        // Search uses the read replica when configured, and the primary otherwise.
+        let search_metastore_kind = if read_replica_metastore_client_opt.is_some() {
+            "read_replica"
+        } else {
+            "primary"
+        };
+        let search_metastore_client = read_replica_metastore_client_opt
+            .clone()
+            .unwrap_or_else(|| primary_metastore_through_control_plane.clone());
+        info!(
+            metastore_kind = search_metastore_kind,
+            "configured search metastore client"
+        );
 
-    // Search uses the read replica when configured, and the primary otherwise.
-    let search_metastore_kind = if read_replica_metastore_client_opt.is_some() {
-        "read_replica"
-    } else {
-        "primary"
-    };
-    let search_metastore_client = read_replica_metastore_client_opt
-        .clone()
-        .unwrap_or_else(|| primary_metastore_through_control_plane.clone());
-    info!(
-        metastore_kind = search_metastore_kind,
-        "configured search metastore client"
-    );
-
-    let (search_job_placer, search_service) = setup_searcher(
-        &node_config,
-        cluster.change_stream(),
         // search remains available without a control plane because not all
         // metastore RPCs are proxied
-        search_metastore_client.clone(),
-        storage_resolver.clone(),
-        searcher_context,
-    )
-    .await
-    .context("failed to start searcher service")?;
+        start_searcher_service(
+            search_metastore_client,
+            storage_resolver.clone(),
+            search_job_placer.clone(),
+            Arc::new(searcher_context),
+        )
+        .await
+        .context("failed to start searcher service")?
+    } else {
+        Arc::new(DisabledSearchService)
+    };
+
+    setup_searcher_pool(
+        &node_config,
+        cluster.change_stream(),
+        searcher_pool,
+        search_service.clone(),
+    );
 
     // The control plane listens for local shards updates to learn about each shard's ingestion
     // throughput. Ingesters (routers) do so to update their shard table.
@@ -1319,28 +1322,16 @@ fn build_ingester_service(
         )
 }
 
-async fn setup_searcher(
+fn setup_searcher_pool(
     node_config: &NodeConfig,
     cluster_change_stream: ClusterChangeStream,
-    metastore: MetastoreServiceClient,
-    storage_resolver: StorageResolver,
-    searcher_context: Arc<SearcherContext>,
-) -> anyhow::Result<(SearchJobPlacer, Arc<dyn SearchService>)> {
-    let searcher_pool = SearcherPool::default();
-    let search_job_placer = SearchJobPlacer::new(searcher_pool.clone());
-
-    let search_service = start_searcher_service(
-        metastore,
-        storage_resolver,
-        search_job_placer.clone(),
-        searcher_context,
-    )
-    .await?;
-    let search_service_clone = search_service.clone();
+    searcher_pool: SearcherPool,
+    search_service: Arc<dyn SearchService>,
+) {
     let max_message_size = node_config.grpc_config.max_message_size;
     let request_timeout = node_config.searcher_config.request_timeout();
     let searcher_change_stream = cluster_change_stream.filter_map(move |cluster_change| {
-        let search_service_clone = search_service_clone.clone();
+        let search_service_clone = search_service.clone();
         Box::pin(async move {
             match cluster_change {
                 ClusterChange::Add(node) if node.is_searcher() => {
@@ -1385,7 +1376,6 @@ async fn setup_searcher(
         })
     });
     searcher_pool.listen_for_changes(searcher_change_stream);
-    Ok((search_job_placer, search_service))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1658,8 +1648,7 @@ mod tests {
     use quickwit_cluster::{ChitchatTransport, ClusterNode, GenerationId, create_cluster_for_test};
     use quickwit_common::assert_eventually;
     use quickwit_common::uri::Uri;
-    use quickwit_config::SearcherConfig;
-    use quickwit_metastore::{IndexMetadata, metastore_for_test};
+    use quickwit_metastore::IndexMetadata;
     use quickwit_proto::indexing::IndexingTask;
     use quickwit_proto::metastore::{ListIndexesMetadataResponse, MockMetastoreService};
     use quickwit_proto::types::{IndexUid, PipelineUid};
@@ -1913,24 +1902,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_setup_searcher() {
+    async fn test_setup_searcher_pool() {
         let node_config = NodeConfig::for_test();
-        let searcher_context = Arc::new(SearcherContext::new_without_invoker(
-            SearcherConfig::default(),
-            None,
-        ));
-        let metastore = metastore_for_test();
         let (change_stream, change_stream_tx) = ClusterChangeStream::new_unbounded();
-        let storage_resolver = StorageResolver::unconfigured();
-        let (search_job_placer, _searcher_service) = setup_searcher(
+        let searcher_pool = SearcherPool::default();
+        let search_job_placer = SearchJobPlacer::new(searcher_pool.clone());
+        setup_searcher_pool(
             &node_config,
             change_stream,
-            metastore,
-            storage_resolver,
-            searcher_context,
-        )
-        .await
-        .unwrap();
+            searcher_pool,
+            Arc::new(DisabledSearchService),
+        );
 
         struct DummyJob(String);
 

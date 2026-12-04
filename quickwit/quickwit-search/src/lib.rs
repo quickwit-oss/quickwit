@@ -100,7 +100,9 @@ pub use crate::search_job_placer::{Job, SearchJobPlacer};
 pub use crate::search_response_rest::{
     AggregationResults, SearchPlanResponseRest, SearchResponseRest,
 };
-pub use crate::service::{MockSearchService, SearchService, SearchServiceImpl};
+pub use crate::service::{
+    DisabledSearchService, MockSearchService, SearchService, SearchServiceImpl,
+};
 
 /// A searcher pool entry: stable cluster identity plus the client used to dial it.
 ///
