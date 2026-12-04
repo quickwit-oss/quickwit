@@ -190,7 +190,7 @@ quote = "1.0"
 rand = "0.10"
 rand_distr = "0.6"
 rayon = "1.12"
-rdkafka = { version = "0.39", default-features = false, features = [
+rdkafka = { version = "0.40", default-features = false, features = [
   "cmake-build",
   "libz",
   "ssl",
