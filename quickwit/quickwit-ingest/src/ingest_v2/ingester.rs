@@ -284,7 +284,7 @@ impl Ingester {
         let commit_type = persist_request.commit_type();
         let force_commit = commit_type == CommitTypeV2::Force;
 
-        let mut state_guard = self.state.lock_fully("persist").await?;
+        let mut state_guard = self.state.persist_lock().await?;
         let status = state_guard.status();
 
         if !status.accepts_write_requests() {
