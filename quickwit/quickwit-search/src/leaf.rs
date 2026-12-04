@@ -464,17 +464,17 @@ async fn warm_up_fastfield(
     // sub-ranges of a cached range.
     //
     // `covering_slice` returns `None` if there is no column, or if the slices do not come from
-    // the same file. The latter is not expected: we then read each column separately.
-    if let Some(covering_slice) = FileSlice::covering_slice(&column_slices) {
-        covering_slice.read_bytes_async().await?;
+    // the same file. All of the columns come from the fast field file of the segment, so only
+    // the former can happen.
+    let Some(covering_slice) = FileSlice::covering_slice(&column_slices) else {
+        assert!(
+            column_slices.is_empty(),
+            "fast field columns of `{}` do not share the same file",
+            fast_field.name
+        );
         return Ok(());
-    }
-    try_join_all(
-        column_slices
-            .iter()
-            .map(|column_slice| column_slice.read_bytes_async()),
-    )
-    .await?;
+    };
+    covering_slice.read_bytes_async().await?;
     Ok(())
 }
 
