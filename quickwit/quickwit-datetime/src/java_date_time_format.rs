@@ -354,8 +354,12 @@ impl StrptimeParser {
 
         if parsed.year().is_none() && parsed.iso_year().is_none() {
             let now = OffsetDateTime::now_utc();
-            let year = date_time_format::infer_year(parsed.month(), now.month(), now.year());
-            parsed.set_year(year);
+            if parsed.iso_week_number().is_some() {
+                parsed.set_iso_year(now.to_iso_week_date().0);
+            } else {
+                let year = date_time_format::infer_year(parsed.month(), now.month(), now.year());
+                parsed.set_year(year);
+            }
         }
 
         if parsed.day().is_none()
@@ -455,6 +459,7 @@ pub fn is_strftime_formatting(format_str: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
+    use time::{Date, Weekday};
 
     use super::*;
     use crate::java_date_time_format::parse_java_datetime_format_items;
@@ -660,6 +665,10 @@ mod tests {
             "2019W011",
             datetime!(2018-12-31 0:00:00.0 +00:00:00),
         );
+
+        let iso_year = OffsetDateTime::now_utc().to_iso_week_date().0;
+        let expected_date = Date::from_iso_week_date(iso_year, 31, Weekday::Wednesday).unwrap();
+        test_parse_java_datetime_aux("ww-e", "31-3", expected_date.midnight().assume_utc());
     }
 
     #[test]
