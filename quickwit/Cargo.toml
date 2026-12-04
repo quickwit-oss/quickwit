@@ -385,7 +385,7 @@ quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
 # TODO: point back to quickwit-oss/tantivy once quickwit-oss/tantivy#3325 is merged.
-tantivy = { git = "https://github.com/SekoiaLab/tantivy", rev = "e7ccf995ef001247a1e9be2194e74cd2b2b66584", default-features = false, features = [
+tantivy = { git = "https://github.com/SekoiaLab/tantivy", rev = "150269cc68417cc4e8b7fb302332308f05e2d836", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -394,7 +394,7 @@ tantivy = { git = "https://github.com/SekoiaLab/tantivy", rev = "e7ccf995ef00124
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/SekoiaLab/tantivy", rev = "e7ccf995ef001247a1e9be2194e74cd2b2b66584" }
+tantivy-common = { git = "https://github.com/SekoiaLab/tantivy", rev = "150269cc68417cc4e8b7fb302332308f05e2d836" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version
