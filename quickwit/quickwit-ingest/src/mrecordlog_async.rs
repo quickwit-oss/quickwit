@@ -164,6 +164,30 @@ impl MultiRecordLogAsync {
         .await
     }
 
+    /// Appends records to several queues in a single blocking operation. Returns one result per
+    /// queue, in order. A failed append does not prevent the following ones.
+    #[instrument(name = "mrecordlog.append_records_batch_async", skip_all, fields(num_queues = appends.len()))]
+    pub async fn append_records_batch<T: Iterator<Item = impl Buf> + Send + 'static>(
+        &mut self,
+        appends: Vec<(String, T)>,
+    ) -> Vec<Result<Option<u64>, AppendError>> {
+        let span = info_span!("mrecordlog.append_records_batch");
+        self.run_operation(span, move |mrecordlog| {
+            appends
+                .into_iter()
+                .map(|(queue, payloads)| {
+                    mrecordlog
+                        .append_records(&queue, None, payloads)
+                        .inspect(|outcome| {
+                            WAL_BYTES_WRITTEN_APPEND.inc_by(outcome.wal_bytes_written);
+                        })
+                        .map(|outcome| outcome.last_position)
+                })
+                .collect()
+        })
+        .await
+    }
+
     #[instrument(name = "mrecordlog.truncate_async", skip_all, fields(queue, position))]
     pub async fn truncate(&mut self, queue: &str, position: u64) -> Result<usize, TruncateError> {
         let span = info_span!("mrecordlog.truncate", queue, position);
@@ -248,5 +272,50 @@ impl MultiRecordLogAsync {
                 "expected record payload, `{expected_payload}`, got `{payload}`",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_append_records_batch() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut mrecordlog = MultiRecordLogAsync::open(tempdir.path()).await.unwrap();
+        mrecordlog.create_queue("queue-01").await.unwrap();
+
+        let append_results = mrecordlog
+            .append_records_batch(vec![
+                (
+                    "queue-01".to_string(),
+                    vec![&b"record-0"[..], &b"record-1"[..]].into_iter(),
+                ),
+                ("queue-02".to_string(), vec![&b"record-x"[..]].into_iter()),
+                ("queue-01".to_string(), vec![&b"record-2"[..]].into_iter()),
+            ])
+            .await;
+
+        assert_eq!(append_results.len(), 3);
+        assert_eq!(append_results[0].as_ref().unwrap(), &Some(1));
+        assert!(matches!(
+            append_results[1],
+            Err(AppendError::MissingQueue(..))
+        ));
+        assert_eq!(append_results[2].as_ref().unwrap(), &Some(2));
+
+        let payloads: Vec<Vec<u8>> = mrecordlog
+            .range("queue-01", ..)
+            .unwrap()
+            .map(|record| record.payload.to_vec())
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                b"record-0".to_vec(),
+                b"record-1".to_vec(),
+                b"record-2".to_vec()
+            ]
+        );
     }
 }
