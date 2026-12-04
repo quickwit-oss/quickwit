@@ -58,6 +58,7 @@ jobs:
       contents: read
     env:
       CARGO_INCREMENTAL: 0
+      QW_DISABLE_TELEMETRY: 1
       RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
     steps:
       - name: Free disk space
@@ -112,6 +113,7 @@ jobs:
       contents: read
     env:
       CARGO_INCREMENTAL: 0
+      QW_DISABLE_TELEMETRY: 1
       RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
