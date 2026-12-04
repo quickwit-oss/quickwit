@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::HistogramFn;
@@ -45,16 +45,17 @@ static HISTOGRAMS: LazyLock<DashMap<u64, Arc<HistogramInner>>> = LazyLock::new(D
 /// Looks up or creates a `Histogram` in the global `HISTOGRAMS` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the process.
+/// The returned histogram is not registered with the recorder yet.
 ///
 /// # Recorder-binding invariant
 ///
-/// The `metrics::Histogram` handle returned by `register_histogram` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent recordings.
+/// The `metrics::Histogram` handle is registered on first observation, or
+/// on creation for children derived at runtime with `histogram!(parent: ...)`,
+/// and then stays bound to whichever [`metrics::Recorder`] was active at
+/// that time. If that happens before the production recorder is installed
+/// (e.g. while the noop default is still active), the cached handle will
+/// silently discard all subsequent recordings.
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
@@ -62,21 +63,15 @@ static HISTOGRAMS: LazyLock<DashMap<u64, Arc<HistogramInner>>> = LazyLock::new(D
 ///
 /// Prefer the `histogram!` macro over calling this directly.
 #[doc(hidden)]
-pub fn __histogram_get_or_register(
+pub fn __histogram_get_or_create(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static HistogramConfig,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static HistogramConfig, metrics::Key),
 ) -> Histogram {
     let histogram_arc = HISTOGRAMS
         .entry(hash)
         .or_insert_with(|| {
-            let (config, key, metadata) = build();
-            let recorder_histogram =
-                metrics::with_recorder(|recorder| recorder.register_histogram(&key, &metadata));
-            Arc::new(HistogramInner::new(hash, config, key, recorder_histogram))
+            let (config, key) = build();
+            Arc::new(HistogramInner::new(hash, config, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -92,8 +87,9 @@ struct HistogramInner {
     info: &'static HistogramConfig,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided histogram handle for the actual recording backend.
-    inner: metrics::Histogram,
+    /// Recorder-provided histogram handle, registered lazily so that a
+    /// histogram only used as a parent never exports a series of its own.
+    inner: OnceLock<metrics::Histogram>,
     /// Pre-computed cache key used for DashMap lookups, thread-local
     /// comparisons, and the `Hash` / `Eq` impls on `Histogram`.
     hash: u64,
@@ -104,7 +100,7 @@ impl HistogramInner {
         hash: u64,
         info: &'static HistogramConfig,
         key: metrics::Key,
-        inner: metrics::Histogram,
+        inner: OnceLock<metrics::Histogram>,
     ) -> Self {
         Self {
             info,
@@ -112,6 +108,15 @@ impl HistogramInner {
             inner,
             hash,
         }
+    }
+
+    /// Returns the recorder handle, registering it on first call.
+    fn recorder_histogram(&self) -> &metrics::Histogram {
+        self.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_histogram(&self.key, self.info.info.metadata)
+            })
+        })
     }
 }
 
@@ -162,7 +167,12 @@ impl Histogram {
         key: metrics::Key,
         inner: metrics::Histogram,
     ) -> Self {
-        Self(Arc::new(HistogramInner::new(hash, info, key, inner)))
+        Self(Arc::new(HistogramInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -175,7 +185,13 @@ impl Histogram {
         self.0.hash
     }
 
-    /// Returns the [`metrics::Key`] (name + labels) this histogram was
+    /// Registers the histogram with the recorder if it is not registered yet.
+    #[doc(hidden)]
+    pub fn __register(&self) {
+        self.0.recorder_histogram();
+    }
+
+    /// Returns the [`metrics::Key`] (name + labels) this histogram is
     /// registered with.
     pub fn key(&self) -> &metrics::Key {
         &self.0.key
@@ -183,7 +199,7 @@ impl Histogram {
 
     /// Records a single observation.
     pub fn observe(&self, value: f64) {
-        self.0.inner.record(value);
+        self.0.recorder_histogram().record(value);
     }
 }
 
@@ -253,11 +269,20 @@ impl Drop for HistogramTimer {
 /// # Parent extension
 ///
 /// Derives a child histogram from an existing one, inheriting its name and
-/// labels while appending additional (possibly dynamic) labels.
+/// labels while appending additional (possibly dynamic) labels. The child is
+/// registered with the recorder on creation, so it exports an empty histogram
+/// until its first observation. The parent is not registered.
 ///
 /// ```ignore
 /// let child = histogram!(parent: base, "method" => method, "path" => path);
 /// child.record(duration);
+/// ```
+///
+/// Prefix with `register_eagerly: false` to defer registration to the first
+/// observation, for a child that is only used as a parent:
+///
+/// ```ignore
+/// let per_service = histogram!(register_eagerly: false, parent: base, labels: [service]);
 /// ```
 #[macro_export]
 macro_rules! histogram {
@@ -287,7 +312,7 @@ macro_rules! histogram {
         $crate::__inventory::submit!(HISTOGRAM_CONFIG);
         $crate::__metric_declaration!(
             metric_type: $crate::Histogram,
-            register_fn: $crate::__histogram_get_or_register,
+            get_or_create_fn: $crate::__histogram_get_or_create,
             metric_info: &HISTOGRAM_CONFIG
             $(, $label => $value)*
         )
@@ -358,9 +383,27 @@ macro_rules! histogram {
         parent: $parent:expr,
         $($label:literal => $value:expr),+ $(,)?
     ) => {
+        $crate::histogram!(register_eagerly: true, parent: $parent, $($label => $value),+)
+    };
+
+    // Parent extension via one or more pre-built Labels<N> bundles.
+    (
+        parent: $parent:expr,
+        labels: [$($labels:expr),+ $(,)?] $(,)?
+    ) => {
+        $crate::histogram!(register_eagerly: true, parent: $parent, labels: [$($labels),+])
+    };
+
+    // Parent extension with an explicit registration mode, in both label forms.
+    (
+        register_eagerly: $register_eagerly:literal,
+        parent: $parent:expr,
+        $($label:literal => $value:expr),+ $(,)?
+    ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Histogram,
-            register_fn: $crate::__histogram_get_or_register,
+            get_or_create_fn: $crate::__histogram_get_or_create,
+            register_eagerly: $register_eagerly,
             parent: $parent,
             // Unwrap HistogramConfig -> MetricInfo for the extension.
             metric_info: $parent.__info().info,
@@ -371,14 +414,15 @@ macro_rules! histogram {
         )
     };
 
-    // Parent extension via one or more pre-built Labels<N> bundles.
     (
+        register_eagerly: $register_eagerly:literal,
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
     ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Histogram,
-            register_fn: $crate::__histogram_get_or_register,
+            get_or_create_fn: $crate::__histogram_get_or_create,
+            register_eagerly: $register_eagerly,
             parent: $parent,
             metric_info: $parent.__info().info,
             hash: $crate::__key_hash(
@@ -393,7 +437,8 @@ macro_rules! histogram {
 
 /// A lazily-initialized [`Histogram`].
 ///
-/// The histogram is registered with the recorder on first access.
+/// The histogram is registered with the recorder on first observation, so a
+/// static only used as a parent never exports a series of its own.
 /// See [`lazy_histogram!`][macro@crate::lazy_histogram] for the recommended way to construct this
 /// type.
 pub type LazyHistogram = LazyLock<Histogram>;
@@ -401,7 +446,9 @@ pub type LazyHistogram = LazyLock<Histogram>;
 /// Wraps a [`histogram!`] invocation in a [`LazyHistogram`].
 ///
 /// Accepts exactly the same arguments as [`histogram!`] and produces a
-/// `LazyHistogram` (i.e. `LazyLock<Histogram>`).
+/// `LazyHistogram` (i.e. `LazyLock<Histogram>`). Unlike
+/// `histogram!(parent: ...)`, a lazy child is registered with the recorder on
+/// first observation rather than on creation.
 ///
 /// # Example
 ///
@@ -425,6 +472,12 @@ pub type LazyHistogram = LazyLock<Histogram>;
 /// ```
 #[macro_export]
 macro_rules! lazy_histogram {
+    // Forcing the static does not mean it will be observed: it may only be used as a parent.
+    (parent: $($arg:tt)+) => {
+        $crate::LazyHistogram::new(|| {
+            $crate::histogram!(register_eagerly: false, parent: $($arg)+)
+        })
+    };
     ($($arg:tt)*) => {
         $crate::LazyHistogram::new(|| {
             $crate::histogram!($($arg)*)

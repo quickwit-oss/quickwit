@@ -84,9 +84,9 @@ impl Declaration {
 
 /// Forward Feuer metrics through Quickwit's metric declarations with the `quickwit_` prefix.
 ///
-/// Install the recorder and global labels before the first registration. Parents register
-/// series with global labels. Children receive observations with Feuer's labels and the
-/// caller-provided `cache` label.
+/// Install the recorder and global labels before the first registration. Parents only serve
+/// as templates and export no series. Children receive observations with the global labels,
+/// Feuer's labels, and the caller-provided `cache` label.
 #[derive(Debug)]
 pub(crate) struct QuickwitMetricsRegistry {
     pub(crate) cache_name: &'static str,

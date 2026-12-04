@@ -34,8 +34,8 @@
 //! ### 1. Declare metrics as lazy statics
 //!
 //! Each metric is defined once, typically at module level, wrapped in a
-//! [`LazyLock`](std::sync::LazyLock). The macro registers the metric with
-//! the current recorder on first access and returns a typed handle.
+//! [`LazyLock`](std::sync::LazyLock). The macro returns a typed handle on
+//! first access, which registers with the current recorder on first write.
 //!
 //! ```rust,ignore
 //! use quickwit_metrics::*;
@@ -66,6 +66,11 @@
 //! Use the `parent:` form to extend an existing metric with additional labels.
 //! The child inherits the parent's name and labels, appending new ones.
 //! This is the only form that allocates (a single, exactly-sized `Vec`).
+//!
+//! Deriving a child never registers the parent with the recorder, so a parent
+//! that is never written exports no series of its own. The child is registered
+//! on creation and exports 0 until its first write, except for lazy children
+//! (`lazy_counter!(parent: ...)`, etc.), which register on first write.
 //!
 //! ```rust,ignore
 //! let by_method = counter!(parent: HTTP_REQUESTS, "method" => "GET", "path" => path);
@@ -275,6 +280,7 @@ pub(crate) static LABELS_ENV_VAR: OnceLock<Box<[Label]>> = OnceLock::new();
 // ─── Metric modules ───
 mod counter;
 mod gauge;
+mod gauge_guard;
 mod histogram;
 #[doc(hidden)]
 mod inner;
@@ -288,11 +294,11 @@ use std::sync::OnceLock;
 // `quickwit-metrics` in their Cargo.toml — the macros reference
 // them via `$crate::__metrics_*` / `$crate::__inventory_*` paths.
 #[doc(hidden)]
-pub use counter::__counter_get_or_register;
+pub use counter::__counter_get_or_create;
 #[doc(hidden)]
-pub use gauge::__gauge_get_or_register;
+pub use gauge::__gauge_get_or_create;
 #[doc(hidden)]
-pub use histogram::__histogram_get_or_register;
+pub use histogram::__histogram_get_or_create;
 #[doc(hidden)]
 pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep};
 
@@ -308,7 +314,8 @@ pub mod __inventory {
 
 // ─── Public types ───
 pub use counter::{Counter, LazyCounter};
-pub use gauge::{Gauge, GaugeGuard, LazyGauge};
+pub use gauge::{Gauge, LazyGauge};
+pub use gauge_guard::GaugeGuard;
 pub use histogram::{Histogram, HistogramConfig, HistogramTimer, LazyHistogram};
 pub use labels::{LabelNames, Labels};
 use metrics::Label;

@@ -20,3 +20,5 @@ mod counter;
 mod gauge;
 #[path = "integration/histogram.rs"]
 mod histogram;
+#[path = "integration/registration.rs"]
+mod registration;

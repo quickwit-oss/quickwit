@@ -171,16 +171,16 @@ macro_rules! __key_hash {
 // (and, for histograms, the `HistogramConfig` + `inventory::submit!`).
 
 /// Provides per-call-site caching (thread-local) backed by a global `DashMap`
-/// for the initial registration. Returns a cloned `Arc`-wrapped metric handle.
+/// for the initial creation. Returns a cloned `Arc`-wrapped metric handle.
 ///
-/// On the first call the metric is looked up or registered in the global map;
+/// On the first call the metric is looked up or created in the global map;
 /// subsequent calls on the same thread return the cached clone in O(1).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __metric_declaration {
     (
         metric_type: $metric_type:ty,
-        register_fn: $register_fn:path,
+        get_or_create_fn: $get_or_create_fn:path,
         metric_info: $metric_info:expr
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
@@ -201,9 +201,9 @@ macro_rules! __metric_declaration {
             // compute only the cheap hash first and probe the global DashMap.
             // The closure that constructs the Key is called only on a cache miss.
             let hash = $crate::__key_hash!(0, ("", KEY_NAME) $(, ($label, $value))*);
-            let metric = $register_fn(hash, || {
-                ($metric_info, KEY.clone(), METADATA.clone())
-            });
+            // Registration with the recorder is deferred to the first write:
+            // a base declaration is often only used as a parent.
+            let metric = $get_or_create_fn(hash, || ($metric_info, KEY.clone()));
             *slot = Some(metric.clone());
             metric
         })
@@ -219,17 +219,22 @@ macro_rules! __metric_declaration {
 /// Derives a child metric from a `parent`, inheriting its key name and labels,
 /// then appending additional dynamic labels supplied by the caller.
 ///
+/// Only reads the parent's hash, key and info, so the parent itself is never
+/// registered with the recorder. With `register_eagerly: true`, the child is
+/// registered on creation so it exports 0 before its first write; otherwise
+/// registration is deferred to the first write.
+///
 /// Caching is two-level:
 ///   1. A **thread-local** `(hash, metric)` pair — cache hit when the same call site is re-invoked
 ///      with identical label values (common case).
-///   2. A **global `DashMap`** keyed by hash — first-time registration or cross-thread
-///      deduplication.
+///   2. A **global `DashMap`** keyed by hash — first-time creation or cross-thread deduplication.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __metric_extension {
     (
         metric_type: $metric_type:ty,
-        register_fn: $register_fn:path,
+        get_or_create_fn: $get_or_create_fn:path,
+        register_eagerly: $register_eagerly:literal,
         parent: $parent:expr,
         metric_info: $metric_info:expr,
         hash: $hash:expr,
@@ -256,7 +261,7 @@ macro_rules! __metric_extension {
             // Slow path: building the full metrics::Key is expensive, so we
             // compute only the cheap hash first and probe the global DashMap.
             // The closure that constructs the Key is called only on a cache miss.
-            let metric = $register_fn(hash, || {
+            let metric = $get_or_create_fn(hash, || {
                 let parent_key = $parent.key();
                 let mut all_labels = Vec::with_capacity(parent_key.labels().len() + $label_count);
                 all_labels.extend(parent_key.labels().cloned());
@@ -265,8 +270,13 @@ macro_rules! __metric_extension {
                 let metric_info = $metric_info;
                 let key = $crate::__metrics::Key::from_parts(metric_info.key_name, all_labels);
 
-                ($parent.__info(), key, metric_info.metadata.clone())
+                ($parent.__info(), key)
             });
+            // A call site is either always eager or never, so L1 hits are
+            // already registered.
+            if $register_eagerly {
+                metric.__register();
+            }
             *slot = Some((hash, metric.clone()));
             metric
         })

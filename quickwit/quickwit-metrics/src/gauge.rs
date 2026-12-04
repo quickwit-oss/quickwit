@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use atomic_float::AtomicF64;
 use dashmap::DashMap;
@@ -31,16 +31,17 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 /// Looks up or creates a `Gauge` in the global `GAUGES` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the process.
+/// The returned gauge is not registered with the recorder yet.
 ///
 /// # Recorder-binding invariant
 ///
-/// The `metrics::Gauge` handle returned by `register_gauge` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent mutations.
+/// The `metrics::Gauge` handle is registered on first write, or on
+/// creation for children derived at runtime with `gauge!(parent: ...)`,
+/// and then stays bound to whichever [`metrics::Recorder`] was active at
+/// that time. If that happens before the production recorder is installed
+/// (e.g. while the noop default is still active), the cached handle will
+/// silently discard all subsequent mutations.
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
@@ -48,21 +49,15 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 ///
 /// Prefer the `gauge!` macro over calling this directly.
 #[doc(hidden)]
-pub fn __gauge_get_or_register(
+pub fn __gauge_get_or_create(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static MetricInfo,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Gauge {
     let gauge_arc = GAUGES
         .entry(hash)
         .or_insert_with(|| {
-            let (info, key, metadata) = build();
-            let recorder_gauge =
-                metrics::with_recorder(|recorder| recorder.register_gauge(&key, &metadata));
-            Arc::new(GaugeInner::new(hash, info, key, recorder_gauge))
+            let (info, key) = build();
+            Arc::new(GaugeInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -78,8 +73,9 @@ struct GaugeInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided gauge handle for the actual recording backend.
-    inner: metrics::Gauge,
+    /// Recorder-provided gauge handle, registered lazily so that a
+    /// gauge only used as a parent never exports a series of its own.
+    inner: OnceLock<metrics::Gauge>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicF64,
@@ -89,7 +85,12 @@ struct GaugeInner {
 }
 
 impl GaugeInner {
-    fn new(hash: u64, info: &'static MetricInfo, key: metrics::Key, inner: metrics::Gauge) -> Self {
+    fn new(
+        hash: u64,
+        info: &'static MetricInfo,
+        key: metrics::Key,
+        inner: OnceLock<metrics::Gauge>,
+    ) -> Self {
         Self {
             info,
             key,
@@ -97,6 +98,15 @@ impl GaugeInner {
             shadow: AtomicF64::new(0.0),
             hash,
         }
+    }
+
+    /// Returns the recorder handle, registering it on first call.
+    fn recorder_gauge(&self) -> &metrics::Gauge {
+        self.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_gauge(&self.key, self.info.metadata)
+            })
+        })
     }
 }
 
@@ -149,7 +159,12 @@ impl Gauge {
         key: metrics::Key,
         inner: metrics::Gauge,
     ) -> Self {
-        Self(Arc::new(GaugeInner::new(hash, info, key, inner)))
+        Self(Arc::new(GaugeInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -162,7 +177,13 @@ impl Gauge {
         self.0.hash
     }
 
-    /// Returns the [`metrics::Key`] (name + labels) this gauge was
+    /// Registers the gauge with the recorder if it is not registered yet.
+    #[doc(hidden)]
+    pub fn __register(&self) {
+        self.0.recorder_gauge();
+    }
+
+    /// Returns the [`metrics::Key`] (name + labels) this gauge is
     /// registered with.
     pub fn key(&self) -> &metrics::Key {
         &self.0.key
@@ -171,7 +192,7 @@ impl Gauge {
     /// Adds `value` to the current gauge reading and its shadow atomic.
     pub fn inc_by(&self, value: f64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.0.recorder_gauge().increment(value);
     }
 
     /// Increments the gauge by 1 and its shadow atomic.
@@ -182,7 +203,7 @@ impl Gauge {
     /// Subtracts `value` from the current gauge reading and its shadow atomic.
     pub fn dec_by(&self, value: f64) {
         self.0.shadow.fetch_sub(value, Ordering::Relaxed);
-        self.0.inner.decrement(value);
+        self.0.recorder_gauge().decrement(value);
     }
 
     /// Decrements the gauge by 1 and its shadow atomic.
@@ -193,7 +214,7 @@ impl Gauge {
     /// Replaces the current gauge reading and its shadow atomic with `value`.
     pub fn set(&self, value: f64) {
         self.0.shadow.store(value, Ordering::Relaxed);
-        self.0.inner.set(value);
+        self.0.recorder_gauge().set(value);
     }
 
     /// Returns the current gauge value from the shadow atomic.
@@ -234,71 +255,13 @@ impl Gauge {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local gauges never enter the DashMap.
-        let inner = GaugeInner::new(0, &INFO, KEY.clone(), metrics::Gauge::noop());
+        let inner = GaugeInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Gauge::noop()),
+        );
         Gauge(Arc::new(inner))
-    }
-}
-
-/// RAII guard that tracks increments to a [`Gauge`] and decrements the
-/// tracked amount when dropped.
-///
-/// Useful for tracking in-flight work (connections, requests, etc.)
-/// with automatic cleanup on scope exit — even via `?`, `return`, or
-/// a panic.
-///
-/// ```ignore
-/// let guard = GaugeGuard::new(&gauge, 1.0);
-/// // gauge is incremented by 1.0
-/// // ... do work ...
-/// // gauge is decremented by 1.0 when guard drops
-/// ```
-#[derive(Debug)]
-pub struct GaugeGuard {
-    gauge: Gauge,
-    delta: AtomicF64,
-}
-
-impl GaugeGuard {
-    /// Creates a guard that adds `delta` to `gauge` and tracks it until drop.
-    pub fn new(gauge: &Gauge, delta: f64) -> Self {
-        if delta != 0.0 {
-            gauge.inc_by(delta);
-        }
-        Self {
-            gauge: gauge.clone(),
-            delta: AtomicF64::new(delta),
-        }
-    }
-
-    /// Adds `delta` to the gauge and to the value this guard tracks.
-    ///
-    /// NOTE: if the cumulative effect of `increment` and `decrement` calls makes the
-    /// tracked delta negative, the guard's drop will effectively *increment*
-    /// the gauge (subtracting a negative value).
-    pub fn increment(&self, delta: f64) {
-        self.delta.fetch_add(delta, Ordering::Relaxed);
-        self.gauge.inc_by(delta);
-    }
-
-    /// Subtracts `delta` from the gauge and from the value this guard tracks.
-    ///
-    /// NOTE: if the cumulative effect of `increment` and `decrement` calls makes the
-    /// tracked delta negative, the guard's drop will effectively *increment*
-    /// the gauge (subtracting a negative value).
-    pub fn decrement(&self, delta: f64) {
-        self.delta.fetch_sub(delta, Ordering::Relaxed);
-        self.gauge.dec_by(delta);
-    }
-
-    /// Returns the value this guard is tracking.
-    pub fn delta(&self) -> f64 {
-        self.delta.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for GaugeGuard {
-    fn drop(&mut self) {
-        self.gauge.dec_by(self.delta.load(Ordering::Relaxed));
     }
 }
 
@@ -323,11 +286,20 @@ impl Drop for GaugeGuard {
 /// # Parent extension
 ///
 /// Derives a child gauge from an existing one, inheriting its name and
-/// labels while appending additional (possibly dynamic) labels.
+/// labels while appending additional (possibly dynamic) labels. The child is
+/// registered with the recorder on creation, so it exports 0 until its first
+/// write. The parent is not registered.
 ///
 /// ```ignore
 /// let child = gauge!(parent: base, "method" => method);
 /// let guard = GaugeGuard::new(&child, 1.0);
+/// ```
+///
+/// Prefix with `register_eagerly: false` to defer registration to the first
+/// write, for a child that is only used as a parent:
+///
+/// ```ignore
+/// let per_service = gauge!(register_eagerly: false, parent: base, labels: [service]);
 /// ```
 #[macro_export]
 macro_rules! gauge {
@@ -351,7 +323,7 @@ macro_rules! gauge {
         );
         $crate::__metric_declaration!(
             metric_type: $crate::Gauge,
-            register_fn: $crate::__gauge_get_or_register,
+            get_or_create_fn: $crate::__gauge_get_or_create,
             metric_info: &INFO
             $(, $label => $value)*
         )
@@ -416,9 +388,27 @@ macro_rules! gauge {
         parent: $parent:expr,
         $($label:literal => $value:expr),+ $(,)?
     ) => {
+        $crate::gauge!(register_eagerly: true, parent: $parent, $($label => $value),+)
+    };
+
+    // Parent extension via one or more pre-built Labels<N> bundles.
+    (
+        parent: $parent:expr,
+        labels: [$($labels:expr),+ $(,)?] $(,)?
+    ) => {
+        $crate::gauge!(register_eagerly: true, parent: $parent, labels: [$($labels),+])
+    };
+
+    // Parent extension with an explicit registration mode, in both label forms.
+    (
+        register_eagerly: $register_eagerly:literal,
+        parent: $parent:expr,
+        $($label:literal => $value:expr),+ $(,)?
+    ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Gauge,
-            register_fn: $crate::__gauge_get_or_register,
+            get_or_create_fn: $crate::__gauge_get_or_create,
+            register_eagerly: $register_eagerly,
             parent: $parent,
             metric_info: $parent.__info(),
             // Seed with parent hash, fold in each (name, value) pair.
@@ -428,14 +418,15 @@ macro_rules! gauge {
         )
     };
 
-    // Parent extension via one or more pre-built Labels<N> bundles.
     (
+        register_eagerly: $register_eagerly:literal,
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
     ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Gauge,
-            register_fn: $crate::__gauge_get_or_register,
+            get_or_create_fn: $crate::__gauge_get_or_create,
+            register_eagerly: $register_eagerly,
             parent: $parent,
             metric_info: $parent.__info(),
             hash: $crate::__key_hash(
@@ -450,14 +441,17 @@ macro_rules! gauge {
 
 /// A lazily-initialized [`Gauge`].
 ///
-/// The gauge is registered with the recorder on first access.
+/// The gauge is registered with the recorder on first write, so a static
+/// only used as a parent never exports a series of its own.
 /// See [`lazy_gauge!`][macro@crate::lazy_gauge] for the recommended way to construct this type.
 pub type LazyGauge = LazyLock<Gauge>;
 
 /// Wraps a [`gauge!`] invocation in a [`LazyGauge`].
 ///
 /// Accepts exactly the same arguments as [`gauge!`] and produces a
-/// `LazyGauge` (i.e. `LazyLock<Gauge>`).
+/// `LazyGauge` (i.e. `LazyLock<Gauge>`). Unlike `gauge!(parent: ...)`,
+/// a lazy child is registered with the recorder on first write rather than
+/// on creation.
 ///
 /// # Example
 ///
@@ -479,6 +473,12 @@ pub type LazyGauge = LazyLock<Gauge>;
 /// ```
 #[macro_export]
 macro_rules! lazy_gauge {
+    // Forcing the static does not mean it will be written: it may only be used as a parent.
+    (parent: $($arg:tt)+) => {
+        $crate::LazyGauge::new(|| {
+            $crate::gauge!(register_eagerly: false, parent: $($arg)+)
+        })
+    };
     ($($arg:tt)*) => {
         $crate::LazyGauge::new(|| {
             $crate::gauge!($($arg)*)

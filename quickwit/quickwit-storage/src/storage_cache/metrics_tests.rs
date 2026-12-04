@@ -64,9 +64,8 @@ fn test_complete_inventory_and_buckets() {
     assert_eq!(buckets.len(), counts[2]);
 }
 
-// Static parent handles are shared between tests, so a parent may belong to another test's
-// recorder. Check that parents observed here have no observations. Callers check the returned
-// metrics for each cache.
+// Parents are never written, so only cache-labeled children are exported. Callers check the
+// returned metrics for each cache.
 fn cache_metrics(
     snapshotter: &Snapshotter,
     caches: &[&str],
@@ -91,14 +90,7 @@ fn cache_metrics(
             .map(|label| (label.key(), label.value()))
             .collect();
         let Some(cache) = labels.get("cache") else {
-            assert!(labels.is_empty(), "unexpected parent labels: {key:?}");
-            let zero = match declaration.kind {
-                MetricKind::Counter => DebugValue::Counter(0),
-                MetricKind::Gauge => DebugValue::Gauge(0.0.into()),
-                MetricKind::Histogram => DebugValue::Histogram(Vec::new()),
-            };
-            assert_eq!(value, zero, "observations must go to children");
-            continue;
+            panic!("parent should not be exported: {key:?}");
         };
         assert!(caches.contains(cache), "unexpected cache label: {key:?}");
         let actual: HashSet<_> = labels.keys().copied().collect();
@@ -328,30 +320,20 @@ fn test_global_labels_are_inherited() {
         .increase(7);
     });
     let series = snapshotter.snapshot().into_vec();
-    assert_eq!(
-        series.len(),
-        2,
-        "one typed parent and one cache-labeled child"
-    );
-    for (key, _, _, value) in series {
-        assert_eq!(key.key().name(), "quickwit_feuer_lookup_total");
-        let labels: HashMap<_, _> = key
-            .key()
-            .labels()
-            .map(|label| (label.key(), label.value()))
-            .collect();
-        assert_eq!(labels["environment"], "feuer_test");
-        assert_eq!(labels["region"], "test_region");
-        if let Some(cache) = labels.get("cache") {
-            assert_eq!(*cache, "metrics_global_labels");
-            assert_eq!(labels["outcome"], "memory_hit");
-            assert_eq!(labels.len(), 4);
-            assert_eq!(value, DebugValue::Counter(7));
-        } else {
-            assert_eq!(labels.len(), 2);
-            assert_eq!(value, DebugValue::Counter(0));
-        }
-    }
+    assert_eq!(series.len(), 1, "only the cache-labeled child is exported");
+    let (key, _, _, value) = &series[0];
+    assert_eq!(key.key().name(), "quickwit_feuer_lookup_total");
+    let labels: HashMap<_, _> = key
+        .key()
+        .labels()
+        .map(|label| (label.key(), label.value()))
+        .collect();
+    assert_eq!(labels["environment"], "feuer_test");
+    assert_eq!(labels["region"], "test_region");
+    assert_eq!(labels["cache"], "metrics_global_labels");
+    assert_eq!(labels["outcome"], "memory_hit");
+    assert_eq!(labels.len(), 4);
+    assert_eq!(*value, DebugValue::Counter(7));
 }
 
 #[test]

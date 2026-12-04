@@ -135,6 +135,8 @@ where
     }
 }
 
+// The handles are only used as parents: they are not registered, so they export no series
+// without the `rpc` label.
 #[derive(Clone)]
 pub struct GrpcMetricsLayer {
     requests_total: Counter,
@@ -177,9 +179,9 @@ impl GrpcMetricsLayer {
     pub fn new(subsystem: &'static str, kind: &'static str) -> Self {
         let labels = Self::default_labels(subsystem, kind);
         Self {
-            requests_total: counter!(parent: GRPC_REQUESTS_TOTAL, labels: [labels]),
-            requests_in_flight: gauge!(parent: GRPC_REQUESTS_IN_FLIGHT, labels: [labels]),
-            request_duration_seconds: histogram!(parent: GRPC_REQUEST_DURATION_SECONDS, labels: [labels]),
+            requests_total: counter!(register_eagerly: false, parent: GRPC_REQUESTS_TOTAL, labels: [labels]),
+            requests_in_flight: gauge!(register_eagerly: false, parent: GRPC_REQUESTS_IN_FLIGHT, labels: [labels]),
+            request_duration_seconds: histogram!(register_eagerly: false, parent: GRPC_REQUEST_DURATION_SECONDS, labels: [labels]),
         }
     }
 
@@ -190,9 +192,9 @@ impl GrpcMetricsLayer {
     ) -> Self {
         let labels = Self::default_labels(subsystem, kind);
         Self {
-            requests_total: counter!(parent: GRPC_REQUESTS_TOTAL, labels: [labels, extra_labels]),
-            requests_in_flight: gauge!(parent: GRPC_REQUESTS_IN_FLIGHT, labels: [labels, extra_labels]),
-            request_duration_seconds: histogram!(parent: GRPC_REQUEST_DURATION_SECONDS, labels: [labels, extra_labels]),
+            requests_total: counter!(register_eagerly: false, parent: GRPC_REQUESTS_TOTAL, labels: [labels, extra_labels]),
+            requests_in_flight: gauge!(register_eagerly: false, parent: GRPC_REQUESTS_IN_FLIGHT, labels: [labels, extra_labels]),
+            request_duration_seconds: histogram!(register_eagerly: false, parent: GRPC_REQUEST_DURATION_SECONDS, labels: [labels, extra_labels]),
         }
     }
 
@@ -389,6 +391,15 @@ mod tests {
         });
 
         let snapshot = snapshotter.snapshot().into_vec();
+        for (composite_key, _, _, _) in &snapshot {
+            let key = composite_key.key();
+            if key.name().starts_with("quickwit_grpc_") {
+                assert!(
+                    key.labels().any(|label| label.key() == "rpc"),
+                    "parent-only layer handle should not be exported: {key:?}"
+                );
+            }
+        }
         let counter_value = |rpc: &str, status: &str, code: &str, metastore_kind: &str| {
             snapshot.iter().find_map(|(composite_key, _, _, value)| {
                 let (_, key) = composite_key.clone().into_parts();

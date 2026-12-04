@@ -463,14 +463,13 @@ mod tests {
             .into_vec()
             .into_iter()
             .filter(|(key, _, _, _)| key.key().name() == "quickwit_feuer_memory_capacity_bytes")
-            .filter_map(|(key, _, _, value)| {
-                let Some(cache_label) = key.key().labels().find(|label| label.key() == "cache")
-                else {
-                    // Typed metric parents are registered without observations.
-                    assert_eq!(value, DebugValue::Gauge(0.0.into()));
-                    return None;
-                };
-                Some((cache_label.value().to_owned(), value))
+            .map(|(key, _, _, value)| {
+                let cache_label = key
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "cache")
+                    .expect("parent should not be exported");
+                (cache_label.value().to_owned(), value)
             })
             .collect();
         assert_eq!(capacities.len(), 3);

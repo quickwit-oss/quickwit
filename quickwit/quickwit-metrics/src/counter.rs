@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::CounterFn;
@@ -30,16 +30,17 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 /// Looks up or creates a `Counter` in the global `COUNTERS` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the process.
+/// The returned counter is not registered with the recorder yet.
 ///
 /// # Recorder-binding invariant
 ///
-/// The `metrics::Counter` handle returned by `register_counter` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent increments.
+/// The `metrics::Counter` handle is registered on first write, or on
+/// creation for children derived at runtime with `counter!(parent: ...)`,
+/// and then stays bound to whichever [`metrics::Recorder`] was active at
+/// that time. If that happens before the production recorder is installed
+/// (e.g. while the noop default is still active), the cached handle will
+/// silently discard all subsequent increments.
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
@@ -47,21 +48,15 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 ///
 /// Prefer the `counter!` macro over calling this directly.
 #[doc(hidden)]
-pub fn __counter_get_or_register(
+pub fn __counter_get_or_create(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static MetricInfo,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Counter {
     let counter_arc = COUNTERS
         .entry(hash)
         .or_insert_with(|| {
-            let (info, key, metadata) = build();
-            let recorder_counter =
-                metrics::with_recorder(|recorder| recorder.register_counter(&key, &metadata));
-            Arc::new(CounterInner::new(hash, info, key, recorder_counter))
+            let (info, key) = build();
+            Arc::new(CounterInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -77,8 +72,9 @@ struct CounterInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided counter handle for the actual recording backend.
-    inner: metrics::Counter,
+    /// Recorder-provided counter handle, registered lazily so that a
+    /// counter only used as a parent never exports a series of its own.
+    inner: OnceLock<metrics::Counter>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicU64,
@@ -92,7 +88,7 @@ impl CounterInner {
         hash: u64,
         info: &'static MetricInfo,
         key: metrics::Key,
-        inner: metrics::Counter,
+        inner: OnceLock<metrics::Counter>,
     ) -> Self {
         Self {
             info,
@@ -101,6 +97,15 @@ impl CounterInner {
             shadow: AtomicU64::new(0),
             hash,
         }
+    }
+
+    /// Returns the recorder handle, registering it on first call.
+    fn recorder_counter(&self) -> &metrics::Counter {
+        self.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_counter(&self.key, self.info.metadata)
+            })
+        })
     }
 }
 
@@ -153,7 +158,12 @@ impl Counter {
         key: metrics::Key,
         inner: metrics::Counter,
     ) -> Self {
-        Self(Arc::new(CounterInner::new(hash, info, key, inner)))
+        Self(Arc::new(CounterInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -166,7 +176,13 @@ impl Counter {
         self.0.hash
     }
 
-    /// Returns the [`metrics::Key`] (name + labels) this counter was
+    /// Registers the counter with the recorder if it is not registered yet.
+    #[doc(hidden)]
+    pub fn __register(&self) {
+        self.0.recorder_counter();
+    }
+
+    /// Returns the [`metrics::Key`] (name + labels) this counter is
     /// registered with.
     pub fn key(&self) -> &metrics::Key {
         &self.0.key
@@ -175,7 +191,7 @@ impl Counter {
     /// Adds `value` to the counter and its shadow atomic.
     pub fn inc_by(&self, value: u64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.0.recorder_counter().increment(value);
     }
 
     /// Increments the counter by 1 and its shadow atomic.
@@ -190,7 +206,7 @@ impl Counter {
     /// the current one, preserving counter monotonicity.
     pub fn absolute(&self, value: u64) {
         self.0.shadow.fetch_max(value, Ordering::Relaxed);
-        self.0.inner.absolute(value);
+        self.0.recorder_counter().absolute(value);
     }
 
     /// Returns the current counter value from the shadow atomic.
@@ -213,7 +229,12 @@ impl Counter {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local counters never enter the DashMap.
-        let inner = CounterInner::new(0, &INFO, KEY.clone(), metrics::Counter::noop());
+        let inner = CounterInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Counter::noop()),
+        );
         Counter(Arc::new(inner))
     }
 }
@@ -252,11 +273,20 @@ impl CounterFn for Counter {
 /// # Parent extension
 ///
 /// Derives a child counter from an existing one, inheriting its name and
-/// labels while appending additional (possibly dynamic) labels.
+/// labels while appending additional (possibly dynamic) labels. The child is
+/// registered with the recorder on creation, so it exports 0 until its first
+/// write. The parent is not registered.
 ///
 /// ```ignore
 /// let child = counter!(parent: base, "region" => region);
 /// child.inc();
+/// ```
+///
+/// Prefix with `register_eagerly: false` to defer registration to the first
+/// write, for a child that is only used as a parent:
+///
+/// ```ignore
+/// let per_service = counter!(register_eagerly: false, parent: base, labels: [service]);
 /// ```
 #[macro_export]
 macro_rules! counter {
@@ -280,7 +310,7 @@ macro_rules! counter {
         );
         $crate::__metric_declaration!(
             metric_type: $crate::Counter,
-            register_fn: $crate::__counter_get_or_register,
+            get_or_create_fn: $crate::__counter_get_or_create,
             metric_info: &INFO
             $(, $label => $value)*
         )
@@ -345,9 +375,27 @@ macro_rules! counter {
         parent: $parent:expr,
         $($label:literal => $value:expr),+ $(,)?
     ) => {
+        $crate::counter!(register_eagerly: true, parent: $parent, $($label => $value),+)
+    };
+
+    // Parent extension via one or more pre-built Labels<N> bundles.
+    (
+        parent: $parent:expr,
+        labels: [$($labels:expr),+ $(,)?] $(,)?
+    ) => {
+        $crate::counter!(register_eagerly: true, parent: $parent, labels: [$($labels),+])
+    };
+
+    // Parent extension with an explicit registration mode, in both label forms.
+    (
+        register_eagerly: $register_eagerly:literal,
+        parent: $parent:expr,
+        $($label:literal => $value:expr),+ $(,)?
+    ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Counter,
-            register_fn: $crate::__counter_get_or_register,
+            get_or_create_fn: $crate::__counter_get_or_create,
+            register_eagerly: $register_eagerly,
             parent: $parent,
             metric_info: $parent.__info(),
             // Seed with parent hash, fold in each (name, value) pair.
@@ -357,14 +405,15 @@ macro_rules! counter {
         )
     };
 
-    // Parent extension via one or more pre-built Labels<N> bundles.
     (
+        register_eagerly: $register_eagerly:literal,
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
     ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Counter,
-            register_fn: $crate::__counter_get_or_register,
+            get_or_create_fn: $crate::__counter_get_or_create,
+            register_eagerly: $register_eagerly,
             parent: $parent,
             metric_info: $parent.__info(),
             hash: $crate::__key_hash(
@@ -379,14 +428,17 @@ macro_rules! counter {
 
 /// A lazily-initialized [`Counter`].
 ///
-/// The counter is registered with the recorder on first access.
+/// The counter is registered with the recorder on first write, so a static
+/// only used as a parent never exports a series of its own.
 /// See [`lazy_counter!`][macro@crate::lazy_counter] for the recommended way to construct this type.
 pub type LazyCounter = LazyLock<Counter>;
 
 /// Wraps a [`counter!`] invocation in a [`LazyCounter`].
 ///
 /// Accepts exactly the same arguments as [`counter!`] and produces a
-/// `LazyCounter` (i.e. `LazyLock<Counter>`).
+/// `LazyCounter` (i.e. `LazyLock<Counter>`). Unlike `counter!(parent: ...)`,
+/// a lazy child is registered with the recorder on first write rather than
+/// on creation.
 ///
 /// # Example
 ///
@@ -408,6 +460,12 @@ pub type LazyCounter = LazyLock<Counter>;
 /// ```
 #[macro_export]
 macro_rules! lazy_counter {
+    // Forcing the static does not mean it will be written: it may only be used as a parent.
+    (parent: $($arg:tt)+) => {
+        $crate::LazyCounter::new(|| {
+            $crate::counter!(register_eagerly: false, parent: $($arg)+)
+        })
+    };
     ($($arg:tt)*) => {
         $crate::LazyCounter::new(|| {
             $crate::counter!($($arg)*)
