@@ -211,12 +211,33 @@ fn is_cluster_pipeline_cap_enabled() -> bool {
 }
 
 /// The "shard budget" is the remaining number of shards the ingest controller can open. This only
-/// applies if the cap limiting the number of pipelines to the number of CPUs is on. In that case,
-/// the given the number of CPUs, the current number of pipelines, and the number of shards per
-/// pipeline, compute the number of pipelines we can still add, and convert that to the maximum
-/// number of shards that can be opened. This will not be perfectly precise, because the scheduling
-/// algorithm is not perfect. It's ok to be off by ~1, as this cap is mostly a safety precaution
-/// rather than an airtight requirement.
+/// applies if the cap limiting the number of pipelines to the number of CPUs is on. It's a shard
+/// budget because the way to control the number of pipelines is to control the number of shards.
+///
+/// Each pipeline has a max shard count. One simple parameter to compute is the max shard count x
+/// the number of remaining unused CPUs.
+///
+/// However, shard placement and pipeline scheduling happen separately and thus are not predictable.
+/// It is possible to end up with pipelines that are not full. This needs to be accounted for as
+/// well, or we'll open too many shards and end up with a lot more pipelines than the limit.
+///
+/// To do this, we need to take into account the worst case - an indexer receives a number of shards
+/// that doesn't divide evenly into full pipelines, which produces 'wasted' pipelines.
+/// Example: if we have 2 indexers with 4 vcpus each and 3 total pipelines, we have 5 free
+/// pipelines. At 3 shards per pipeline, that means our best case is 15 more shards. However, if we
+/// place them as 7 shards on one indexer and 8 on the other, we could end up with 3 more pipelines
+/// on the first indexer (3 in one pipeline, 3 in a second pipeline, and a third pipeline for the
+/// leftover shard), and 3 pipelines in the other (3, 3, 2), which is 6 more pipelines, and puts us
+/// over the cap.
+///
+/// So instead, we compute the max of:
+/// * while still packing pipelines, what would happen if every new pipeline on an indexer was as
+///   wasteful as possible: all pipelines full, except for a last one with one shard
+///
+/// * every pipeline only gets one shard (no packing, the worst case)
+///
+/// This is not airtight. The point is to provide a good, not best, effort to reasonably limit the
+/// number of pipelines in the cluster, rather than an airtight ceiling.
 fn compute_shard_budget(
     physical_plan: &PhysicalIndexingPlan,
     sources: &[SourceToSchedule],
@@ -226,23 +247,33 @@ fn compute_shard_budget(
     if !is_cluster_pipeline_cap_enabled {
         return None;
     }
-    let num_cpu_millis: u32 = indexers
-        .iter()
-        .filter(|indexer| indexer.ingester_status == IngesterStatus::Ready)
-        .map(|indexer| indexer.indexing_capacity.cpu_millis())
-        .sum();
-    let num_cpus = (num_cpu_millis / 1_000) as usize;
+    let mut num_ready_indexers = 0;
+    let mut num_cpu_millis = 0;
+    for indexer in indexers {
+        if indexer.ingester_status == IngesterStatus::Ready {
+            num_ready_indexers += 1;
+            num_cpu_millis += indexer.indexing_capacity.cpu_millis() as usize;
+        }
+    }
+    let num_cpus = num_cpu_millis / 1_000;
     let num_pipelines: usize = physical_plan
         .indexing_tasks_per_indexer()
         .values()
         .map(Vec::len)
         .sum();
-    let max_num_shards_per_pipeline = sources
+    let num_slots_per_pipeline = sources
         .iter()
         .map(|source| compute_max_num_shards_per_pipeline(&source.source_type).get() as usize)
-        .max()
+        .min()
         .unwrap_or(1);
-    Some(num_cpus.saturating_sub(num_pipelines) * max_num_shards_per_pipeline)
+    let num_free_pipelines = num_cpus.saturating_sub(num_pipelines);
+    let num_free_slots = num_free_pipelines * num_slots_per_pipeline;
+    let num_wasted_slots = num_ready_indexers * (num_slots_per_pipeline - 1);
+    Some(
+        num_free_slots
+            .saturating_sub(num_wasted_slots)
+            .max(num_free_pipelines),
+    )
 }
 
 /// Computes the CPU load associated to a single shard of a given index.
@@ -1748,52 +1779,55 @@ mod tests {
             mock_indexer_node_info("indexer-2", IngesterStatus::Ready),
             mock_indexer_node_info("indexer-3", IngesterStatus::Retiring),
         ];
-        let source_uid = SourceUid {
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-        };
-        let indexer_id = NodeId::from_str("indexer-1");
-        let mut physical_plan =
-            PhysicalIndexingPlan::with_indexer_ids(std::slice::from_ref(&indexer_id));
-        for _ in 0..3 {
-            let indexing_task = IndexingTask {
-                index_uid: Some(source_uid.index_uid.clone()),
-                source_id: source_uid.source_id.clone(),
-                pipeline_uid: Some(PipelineUid::random()),
-                shard_ids: vec![ShardId::from(1)],
-                params_fingerprint: 0,
-            };
-            physical_plan.add_indexing_task(&indexer_id, indexing_task);
-        }
-        let local_source = SourceToSchedule {
-            source_uid: source_uid.clone(),
-            source_type: SourceToScheduleType::Local {
-                shard_ids: vec![ShardId::from(1)],
+        let source = |source_type| SourceToSchedule {
+            source_uid: SourceUid {
+                index_uid: IndexUid::for_test("test-index", 0),
+                source_id: "test-source".to_string(),
             },
+            source_type,
             params_fingerprint: 0,
         };
-        let sharded_source = SourceToSchedule {
-            source_uid,
-            source_type: SourceToScheduleType::Sharded {
-                shard_ids: vec![ShardId::from(1)],
-                load_per_shard: NonZeroU32::new(1_000).unwrap(),
-            },
-            params_fingerprint: 0,
+        let local = source(SourceToScheduleType::Local {
+            shard_ids: vec![ShardId::from(1)],
+        });
+        let sharded = source(SourceToScheduleType::Sharded {
+            shard_ids: vec![ShardId::from(1)],
+            load_per_shard: NonZeroU32::new(1_000).unwrap(),
+        });
+        let plan_with_pipelines = |num_pipelines| {
+            let mut physical_plan = PhysicalIndexingPlan::with_indexer_ids(&[]);
+            for _ in 0..num_pipelines {
+                physical_plan
+                    .add_indexing_task(&NodeId::from_str("indexer-1"), IndexingTask::default());
+            }
+            physical_plan
         };
+        let sources = [local, sharded];
+        let three_pipelines = plan_with_pipelines(3);
+        let seven_pipelines = plan_with_pipelines(7);
+
         assert_eq!(
-            compute_shard_budget(&physical_plan, &[], &indexers, false),
+            compute_shard_budget(&three_pipelines, &sources, &indexers, false),
             None
         );
         assert_eq!(
-            compute_shard_budget(&physical_plan, &[local_source], &indexers, true),
+            compute_shard_budget(&three_pipelines, &sources[..1], &indexers, true),
             Some(5)
         );
         assert_eq!(
-            compute_shard_budget(&physical_plan, &[sharded_source], &indexers, true),
-            Some(15)
+            compute_shard_budget(&three_pipelines, &sources[1..], &indexers, true),
+            Some(11)
         );
         assert_eq!(
-            compute_shard_budget(&physical_plan, &[], &indexers[2..], true),
+            compute_shard_budget(&three_pipelines, &sources, &indexers, true),
+            Some(5)
+        );
+        assert_eq!(
+            compute_shard_budget(&seven_pipelines, &sources[1..], &indexers, true),
+            Some(1)
+        );
+        assert_eq!(
+            compute_shard_budget(&seven_pipelines, &sources[1..], &indexers[2..], true),
             Some(0)
         );
     }
