@@ -31,17 +31,13 @@ jobs:
     # Setting a containing will require to fix the QW_S3_ENDPOINT to http://localstack:4566
     services:
       localstack:
-        image: localstack/localstack:4.14.0
+        image: floci/floci:2.6.0
         ports:
           - "4566:4566"
-          - "4571:4571"
-          - "8080:8080"
-        env:
-          SERVICES: kinesis,s3,sqs
         options: >-
-          --health-cmd "curl -k https://localhost:4566"
-          --health-interval 10s
-          --health-timeout 5s
+          --health-cmd /usr/local/bin/healthcheck.sh
+          --health-interval 5s
+          --health-timeout 3s
           --health-retries 5
 
       postgres:
