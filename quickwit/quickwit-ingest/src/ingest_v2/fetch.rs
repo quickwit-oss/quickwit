@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::{BufMut, BytesMut};
 use bytesize::ByteSize;
@@ -35,6 +36,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
+use super::metrics::{FETCH_TASK_MICROS_SEND, FETCH_TASK_MICROS_WAIT_NEW_DATA};
 use super::models::ShardStatus;
 use super::state::{track_acquire_lock, warn_on_long_lock_hold};
 use crate::mrecordlog_async::MultiRecordLogAsync;
@@ -120,9 +122,14 @@ impl FetchStreamTask {
         };
 
         loop {
-            if has_drained_queue && self.shard_status_rx.changed().await.is_err() {
-                // The shard was dropped.
-                break;
+            if has_drained_queue {
+                let wait_new_data_started_at = Instant::now();
+                if self.shard_status_rx.changed().await.is_err() {
+                    // The shard was dropped.
+                    break;
+                }
+                FETCH_TASK_MICROS_WAIT_NEW_DATA
+                    .inc_by(wait_new_data_started_at.elapsed().as_micros() as u64);
             }
             has_drained_queue = true;
 
@@ -181,12 +188,14 @@ impl FetchStreamTask {
                 };
                 let fetch_message = FetchMessage::new_payload(fetch_payload);
 
-                if self
+                let send_started_at = Instant::now();
+                let send_result = self
                     .fetch_message_tx
                     .send(Ok(fetch_message), batch_size)
-                    .await
-                    .is_err()
-                {
+                    .await;
+                FETCH_TASK_MICROS_SEND.inc_by(send_started_at.elapsed().as_micros() as u64);
+
+                if send_result.is_err() {
                     // The consumer was dropped.
                     return;
                 }
