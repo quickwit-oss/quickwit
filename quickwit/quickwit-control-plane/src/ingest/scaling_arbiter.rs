@@ -14,9 +14,11 @@
 
 use std::num::NonZeroUsize;
 
-use quickwit_common::shared_consts;
+use quickwit_common::{rate_limited_error, shared_consts};
 use quickwit_config::IngestApiConfig;
+use tokio::sync::watch;
 
+use crate::metrics::SCALE_UPS_DENIED_TOTAL;
 use crate::model::ShardStats;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -46,10 +48,15 @@ pub(crate) struct ScalingArbiter {
     shard_scale_up_factor: f32,
     // The max number of shards that can be closed in one scale down operation.
     shard_scale_down_step: NonZeroUsize,
+    // The number of shards scale ups may still open across the cluster, `None` if unbounded.
+    shard_budget_rx: watch::Receiver<Option<usize>>,
 }
 
 impl ScalingArbiter {
-    pub fn new(ingest_api_config: &IngestApiConfig) -> ScalingArbiter {
+    pub fn new(
+        ingest_api_config: &IngestApiConfig,
+        shard_budget_rx: watch::Receiver<Option<usize>>,
+    ) -> ScalingArbiter {
         let max_shard_throughput_mib_per_sec: f32 =
             ingest_api_config.shard_throughput_limit.as_u64() as f32 / shared_consts::MIB as f32;
         ScalingArbiter {
@@ -61,7 +68,23 @@ impl ScalingArbiter {
                 * ingest_api_config.shard_scale_down_ratio,
             shard_scale_down_step: ingest_api_config.shard_scale_down_step,
             shard_scale_up_factor: ingest_api_config.shard_scale_up_factor,
+            shard_budget_rx,
         }
+    }
+
+    /// Limits a scale up to the shard budget published by the indexing scheduler.
+    fn clamp_to_shard_budget(&self, num_shards_to_open: usize) -> usize {
+        let Some(shard_budget) = *self.shard_budget_rx.borrow() else {
+            return num_shards_to_open;
+        };
+        if shard_budget == 0 {
+            rate_limited_error!(
+                limit_per_min = 6,
+                "failed to scale up shards: cluster shard budget exhausted"
+            );
+            SCALE_UPS_DENIED_TOTAL.inc();
+        }
+        num_shards_to_open.min(shard_budget)
     }
 
     /// Computes the maximum number of shards we can have without going below
@@ -122,7 +145,11 @@ impl ScalingArbiter {
             let target_num_shards = usize::max(min_shards.get(), new_calculated_num_shards);
 
             if target_num_shards > shard_stats.num_open_shards {
-                let num_shards_to_open = target_num_shards - shard_stats.num_open_shards;
+                let num_shards_to_open =
+                    self.clamp_to_shard_budget(target_num_shards - shard_stats.num_open_shards);
+                if num_shards_to_open == 0 {
+                    return None;
+                }
                 let scaling_mode = ScalingMode::Up(num_shards_to_open);
                 return Some(scaling_mode);
             }
@@ -149,14 +176,52 @@ mod tests {
     use bytesize::ByteSize;
     use quickwit_config::IngestApiConfig;
 
-    use super::{ScalingArbiter, ScalingMode};
+    use super::{ScalingArbiter, ScalingMode, watch};
     use crate::model::ShardStats;
+
+    fn unbounded_shard_budget_rx() -> watch::Receiver<Option<usize>> {
+        watch::channel(None).1
+    }
 
     fn scaling_arbiter_for_test(shard_scale_up_factor: f32) -> ScalingArbiter {
         let mut ingest_api_config = IngestApiConfig::default();
         ingest_api_config.shard_throughput_limit = ByteSize::mib(10);
         ingest_api_config.shard_scale_up_factor = shard_scale_up_factor;
-        ScalingArbiter::new(&ingest_api_config)
+        ScalingArbiter::new(&ingest_api_config, unbounded_shard_budget_rx())
+    }
+
+    #[test]
+    fn test_scaling_arbiter_respects_shard_budget() {
+        let mut ingest_api_config = IngestApiConfig::default();
+        ingest_api_config.shard_throughput_limit = ByteSize::mib(10);
+        ingest_api_config.shard_scale_up_factor = 2.0;
+        let hot_shard_stats = ShardStats {
+            num_open_shards: 2,
+            num_closed_shards: 0,
+            avg_short_term_ingestion_rate: 9.0,
+            avg_long_term_ingestion_rate: 9.0,
+        };
+        let min_shards = NonZeroUsize::MIN;
+
+        let scaling_arbiter = ScalingArbiter::new(&ingest_api_config, unbounded_shard_budget_rx());
+        assert_eq!(
+            scaling_arbiter.should_scale(hot_shard_stats, min_shards),
+            Some(ScalingMode::Up(2))
+        );
+        let scaling_arbiter = ScalingArbiter::new(&ingest_api_config, watch::channel(Some(1)).1);
+        assert_eq!(
+            scaling_arbiter.should_scale(hot_shard_stats, min_shards),
+            Some(ScalingMode::Up(1))
+        );
+        let scaling_arbiter = ScalingArbiter::new(&ingest_api_config, watch::channel(Some(0)).1);
+        assert_eq!(
+            scaling_arbiter.should_scale(hot_shard_stats, min_shards),
+            None
+        );
+        assert_eq!(
+            scaling_arbiter.should_scale(hot_shard_stats, NonZeroUsize::new(3).unwrap()),
+            Some(ScalingMode::Up(1))
+        );
     }
 
     #[test]
@@ -484,7 +549,8 @@ mod tests {
         ingest_api_config.shard_scale_up_short_term_ratio = 0.5;
         ingest_api_config.shard_scale_up_long_term_ratio = 0.25;
         ingest_api_config.shard_scale_down_ratio = 0.1;
-        let custom_scaling_arbiter = ScalingArbiter::new(&ingest_api_config);
+        let custom_scaling_arbiter =
+            ScalingArbiter::new(&ingest_api_config, unbounded_shard_budget_rx());
         let default_scaling_arbiter = scaling_arbiter_for_test(2.0);
         let min_shards = NonZeroUsize::MIN;
 
@@ -526,7 +592,7 @@ mod tests {
         let mut ingest_api_config = IngestApiConfig::default();
         ingest_api_config.shard_throughput_limit = ByteSize::mib(10);
         ingest_api_config.shard_scale_down_step = NonZeroUsize::new(3).unwrap();
-        let scaling_arbiter = ScalingArbiter::new(&ingest_api_config);
+        let scaling_arbiter = ScalingArbiter::new(&ingest_api_config, unbounded_shard_budget_rx());
 
         let shard_stats = ShardStats {
             num_open_shards: 10,

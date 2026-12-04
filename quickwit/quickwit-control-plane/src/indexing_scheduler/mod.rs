@@ -39,6 +39,7 @@ use scheduling::{
     is_shard_in_same_zone,
 };
 use serde::Serialize;
+use tokio::sync::watch::{Receiver, Sender};
 use tracing::{debug, info, warn};
 use ulid::Ulid;
 
@@ -127,6 +128,7 @@ pub struct IndexingScheduler {
     indexer_pool: IndexerPool,
     state: IndexingSchedulerState,
     pub(crate) next_rebuild_tracker: RebuildNotifier,
+    shard_budget_tx: Sender<Option<usize>>,
 }
 
 impl fmt::Debug for IndexingScheduler {
@@ -197,6 +199,50 @@ fn is_local_single_shard_pipelines_enabled() -> bool {
         quickwit_common::get_bool_from_env("QW_ENABLE_LOCAL_SINGLE_SHARD_PIPELINES", false)
     });
     *IS_LOCAL_SINGLE_SHARD_PIPELINES_ENABLED
+}
+
+/// When enabled, the total number of pipelines in the cluster cannot exceed the total number of
+/// indexer CPUs.
+fn is_cluster_pipeline_cap_enabled() -> bool {
+    static IS_CLUSTER_PIPELINE_CAP_ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        quickwit_common::get_bool_from_env("QW_ENABLE_CLUSTER_PIPELINE_CAP", false)
+    });
+    *IS_CLUSTER_PIPELINE_CAP_ENABLED
+}
+
+/// The "shard budget" is the remaining number of shards the ingest controller can open. This only
+/// applies if the cap limiting the number of pipelines to the number of CPUs is on. In that case,
+/// the given the number of CPUs, the current number of pipelines, and the number of shards per
+/// pipeline, compute the number of pipelines we can still add, and convert that to the maximum
+/// number of shards that can be opened. This will not be perfectly precise, because the scheduling
+/// algorithm is not perfect. It's ok to be off by ~1, as this cap is mostly a safety precaution
+/// rather than an airtight requirement.
+fn compute_shard_budget(
+    physical_plan: &PhysicalIndexingPlan,
+    sources: &[SourceToSchedule],
+    indexers: &[IndexerPoolEntry],
+    is_cluster_pipeline_cap_enabled: bool,
+) -> Option<usize> {
+    if !is_cluster_pipeline_cap_enabled {
+        return None;
+    }
+    let num_cpu_millis: u32 = indexers
+        .iter()
+        .filter(|indexer| indexer.ingester_status == IngesterStatus::Ready)
+        .map(|indexer| indexer.indexing_capacity.cpu_millis())
+        .sum();
+    let num_cpus = (num_cpu_millis / 1_000) as usize;
+    let num_pipelines: usize = physical_plan
+        .indexing_tasks_per_indexer()
+        .values()
+        .map(Vec::len)
+        .sum();
+    let max_num_shards_per_pipeline = sources
+        .iter()
+        .map(|source| compute_max_num_shards_per_pipeline(&source.source_type).get() as usize)
+        .max()
+        .unwrap_or(1);
+    Some(num_cpus.saturating_sub(num_pipelines) * max_num_shards_per_pipeline)
 }
 
 /// Computes the CPU load associated to a single shard of a given index.
@@ -408,7 +454,12 @@ impl IndexingScheduler {
             indexer_pool,
             state: IndexingSchedulerState::default(),
             next_rebuild_tracker: RebuildNotifier::default(),
+            shard_budget_tx: Sender::new(None),
         }
+    }
+
+    pub(crate) fn shard_budget_rx(&self) -> Receiver<Option<usize>> {
+        self.shard_budget_tx.subscribe()
     }
 
     pub fn observable_state(&self) -> IndexingSchedulerState {
@@ -471,6 +522,14 @@ impl IndexingScheduler {
             &shard_locations,
             can_optimize_plan,
         );
+        let shard_budget = compute_shard_budget(
+            &new_physical_plan,
+            &sources,
+            &indexers,
+            is_cluster_pipeline_cap_enabled(),
+        );
+        self.shard_budget_tx.send_replace(shard_budget);
+
         let shard_locality_metrics =
             get_shard_locality_metrics(&new_physical_plan, &shard_locations, &indexer_infos);
         shard_locality_metrics.publish();
@@ -1680,6 +1739,63 @@ mod tests {
         let scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let selected = scheduler.select_ready_or_retiring_indexers();
         assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn test_compute_shard_budget() {
+        let indexers = vec![
+            mock_indexer_node_info("indexer-1", IngesterStatus::Ready),
+            mock_indexer_node_info("indexer-2", IngesterStatus::Ready),
+            mock_indexer_node_info("indexer-3", IngesterStatus::Retiring),
+        ];
+        let source_uid = SourceUid {
+            index_uid: IndexUid::for_test("test-index", 0),
+            source_id: "test-source".to_string(),
+        };
+        let indexer_id = NodeId::from_str("indexer-1");
+        let mut physical_plan =
+            PhysicalIndexingPlan::with_indexer_ids(std::slice::from_ref(&indexer_id));
+        for _ in 0..3 {
+            let indexing_task = IndexingTask {
+                index_uid: Some(source_uid.index_uid.clone()),
+                source_id: source_uid.source_id.clone(),
+                pipeline_uid: Some(PipelineUid::random()),
+                shard_ids: vec![ShardId::from(1)],
+                params_fingerprint: 0,
+            };
+            physical_plan.add_indexing_task(&indexer_id, indexing_task);
+        }
+        let local_source = SourceToSchedule {
+            source_uid: source_uid.clone(),
+            source_type: SourceToScheduleType::Local {
+                shard_ids: vec![ShardId::from(1)],
+            },
+            params_fingerprint: 0,
+        };
+        let sharded_source = SourceToSchedule {
+            source_uid,
+            source_type: SourceToScheduleType::Sharded {
+                shard_ids: vec![ShardId::from(1)],
+                load_per_shard: NonZeroU32::new(1_000).unwrap(),
+            },
+            params_fingerprint: 0,
+        };
+        assert_eq!(
+            compute_shard_budget(&physical_plan, &[], &indexers, false),
+            None
+        );
+        assert_eq!(
+            compute_shard_budget(&physical_plan, &[local_source], &indexers, true),
+            Some(5)
+        );
+        assert_eq!(
+            compute_shard_budget(&physical_plan, &[sharded_source], &indexers, true),
+            Some(15)
+        );
+        assert_eq!(
+            compute_shard_budget(&physical_plan, &[], &indexers[2..], true),
+            Some(0)
+        );
     }
 
     #[test]
