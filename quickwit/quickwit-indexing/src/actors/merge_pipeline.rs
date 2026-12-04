@@ -406,6 +406,9 @@ impl MergePipeline {
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
         let Some(handles) = self.handles_opt.as_mut() else {
+            if self.shutdown_initiated {
+                return Err(ActorExitStatus::Success);
+            }
             return Ok(());
         };
         // While we check if the actor has terminated or not, we do not check for progress
@@ -417,6 +420,9 @@ impl MergePipeline {
             Health::Healthy => {}
             Health::FailureOrUnhealthy => {
                 self.terminate().await;
+                if self.shutdown_initiated {
+                    return Err(ActorExitStatus::Success);
+                }
                 ctx.schedule_self_msg(*quickwit_actors::HEARTBEAT, Spawn { retry_count: 0 });
             }
             Health::Success => {
@@ -508,8 +514,8 @@ impl Handler<FinishPendingMergesAndShutdownPipeline> for MergePipeline {
                 .send_message(RunFinalizeMergePolicyAndQuit)
                 .await;
         } else {
-            // we won't respawn the pipeline in the future, so there is nothing
-            // to do here.
+            // Pipeline is already terminated and won't be respawned, so exit cleanly.
+            return Err(ActorExitStatus::Success);
         }
         Ok(())
     }
@@ -525,7 +531,7 @@ impl Handler<Spawn> for MergePipeline {
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
         if self.shutdown_initiated {
-            return Ok(());
+            return Err(ActorExitStatus::Success);
         }
         if self.handles_opt.is_some() {
             return Ok(());
