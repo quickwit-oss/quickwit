@@ -40,25 +40,34 @@ pub(super) struct IngesterNode {
 }
 
 impl IngesterNode {
+    fn is_unavailable(&self, ingester_pool: &IngesterPool) -> bool {
+        if self.open_shard_count == 0 {
+            return false;
+        }
+        match ingester_pool.get(&self.node_id) {
+            Some(ingester) => {
+                !ingester.status.is_ready()
+                    || (self.capacity_score == 0 && ingester.generation_id == self.generation_id)
+            }
+            None => true,
+        }
+    }
+
     fn is_routing_candidate(
         &self,
         ingester_pool: &IngesterPool,
-        unavailable_ingesters: &mut HashSet<NodeId>,
+        unavailable_ingesters: &HashSet<NodeId>,
     ) -> bool {
-        if self.capacity_score == 0 || self.open_shard_count == 0 {
+        if self.open_shard_count == 0 || unavailable_ingesters.contains(&self.node_id) {
             return false;
         }
-        if unavailable_ingesters.contains(&self.node_id) {
+        if self.is_unavailable(ingester_pool) {
             return false;
         }
-        let Some(ingester) = ingester_pool
+        ingester_pool
             .get(&self.node_id)
-            .filter(|ingester| ingester.status.is_ready())
-        else {
-            unavailable_ingesters.insert(self.node_id.clone());
-            return false;
-        };
-        ingester.generation_id == self.generation_id
+            .map(|ingester| ingester.generation_id == self.generation_id)
+            .unwrap_or(false)
     }
 }
 
@@ -105,20 +114,6 @@ fn pick_from(candidates: Vec<&IngesterNode>) -> Option<&IngesterNode> {
     }
 }
 
-fn is_ingester_eligible(
-    node: &IngesterNode,
-    ingester_pool: &IngesterPool,
-    unavailable_ingesters: &HashSet<NodeId>,
-) -> bool {
-    node.capacity_score > 0
-        && node.open_shard_count > 0
-        && ingester_pool
-            .get(&node.node_id)
-            .map(|entry| entry.status.is_ready() && entry.generation_id == node.generation_id)
-            .unwrap_or(false)
-        && !unavailable_ingesters.contains(&node.node_id)
-}
-
 impl RoutingEntry {
     /// Pick an ingester node to persist the request to. Uses power of two choices based on reported
     /// ingester capacity, if more than one eligible node exists. Prefers nodes in the same
@@ -132,7 +127,7 @@ impl RoutingEntry {
         let (local_ingesters, remote_ingesters): (Vec<&IngesterNode>, Vec<&IngesterNode>) = self
             .nodes
             .values()
-            .filter(|node| is_ingester_eligible(node, ingester_pool, unavailable_ingesters))
+            .filter(|node| node.is_routing_candidate(ingester_pool, unavailable_ingesters))
             .partition(|node| {
                 let node_az = ingester_pool
                     .get(&node.node_id)
@@ -218,15 +213,13 @@ impl RoutingTable {
     }
 
     /// Returns `true` if the entry has at least one routing candidate, i.e. an available node with
-    /// at least one open shard and a capacity score greater than 0. As it scans the entry, it
-    /// records any ingester that has open shards but is no longer in the ingester pool or is not
-    /// ready into `unavailable_ingesters`, so they can be reported to the control plane.
+    /// at least one open shard and a capacity score greater than 0.
     pub fn has_any_routing_candidate(
         &self,
         index_id: &str,
         source_id: &str,
         ingester_pool: &IngesterPool,
-        unavailable_ingesters: &mut HashSet<NodeId>,
+        unavailable_ingesters: &HashSet<NodeId>,
     ) -> bool {
         let key = (index_id.to_string(), source_id.to_string());
         let Some(entry) = self.table.get(&key) else {
@@ -236,14 +229,19 @@ impl RoutingTable {
         if !entry.seeded_from_cp {
             return false;
         }
-        // We scan every node (rather than short-circuiting with `any`) so that all unavailable
-        // nodes are recorded and reported to the control plane in a single round.
-        let mut has_any_candidate = false;
+        entry
+            .nodes
+            .values()
+            .any(|node| node.is_routing_candidate(ingester_pool, unavailable_ingesters))
+    }
 
-        for node in entry.nodes.values() {
-            has_any_candidate |= node.is_routing_candidate(ingester_pool, unavailable_ingesters);
-        }
-        has_any_candidate
+    pub fn unavailable_ingesters(&self, ingester_pool: &IngesterPool) -> HashSet<NodeId> {
+        self.table
+            .values()
+            .flat_map(|entry| entry.nodes.values())
+            .filter(|node| node.is_unavailable(ingester_pool))
+            .map(|node| node.node_id.clone())
+            .collect()
     }
 
     /// Applies a capacity update from the IngesterCapacityScoreUpdate broadcast. This is the
@@ -392,48 +390,41 @@ mod tests {
     fn test_ingester_node_is_routing_candidate() {
         let pool = IngesterPool::default();
         pool.insert(NodeId::from_str("node-1"), mocked_ingester(None));
+        let no_unavailable_ingesters = HashSet::new();
 
-        // No capacity or no open shards: not a routing candidate, not reported as unavailable.
-        let mut unavailable_ingesters = HashSet::new();
         assert!(
-            !ingester_node("node-1", 0, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
+            ingester_node("node-1", 5, 3).is_routing_candidate(&pool, &no_unavailable_ingesters)
         );
         assert!(
-            !ingester_node("node-1", 5, 0).is_routing_candidate(&pool, &mut unavailable_ingesters)
+            !ingester_node("node-1", 0, 3).is_routing_candidate(&pool, &no_unavailable_ingesters)
         );
-        assert!(unavailable_ingesters.is_empty());
-
-        // Open shards and a ready ingester: open, not reported as unavailable.
         assert!(
-            ingester_node("node-1", 5, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
+            !ingester_node("node-1", 5, 0).is_routing_candidate(&pool, &no_unavailable_ingesters)
         );
-        assert!(unavailable_ingesters.is_empty());
-
-        // Open shards but the ingester is missing from the pool: not open, reported as unavailable.
         assert!(
-            !ingester_node("node-2", 5, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
-        );
-        assert_eq!(
-            unavailable_ingesters,
-            HashSet::from([NodeId::from_str("node-2")])
+            !ingester_node("node-2", 5, 3).is_routing_candidate(&pool, &no_unavailable_ingesters)
         );
 
-        // A ingester already known to be unavailable is skipped without re-inserting.
-        assert!(
-            !ingester_node("node-2", 5, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
-        );
-        assert_eq!(
-            unavailable_ingesters,
-            HashSet::from([NodeId::from_str("node-2")])
-        );
+        let unavailable_ingesters = HashSet::from([NodeId::from_str("node-1")]);
+        assert!(!ingester_node("node-1", 5, 3).is_routing_candidate(&pool, &unavailable_ingesters));
 
-        let mut unavailable_ingesters = HashSet::new();
         let mismatched = IngesterNode {
             generation_id: GenerationId::from(2u64),
             ..ingester_node("node-1", 5, 3)
         };
-        assert!(!mismatched.is_routing_candidate(&pool, &mut unavailable_ingesters));
-        assert!(unavailable_ingesters.is_empty());
+        assert!(!mismatched.is_routing_candidate(&pool, &no_unavailable_ingesters));
+
+        assert!(!ingester_node("node-1", 5, 3).is_unavailable(&pool));
+        assert!(ingester_node("node-1", 0, 3).is_unavailable(&pool));
+        assert!(ingester_node("node-2", 5, 3).is_unavailable(&pool));
+        assert!(!ingester_node("node-2", 5, 0).is_unavailable(&pool));
+        assert!(!ingester_node("node-1", 0, 0).is_unavailable(&pool));
+
+        let mismatched_full = IngesterNode {
+            generation_id: GenerationId::from(2u64),
+            ..ingester_node("node-1", 0, 3)
+        };
+        assert!(!mismatched_full.is_unavailable(&pool));
     }
 
     #[test]
@@ -546,7 +537,7 @@ mod tests {
             "test-index",
             "test-source",
             &pool,
-            &mut HashSet::new()
+            &HashSet::new()
         ));
 
         table.apply_capacity_update(
@@ -588,54 +579,53 @@ mod tests {
 
         // Neither node is in the pool: both ingesters are recorded as unavailable and reported to
         // the control plane.
-        let mut unavailable_ingesters: HashSet<NodeId> = HashSet::new();
+        let unavailable_ingesters: HashSet<NodeId> = HashSet::new();
         assert!(!table.has_any_routing_candidate(
             "test-index",
             "test-source",
             &pool,
-            &mut unavailable_ingesters
+            &unavailable_ingesters
         ));
-        assert_eq!(unavailable_ingesters.len(), 2);
-        assert!(unavailable_ingesters.contains(&NodeId::from_str("node-1")));
-        assert!(unavailable_ingesters.contains(&NodeId::from_str("node-2")));
+        assert_eq!(
+            table.unavailable_ingesters(&pool),
+            HashSet::from([NodeId::from_str("node-1"), NodeId::from_str("node-2")])
+        );
 
         // node-1 is in pool → true. node-2 is still missing from the pool and gets recorded.
         pool.insert(NodeId::from_str("node-1"), mocked_ingester(None));
-        let mut unavailable_ingesters = HashSet::new();
+        let unavailable_ingesters = HashSet::new();
         assert!(table.has_any_routing_candidate(
             "test-index",
             "test-source",
             &pool,
-            &mut unavailable_ingesters
+            &unavailable_ingesters
         ));
         assert_eq!(
-            unavailable_ingesters,
+            table.unavailable_ingesters(&pool),
             HashSet::from([NodeId::from_str("node-2")])
         );
 
         // node-1 is already known to be unavailable, and node-2 is not in the pool → false. The
         // ingester already in the set is left untouched.
-        let mut unavailable_ingesters: HashSet<NodeId> =
-            HashSet::from([NodeId::from_str("node-1")]);
+        let unavailable_ingesters: HashSet<NodeId> = HashSet::from([NodeId::from_str("node-1")]);
         assert!(!table.has_any_routing_candidate(
             "test-index",
             "test-source",
             &pool,
-            &mut unavailable_ingesters
+            &unavailable_ingesters
         ));
 
         // Second node available → true despite first being unavailable.
         pool.insert(NodeId::from_str("node-2"), mocked_ingester(None));
-        let mut unavailable_ingesters: HashSet<NodeId> =
-            HashSet::from([NodeId::from_str("node-1")]);
+        let unavailable_ingesters: HashSet<NodeId> = HashSet::from([NodeId::from_str("node-1")]);
         assert!(table.has_any_routing_candidate(
             "test-index",
             "test-source",
             &pool,
-            &mut unavailable_ingesters
+            &unavailable_ingesters
         ));
 
-        // Node with capacity_score=0 is not eligible and is not reported as unavailable.
+        // Node with capacity_score=0 is not eligible and is reported as unavailable.
         table.apply_capacity_update(
             NodeId::from_str("node-2"),
             GenerationId::from(1u64),
@@ -644,17 +634,16 @@ mod tests {
             0,
             2,
         );
-        let mut unavailable_ingesters: HashSet<NodeId> =
-            HashSet::from([NodeId::from_str("node-1")]);
+        let unavailable_ingesters: HashSet<NodeId> = HashSet::from([NodeId::from_str("node-1")]);
         assert!(!table.has_any_routing_candidate(
             "test-index",
             "test-source",
             &pool,
-            &mut unavailable_ingesters
+            &unavailable_ingesters
         ));
         assert_eq!(
-            unavailable_ingesters,
-            HashSet::from([NodeId::from_str("node-1")])
+            table.unavailable_ingesters(&pool),
+            HashSet::from([NodeId::from_str("node-2")])
         );
     }
 
@@ -678,7 +667,7 @@ mod tests {
             "test-index",
             "test-source",
             &pool,
-            &mut HashSet::new()
+            &HashSet::new()
         ));
 
         // After merge_from_shards (CP response), has_any_routing_candidate returns true.
@@ -700,7 +689,7 @@ mod tests {
             "test-index",
             "test-source",
             &pool,
-            &mut HashSet::new()
+            &HashSet::new()
         ));
     }
 

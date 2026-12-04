@@ -160,11 +160,6 @@ impl IngestRouter {
         ingester_pool: &IngesterPool,
     ) -> DebouncedGetOrCreateOpenShardsRequest {
         let mut debounced_request = DebouncedGetOrCreateOpenShardsRequest::default();
-        // `unavailable_ingesters` is populated by the calls to `has_any_routing_candidate` below as
-        // we look for nodes with open shards to route the subrequests to. They are then
-        // reported to the control plane so it can create shards on other nodes.
-        let unavailable_ingesters: &mut HashSet<NodeId> = &mut workbench.unavailable_ingesters;
-
         let mut state_guard = self.state.lock().await;
 
         for subrequest in pending_subrequests(&workbench.subworkbenches) {
@@ -172,7 +167,7 @@ impl IngestRouter {
                 &subrequest.index_id,
                 &subrequest.source_id,
                 ingester_pool,
-                unavailable_ingesters,
+                &workbench.unavailable_ingesters,
             ) {
                 // No known nodes with open shards for this source. Ask the control
                 // plane to create shards so we have somewhere to route to.
@@ -195,6 +190,14 @@ impl IngestRouter {
                 }
             }
         }
+        let mut unavailable_ingesters: HashSet<NodeId> = HashSet::new();
+
+        if !debounced_request.is_empty() {
+            unavailable_ingesters = state_guard
+                .routing_table
+                .unavailable_ingesters(ingester_pool);
+            unavailable_ingesters.extend(workbench.unavailable_ingesters.iter().cloned());
+        }
         drop(state_guard);
 
         if !debounced_request.is_empty() && !workbench.closed_shards.is_empty() {
@@ -203,7 +206,7 @@ impl IngestRouter {
                 .closed_shards
                 .append(&mut workbench.closed_shards);
         }
-        if !debounced_request.is_empty() && !unavailable_ingesters.is_empty() {
+        if !unavailable_ingesters.is_empty() {
             info!(unavailable_ingesters=?unavailable_ingesters, "reporting unavailable ingester(s) to control plane");
 
             for unavailable_ingester in unavailable_ingesters.iter() {
@@ -729,12 +732,7 @@ mod tests {
             get_or_create_open_shard_request.unavailable_ingesters,
             ["test-ingester-0"]
         );
-        assert_eq!(
-            workbench.unavailable_ingesters,
-            HashSet::from([NodeId::from_str("test-ingester-0")])
-        );
-
-        workbench.unavailable_ingesters.clear();
+        assert!(workbench.unavailable_ingesters.is_empty());
 
         let (get_or_create_open_shard_request_opt, rendezvous_2) = router
             .make_get_or_create_open_shard_request(&mut workbench, &ingester_pool)
@@ -774,7 +772,7 @@ mod tests {
         {
             // Fresh workbench: ingester-0 is in pool, in table, and NOT unavailable.
             // has_any_routing_candidate returns true for index-0 → only index-1 triggers request.
-            let mut workbench = IngestWorkbench::new(ingest_subrequests, 3);
+            let mut workbench = IngestWorkbench::new(ingest_subrequests.clone(), 3);
             let (get_or_create_open_shard_request_opt, _rendezvous) = router
                 .make_get_or_create_open_shard_request(&mut workbench, &ingester_pool)
                 .await
@@ -790,6 +788,34 @@ mod tests {
                 get_or_create_open_shard_request
                     .unavailable_ingesters
                     .is_empty()
+            );
+        }
+        {
+            let mut state_guard = router.state.lock().await;
+            state_guard.routing_table.apply_capacity_update(
+                NodeId::from_str("test-ingester-0"),
+                GenerationId::from(1u64),
+                IndexUid::for_test("test-index-2", 0),
+                "test-source".into(),
+                0,
+                1,
+            );
+        }
+        {
+            let mut workbench = IngestWorkbench::new(ingest_subrequests, 3);
+            let (get_or_create_open_shard_request_opt, _rendezvous) = router
+                .make_get_or_create_open_shard_request(&mut workbench, &ingester_pool)
+                .await
+                .take();
+            let get_or_create_open_shard_request = get_or_create_open_shard_request_opt.unwrap();
+            assert_eq!(get_or_create_open_shard_request.subrequests.len(), 1);
+            assert_eq!(
+                get_or_create_open_shard_request.subrequests[0].index_id,
+                "test-index-1"
+            );
+            assert_eq!(
+                get_or_create_open_shard_request.unavailable_ingesters,
+                ["test-ingester-0"]
             );
         }
     }
