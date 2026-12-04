@@ -1198,6 +1198,20 @@ async fn test_single_node_split_pruning_by_tags() -> anyhow::Result<()> {
             .collect::<Vec<&str>>(),
         vec!["owner!", "owner:adrien", "owner:paul"]
     );
+
+    // Patterns can't be matched against tags, so they must not prune any split.
+    for query in ["owner:pa*", "owner:\"pa\"*"] {
+        let query_ast: QueryAst = qast_helper(query, &[]);
+        let selected_splits = list_relevant_splits(
+            vec![index_uid.clone()],
+            None,
+            None,
+            extract_tags_from_query(query_ast),
+            &test_sandbox.metastore(),
+        )
+        .await?;
+        assert_eq!(selected_splits.len(), 2, "{query}");
+    }
     test_sandbox.assert_quit().await;
     Ok(())
 }
