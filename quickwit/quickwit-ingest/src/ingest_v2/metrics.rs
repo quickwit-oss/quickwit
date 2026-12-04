@@ -242,3 +242,42 @@ pub(super) fn report_wal_usage(
             .set(wal_usage.memory_used_bytes as f64 / memory_capacity.as_u64() as f64);
     }
 }
+
+pub(super) static PERSIST_SUCCESSES_TOTAL: LazyCounter = lazy_counter!(
+        name: "persist_successes_total",
+        description: "Number of persist subrequests that succeeded on the ingester.",
+        subsystem: "ingest",
+);
+
+static PERSIST_FAILURES_TOTAL: LazyCounter = lazy_counter!(
+        name: "persist_failures_total",
+        description: "Number of persist subrequests that failed on the ingester, by reason.",
+        subsystem: "ingest",
+);
+
+pub(super) static PERSIST_FAILURES_UNSPECIFIED: LazyCounter =
+    lazy_counter!(parent: PERSIST_FAILURES_TOTAL, "reason" => "unspecified");
+
+pub(super) static PERSIST_FAILURES_WAL_FULL: LazyCounter =
+    lazy_counter!(parent: PERSIST_FAILURES_TOTAL, "reason" => "wal_full");
+
+pub(super) static PERSIST_FAILURES_TIMEOUT: LazyCounter =
+    lazy_counter!(parent: PERSIST_FAILURES_TOTAL, "reason" => "timeout");
+
+pub(super) static PERSIST_FAILURES_NO_SHARDS_AVAILABLE: LazyCounter =
+    lazy_counter!(parent: PERSIST_FAILURES_TOTAL, "reason" => "no_shards_available");
+
+pub(super) static PERSIST_FAILURES_NODE_UNAVAILABLE: LazyCounter =
+    lazy_counter!(parent: PERSIST_FAILURES_TOTAL, "reason" => "node_unavailable");
+
+static FETCH_TASK_MICROS_TOTAL: LazyCounter = lazy_counter!(
+        name: "fetch_task_micros_total",
+        description: "Time spent by fetch stream tasks waiting for new data and sending batches to the consumer (in micros).",
+        subsystem: "ingest",
+);
+
+pub(super) static FETCH_TASK_MICROS_WAIT_NEW_DATA: LazyCounter =
+    lazy_counter!(parent: FETCH_TASK_MICROS_TOTAL, "state" => "wait_new_data");
+
+pub(super) static FETCH_TASK_MICROS_SEND: LazyCounter =
+    lazy_counter!(parent: FETCH_TASK_MICROS_TOTAL, "state" => "send");

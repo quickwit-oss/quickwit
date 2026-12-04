@@ -418,6 +418,10 @@ quickwit_ingest_docs_total:
   module: quickwit_ingest::metrics
   kind: counter
   description: Total number of docs ingested, measured after validation and before persistence
+quickwit_ingest_fetch_task_micros_total:
+  module: quickwit_ingest::ingest_v2::metrics
+  kind: counter
+  description: Time spent by fetch stream tasks waiting for new data and sending batches to the consumer (in micros).
 quickwit_ingest_ingest_attempts:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter
@@ -426,6 +430,14 @@ quickwit_ingest_ingest_result_total:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter
   description: Number of ingest requests by result
+quickwit_ingest_persist_failures_total:
+  module: quickwit_ingest::ingest_v2::metrics
+  kind: counter
+  description: Number of persist subrequests that failed on the ingester, by reason.
+quickwit_ingest_persist_successes_total:
+  module: quickwit_ingest::ingest_v2::metrics
+  kind: counter
+  description: Number of persist subrequests that succeeded on the ingester.
 quickwit_ingest_queue_count:
   module: quickwit_ingest::metrics
   kind: gauge

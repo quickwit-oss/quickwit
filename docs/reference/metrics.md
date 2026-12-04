@@ -93,6 +93,9 @@ See [Feuer's metric inventory](https://github.com/PSeitz/feuer/blob/main/metrics
 | `quickwit_ingest` | `docs_bytes_total` | Total size of the docs ingested, measured in ingester's leader, after validation and before persistence/replication | `counter` |
 | `quickwit_ingest` | `docs_total` | Total number of the docs ingested, measured in ingester's leader, after validation and before persistence/replication | `counter` |
 | `quickwit_ingest` | `queue_count` | Number of queues currently active | `counter` |
+| `quickwit_ingest` | `persist_successes_total` | Number of persist subrequests that succeeded on the ingester | `counter` |
+| `quickwit_ingest` | `persist_failures_total` | Number of persist subrequests that failed on the ingester, by `reason` in [`unspecified`, `wal_full`, `timeout`, `no_shards_available`, `node_unavailable`] | `counter` |
+| `quickwit_ingest` | `fetch_task_micros_total` | Time spent by fetch stream tasks (in micros), by `state` in [`wait_new_data`, `send`] | `counter` |
 
 ## Metastore Metrics
 
