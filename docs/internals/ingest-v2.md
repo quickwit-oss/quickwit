@@ -25,6 +25,12 @@ indexer:
 
 See [full configuration example](https://github.com/quickwit-oss/quickwit/blob/main/config/quickwit.yaml).
 
+## Time to search
+
+Routers stamp each ingest request with the time it arrived. When ingesters run with `QW_ENABLE_ARRIVAL_TIMESTAMPS=true`, they write that time to the WAL as an `ArrivalTimestamp` record after the docs of each persisted batch. Indexers carry the earliest arrival time through the indexing pipeline and record how long it took for the docs to become searchable in `quickwit_indexing_time_to_search_seconds` when the split containing them is published.
+
+Enable it only once no node runs, or may be rolled back to, Quickwit 0.9.3 or earlier. Those versions skip arrival timestamp records, which loses nothing, but count each one in `quickwit_ingest_skipped_mrecords_total{reason="unknown_record_type"}` and log a warning.
+
 ## Differences between ingest V1 and V2
 
 - V1 uses the `queues/` directory whereas V2 uses the `wal/` directory

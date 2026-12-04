@@ -175,6 +175,7 @@ impl Handler<MergeScratch> for MergeExecutor {
                 IndexedSplitBatch {
                     splits: vec![indexed_split],
                     checkpoint_delta_opt: Default::default(),
+                    min_arrival_timestamp_millis_opt: None,
                     publish_lock: PublishLock::default(),
                     batch_parent_span,
                     merge_task_opt,

@@ -25,6 +25,8 @@ pub struct RawDocBatch {
     pub docs: Vec<Bytes>,
     pub checkpoint_delta: SourceCheckpointDelta,
     pub force_commit: bool,
+    /// Earliest router arrival timestamp of the docs, in milliseconds since the Unix epoch.
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     _gauge_guard: GaugeGuard,
 }
 
@@ -33,6 +35,7 @@ impl RawDocBatch {
         docs: Vec<Bytes>,
         checkpoint_delta: SourceCheckpointDelta,
         force_commit: bool,
+        min_arrival_timestamp_millis_opt: Option<i64>,
     ) -> Self {
         let delta = docs.iter().map(|doc| doc.len() as i64).sum::<i64>();
         let gauge_guard = GaugeGuard::new(&IN_FLIGHT_DOC_PROCESSOR_MAILBOX, delta as f64);
@@ -41,6 +44,7 @@ impl RawDocBatch {
             docs,
             checkpoint_delta,
             force_commit,
+            min_arrival_timestamp_millis_opt,
             _gauge_guard: gauge_guard,
         }
     }
@@ -49,7 +53,7 @@ impl RawDocBatch {
     pub fn for_test(docs: &[&[u8]], range: std::ops::Range<u64>) -> Self {
         let docs = docs.iter().map(|doc| Bytes::from(doc.to_vec())).collect();
         let checkpoint_delta = SourceCheckpointDelta::from_range(range);
-        Self::new(docs, checkpoint_delta, false)
+        Self::new(docs, checkpoint_delta, false, None)
     }
 }
 
@@ -71,6 +75,7 @@ impl Default for RawDocBatch {
             docs: Vec::new(),
             checkpoint_delta: SourceCheckpointDelta::default(),
             force_commit: false,
+            min_arrival_timestamp_millis_opt: None,
             _gauge_guard,
         }
     }

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use prost::Message;
 use quickwit_common::thread_pool::run_cpu_intensive;
+use quickwit_common::time::now_unix_timestamp_nanos;
 use quickwit_common::uri::Uri;
 use quickwit_config::{ConfigFormat, IndexConfig, load_index_config_from_user_config};
 use quickwit_ingest::{CommitType, JsonDocBatchV2Builder};
@@ -30,7 +31,6 @@ use quickwit_proto::opentelemetry::proto::collector::logs::v1::{
 use quickwit_proto::types::{DocUidGenerator, IndexId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 use tracing::field::Empty;
 use tracing::{Span as RuntimeSpan, error, instrument, warn};
@@ -408,7 +408,7 @@ fn parse_otlp_logs(request: ExportLogsServiceRequest) -> Result<Vec<LogRecord>, 
                     // As per OTEL model spec, this field SHOULD be set once the
                     // event is observed by OpenTelemetry. If it's not set, we
                     // consider ourselves as the first OTEL observers.
-                    OffsetDateTime::now_utc().unix_timestamp_nanos() as u64
+                    now_unix_timestamp_nanos() as u64
                 } else {
                     log_record.observed_time_unix_nano
                 };

@@ -392,6 +392,7 @@ impl IngestRouter {
                 index_uid: Some(ingester_node.index_uid.clone()),
                 source_id: subrequest.source_id.clone(),
                 doc_batch: subrequest.doc_batch.clone(),
+                arrival_timestamp_millis: Some(workbench.arrival_timestamp_millis),
             };
             per_ingester_persist_subrequests
                 .entry(&ingester_node.node_id)
@@ -656,7 +657,7 @@ mod tests {
             EventBroker::default(),
             Some(AvailabilityZone::from("test-az")),
         );
-        let mut workbench = IngestWorkbench::default();
+        let mut workbench = IngestWorkbench::new(Vec::new(), 1);
         let (get_or_create_open_shard_request_opt, rendezvous) = router
             .make_get_or_create_open_shard_request(&mut workbench, &ingester_pool)
             .await

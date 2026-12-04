@@ -76,6 +76,9 @@ message PersistSubrequest {
   string source_id = 3;
   quickwit.ingest.DocBatchV2 doc_batch = 5;
   reserved 4;
+  // Time at which the router received the docs, in milliseconds since the Unix
+  // epoch.
+  optional int64 arrival_timestamp_millis = 6;
 }
 
 message PersistResponse {

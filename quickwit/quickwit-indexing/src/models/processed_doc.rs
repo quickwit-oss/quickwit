@@ -46,6 +46,8 @@ pub struct ProcessedDocBatch {
     pub docs: Vec<ProcessedDoc>,
     pub checkpoint_delta: SourceCheckpointDelta,
     pub force_commit: bool,
+    /// Earliest router arrival timestamp of the docs, in milliseconds since the Unix epoch.
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     _gauge_guard: GaugeGuard,
 }
 
@@ -54,6 +56,7 @@ impl ProcessedDocBatch {
         docs: Vec<ProcessedDoc>,
         checkpoint_delta: SourceCheckpointDelta,
         force_commit: bool,
+        min_arrival_timestamp_millis_opt: Option<i64>,
     ) -> Self {
         let delta = docs.iter().map(|doc| doc.num_bytes as i64).sum::<i64>();
         let gauge_guard = GaugeGuard::new(&IN_FLIGHT_INDEXER_MAILBOX, delta as f64);
@@ -61,6 +64,7 @@ impl ProcessedDocBatch {
             docs,
             checkpoint_delta,
             force_commit,
+            min_arrival_timestamp_millis_opt,
             _gauge_guard: gauge_guard,
         }
     }

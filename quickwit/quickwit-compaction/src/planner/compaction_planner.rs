@@ -315,6 +315,7 @@ mod tests {
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test};
     use quickwit_common::ServiceStream;
     use quickwit_common::test_utils::wait_until_predicate;
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_config::IndexingSettings;
     use quickwit_config::merge_policy_config::{
         ConstWriteAmplificationMergePolicyConfig, MergePolicyConfig,
@@ -328,7 +329,6 @@ mod tests {
         IndexMetadataResponse, ListSplitsResponse, MetastoreError, MockMetastoreService,
     };
     use quickwit_proto::types::{IndexUid, SplitId};
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -343,7 +343,7 @@ mod tests {
                 source_id: "test-source".to_string(),
                 node_id: "test-node".to_string(),
                 num_docs: 100,
-                create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+                create_timestamp: now_unix_timestamp_secs(),
                 maturity: SplitMaturity::Immature {
                     maturation_period: Duration::from_hours(1),
                 },
@@ -393,7 +393,7 @@ mod tests {
             test_split("b", &index_uid, 2000),
         ];
         let returned_clone = returned_splits.clone();
-        let scan_started_at = OffsetDateTime::now_utc().unix_timestamp();
+        let scan_started_at = now_unix_timestamp_secs();
 
         let mut mock = MockMetastoreService::new();
         mock.expect_list_splits().returning(move |req| {
@@ -406,7 +406,7 @@ mod tests {
             let Bound::Excluded(mature_at) = query.mature else {
                 panic!("expected Excluded mature bound, got {:?}", query.mature);
             };
-            let now_secs = OffsetDateTime::now_utc().unix_timestamp();
+            let now_secs = now_unix_timestamp_secs();
             assert!(mature_at.unix_timestamp() >= scan_started_at);
             assert!(mature_at.unix_timestamp() <= now_secs);
 

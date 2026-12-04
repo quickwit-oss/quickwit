@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure};
 use bytesize::ByteSize;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_proto::metastore::SplitRecoveryMetadata;
 use quickwit_proto::types::{DocMappingUid, IndexUid, SourceId, SplitId};
 use serde::{Deserialize, Serialize};
@@ -442,7 +443,7 @@ pub fn utc_now_timestamp() -> i64 {
     if cfg!(any(test, feature = "testsuite")) {
         1640577000
     } else {
-        OffsetDateTime::now_utc().unix_timestamp()
+        now_unix_timestamp_secs()
     }
 }
 

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use futures::future::try_join_all;
 use quickwit_common::rand::append_random_suffix;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::{IndexConfig, SourceConfig, SourceParams};
 use quickwit_proto::metastore::{
     CreateIndexRequest, DeleteSplitsRequest, EntityKind, IndexMetadataRequest, ListSplitsRequest,
@@ -23,7 +24,6 @@ use quickwit_proto::metastore::{
     StageSplitsRequest, UpdateSplitsDeleteOpstampRequest,
 };
 use quickwit_proto::types::{IndexUid, Position};
-use time::OffsetDateTime;
 use tokio::time::sleep;
 use tracing::{error, info};
 
@@ -122,7 +122,7 @@ pub async fn test_metastore_publish_splits<
 >() {
     let mut metastore = MetastoreToTest::default_for_test().await;
 
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
 
     let index_id = append_random_suffix("test-publish-splits");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
@@ -775,7 +775,7 @@ pub async fn test_metastore_replace_splits<
 >() {
     let mut metastore = MetastoreToTest::default_for_test().await;
 
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
 
     let index_id = append_random_suffix("test-replace-splits");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
@@ -1117,7 +1117,7 @@ pub async fn test_metastore_mark_splits_for_deletion<
 >() {
     let mut metastore = MetastoreToTest::default_for_test().await;
 
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
 
     let index_id = append_random_suffix("test-mark-splits-for-deletion");
     let index_uri = format!("ram:///indexes/{index_id}");
@@ -1433,7 +1433,7 @@ pub async fn test_metastore_split_update_timestamp<
 >() {
     let mut metastore = MetastoreToTest::default_for_test().await;
 
-    let mut current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let mut current_timestamp = now_unix_timestamp_secs();
 
     let index_id = append_random_suffix("split-update-timestamp");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
@@ -1538,7 +1538,7 @@ pub async fn test_metastore_split_update_timestamp<
 
 pub async fn test_metastore_stage_splits<MetastoreToTest: MetastoreServiceExt + DefaultForTest>() {
     let mut metastore = MetastoreToTest::default_for_test().await;
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
     let index_id = append_random_suffix("test-stage-splits");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
     let index_uri = format!("ram:///indexes/{index_id}");
@@ -1673,7 +1673,7 @@ pub async fn test_metastore_update_splits_delete_opstamp<
     MetastoreToTest: MetastoreServiceExt + DefaultForTest,
 >() {
     let mut metastore = MetastoreToTest::default_for_test().await;
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
     let index_id = append_random_suffix("update-splits-delete-opstamp");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
     let index_uri = format!("ram:///indexes/{index_id}");

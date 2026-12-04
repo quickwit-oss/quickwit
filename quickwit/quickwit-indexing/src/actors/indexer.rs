@@ -238,6 +238,7 @@ impl IndexerState {
             indexed_splits: FnvHashMap::with_capacity_and_hasher(250, Default::default()),
             other_indexed_split_opt: None,
             checkpoint_delta,
+            min_arrival_timestamp_millis_opt: None,
             publish_lock,
             last_delete_opstamp,
             memory_usage: GaugeGuard::new(&IN_FLIGHT_INDEX_WRITER, 0.0),
@@ -282,6 +283,7 @@ impl IndexerState {
     ) -> Result<(), ActorExitStatus> {
         let IndexingWorkbench {
             checkpoint_delta,
+            min_arrival_timestamp_millis_opt,
             indexed_splits,
             other_indexed_split_opt,
             publish_lock,
@@ -300,6 +302,12 @@ impl IndexerState {
             .source_delta
             .extend(batch.checkpoint_delta)
             .context("batch delta does not follow indexer checkpoint")?;
+        if let Some(batch_min_timestamp) = batch.min_arrival_timestamp_millis_opt {
+            let min_timestamp = min_arrival_timestamp_millis_opt
+                .unwrap_or(batch_min_timestamp)
+                .min(batch_min_timestamp);
+            *min_arrival_timestamp_millis_opt = Some(min_timestamp);
+        }
         let mut memory_usage_delta: i64 = 0;
         counters.num_doc_batches_in_workbench += 1;
         for doc in batch.docs {
@@ -361,6 +369,7 @@ struct IndexingWorkbench {
     other_indexed_split_opt: Option<IndexedSplitBuilder>,
 
     checkpoint_delta: IndexCheckpointDelta,
+    min_arrival_timestamp_millis_opt: Option<i64>,
     publish_lock: PublishLock,
     // On workbench creation, we fetch from the metastore the last delete task opstamp.
     // We use this value to set the `delete_opstamp` of the workbench splits.
@@ -633,6 +642,7 @@ impl Indexer {
             indexed_splits,
             other_indexed_split_opt,
             checkpoint_delta,
+            min_arrival_timestamp_millis_opt,
             publish_lock,
             batch_parent_span,
             memory_usage,
@@ -681,6 +691,7 @@ impl Indexer {
             IndexedSplitBatchBuilder {
                 splits,
                 checkpoint_delta_opt: Some(checkpoint_delta),
+                min_arrival_timestamp_millis_opt,
                 publish_lock,
                 commit_trigger,
                 batch_parent_span,
@@ -836,6 +847,7 @@ mod tests {
                 ],
                 SourceCheckpointDelta::from_range(4..6),
                 false,
+                Some(2_000),
             ))
             .await?;
         indexer_mailbox
@@ -864,6 +876,7 @@ mod tests {
                 ],
                 SourceCheckpointDelta::from_range(6..8),
                 false,
+                Some(1_000),
             ))
             .await?;
         indexer_mailbox
@@ -880,6 +893,7 @@ mod tests {
                 }],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
+                None,
             ))
             .await?;
         let indexer_counters = indexer_handle.process_pending_and_observe().await.state;
@@ -907,6 +921,7 @@ mod tests {
             index_checkpoint.source_delta,
             SourceCheckpointDelta::from_range(4..8)
         );
+        assert_eq!(batch.min_arrival_timestamp_millis_opt, Some(1_000));
         batch.splits.into_iter().next().unwrap().finalize()?;
         universe.assert_quit().await;
         Ok(())
@@ -972,6 +987,7 @@ mod tests {
                     vec![make_doc(i)],
                     SourceCheckpointDelta::from_range(i..i + 1),
                     false,
+                    None,
                 ))
                 .await?;
             let output_messages: Vec<IndexedSplitBatchBuilder> =
@@ -1047,6 +1063,7 @@ mod tests {
                         }],
                         SourceCheckpointDelta::from_range(position..position + 1),
                         false,
+                        None,
                     ))
                     .await
                     .is_ok()
@@ -1127,6 +1144,7 @@ mod tests {
                 }],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
+                None,
             ))
             .await
             .unwrap();
@@ -1216,6 +1234,7 @@ mod tests {
                 }],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
+                None,
             ))
             .await
             .unwrap();
@@ -1333,6 +1352,7 @@ mod tests {
                 docs,
                 SourceCheckpointDelta::from_range(0..1),
                 false,
+                None,
             ))
             .await?;
         universe.send_exit_with_success(&indexer_mailbox).await?;
@@ -1433,6 +1453,7 @@ mod tests {
                 ],
                 SourceCheckpointDelta::from_range(8..9),
                 false,
+                None,
             ))
             .await?;
 
@@ -1519,6 +1540,7 @@ mod tests {
                     }],
                     SourceCheckpointDelta::from_range(partition..partition + 1),
                     false,
+                    None,
                 ))
                 .await
                 .unwrap();
@@ -1599,6 +1621,7 @@ mod tests {
                     }],
                     SourceCheckpointDelta::from_range(0..1),
                     false,
+                    None,
                 ))
                 .await
                 .unwrap();
@@ -1672,6 +1695,7 @@ mod tests {
                 }],
                 SourceCheckpointDelta::from_range(0..1),
                 false,
+                None,
             ))
             .await
             .unwrap();
@@ -1730,6 +1754,7 @@ mod tests {
                 }],
                 SourceCheckpointDelta::from_range(0..1),
                 true,
+                None,
             ))
             .await
             .unwrap();
@@ -1794,6 +1819,7 @@ mod tests {
                 Vec::new(),
                 SourceCheckpointDelta::from_range(4..6),
                 false,
+                None,
             ))
             .await?;
         indexer_mailbox
@@ -1801,6 +1827,7 @@ mod tests {
                 Vec::new(),
                 SourceCheckpointDelta::from_range(6..8),
                 false,
+                None,
             ))
             .await?;
         universe

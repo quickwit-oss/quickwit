@@ -258,6 +258,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_config::IndexingSettings;
     use quickwit_config::merge_policy_config::{
         ConstWriteAmplificationMergePolicyConfig, MergePolicyConfig,
@@ -288,7 +289,7 @@ mod tests {
             source_id: "test-source".to_string(),
             node_id: "test-node".to_string(),
             num_docs: 1000,
-            create_timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
+            create_timestamp: now_unix_timestamp_secs(),
             maturity: quickwit_metastore::SplitMaturity::Immature {
                 maturation_period: Duration::from_hours(1),
             },
