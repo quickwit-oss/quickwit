@@ -272,8 +272,8 @@ impl RetentionPolicy {
             .map_err(|err| anyhow::anyhow!(err.to_string()))?;
         let jitter_max_secs = self
             .evaluation_schedule_jitter
-            .as_deref()
-            .copied()
+            .as_ref()
+            .map(HumanDuration::as_duration)
             .unwrap_or_else(|| {
                 if let Some(next_next_date) = schedule_iter.next() {
                     let time_between_schedules = next_next_date - future_date;
@@ -937,8 +937,11 @@ mod tests {
         let retention_policy =
             serde_yaml::from_str::<RetentionPolicy>(retention_policy_yaml).unwrap();
         assert_eq!(
-            retention_policy.evaluation_schedule_jitter.as_deref(),
-            Some(&Duration::from_secs(30 * 60))
+            retention_policy
+                .evaluation_schedule_jitter
+                .as_ref()
+                .map(HumanDuration::as_duration),
+            Some(Duration::from_secs(30 * 60))
         );
     }
 
