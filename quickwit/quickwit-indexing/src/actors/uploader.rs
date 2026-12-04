@@ -14,9 +14,9 @@
 
 use std::collections::HashSet;
 use std::iter::FromIterator;
-use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -160,6 +160,10 @@ impl SplitsUpdateSender {
     }
 }
 
+/// Bounds each split upload duration (including retries) so a stalled storage
+/// request faults the pipeline and releases its global upload permit.
+const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
 #[derive(Clone)]
 pub struct Uploader {
     uploader_type: UploaderType,
@@ -169,8 +173,18 @@ pub struct Uploader {
     split_store: IndexingSplitStore,
     split_update_mailbox: SplitsUpdateMailbox,
     max_concurrent_split_uploads: usize,
+    upload_timeout: Duration,
+    #[cfg(test)]
+    upload_semaphore_opt: Option<Arc<Semaphore>>,
     counters: UploaderCounters,
     event_broker: EventBroker,
+}
+
+#[allow(dead_code)]
+enum UploadPermit {
+    Static(SemaphorePermit<'static>),
+    #[cfg(test)]
+    Owned(tokio::sync::OwnedSemaphorePermit),
 }
 
 impl Uploader {
@@ -193,15 +207,45 @@ impl Uploader {
             split_store,
             split_update_mailbox,
             max_concurrent_split_uploads,
+            upload_timeout: DEFAULT_UPLOAD_TIMEOUT,
+            #[cfg(test)]
+            upload_semaphore_opt: None,
             counters: Default::default(),
             event_broker,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_upload_timeout(mut self, upload_timeout: Duration) -> Self {
+        self.upload_timeout = upload_timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_upload_semaphore(mut self, upload_semaphore: Arc<Semaphore>) -> Self {
+        self.upload_semaphore_opt = Some(upload_semaphore);
+        self
+    }
+
     async fn acquire_semaphore(
         &self,
         ctx: &ActorContext<Self>,
-    ) -> anyhow::Result<SemaphorePermit<'static>> {
+    ) -> Result<UploadPermit, ActorExitStatus> {
         let _guard = ctx.protect_zone();
+        let kill_switch = ctx.kill_switch();
+        #[cfg(test)]
+        if let Some(semaphore) = &self.upload_semaphore_opt {
+            return tokio::select! {
+                biased;
+                _ = kill_switch.wait_until_dead() => Err(ActorExitStatus::Killed),
+                permit = Arc::clone(semaphore).acquire_owned() => {
+                    permit
+                        .map(UploadPermit::Owned)
+                        .context("the uploader semaphore is closed. (this should never happen)")
+                        .map_err(ActorExitStatus::from)
+                }
+            };
+        }
         let (concurrent_upload_permits_once_cell, concurrent_upload_permits_gauge) = match self
             .uploader_type
         {
@@ -221,10 +265,16 @@ impl Uploader {
         let concurrent_upload_permits = concurrent_upload_permits_once_cell
             .get_or_init(|| Semaphore::const_new(self.max_concurrent_split_uploads));
         concurrent_upload_permits_gauge.set(concurrent_upload_permits.available_permits() as f64);
-        concurrent_upload_permits
-            .acquire()
-            .await
-            .context("the uploader semaphore is closed. (this should never happen)")
+        tokio::select! {
+            biased;
+            _ = kill_switch.wait_until_dead() => Err(ActorExitStatus::Killed),
+            permit = concurrent_upload_permits.acquire() => {
+                permit
+                    .map(UploadPermit::Static)
+                    .context("the uploader semaphore is closed. (this should never happen)")
+                    .map_err(ActorExitStatus::from)
+            }
+        }
     }
 }
 
@@ -309,118 +359,142 @@ impl Handler<PackagedSplitBatch> for Uploader {
         let retention_policy = self.retention_policy.clone();
         debug!(split_ids=?split_ids, "start-stage-and-store-splits");
         let event_broker = self.event_broker.clone();
+        let upload_timeout = self.upload_timeout;
         spawn_named_task(
             async move {
                 fail_point!("uploader:intask:before");
+                let _permit_guard = permit_guard;
+                let upload_kill_switch = kill_switch.clone();
+                let upload_fut = async move {
+                    let mut split_metadata_list = Vec::with_capacity(batch.splits.len());
+                    let mut split_payloads = Vec::with_capacity(batch.splits.len());
+                    let mut report_splits: Vec<ReportSplit> =
+                        Vec::with_capacity(batch.splits.len());
 
-                let mut split_metadata_list = Vec::with_capacity(batch.splits.len());
-                let mut split_payloads = Vec::with_capacity(batch.splits.len());
-                let mut report_splits: Vec<ReportSplit> = Vec::with_capacity(batch.splits.len());
+                    for packaged_split in batch.splits.iter() {
+                        if batch.publish_lock.is_dead() {
+                            // TODO: Remove the junk right away?
+                            info!("splits' publish lock is dead");
 
-                for packaged_split in batch.splits.iter() {
-                    if batch.publish_lock.is_dead() {
-                        // TODO: Remove the junk right away?
-                        info!("splits' publish lock is dead");
-
-                        if let Err(error) = split_update_sender.discard() {
-                            error!(?error, "failed to discard split");
+                            if let Err(error) = split_update_sender.discard() {
+                                error!(?error, "failed to discard split");
+                            }
+                            return;
                         }
-                        return;
+
+                        let (split_metadata, split_payload) = match prepare_split_for_upload(
+                            packaged_split,
+                            &merge_policy,
+                            retention_policy.as_ref(),
+                        ) {
+                            Ok(prepared_split) => prepared_split,
+                            Err(error) => {
+                                error!(
+                                    ?error,
+                                    split_id = packaged_split.split_id(),
+                                    "failed to prepare split for upload"
+                                );
+                                return;
+                            }
+                        };
+
+                        report_splits.push(ReportSplit {
+                            storage_uri: split_store.remote_uri().to_string(),
+                            split_id: packaged_split.split_id().to_string(),
+                        });
+
+                        split_metadata_list.push(split_metadata);
+                        split_payloads.push(split_payload);
                     }
 
-                    let (split_metadata, split_payload) = match prepare_split_for_upload(
-                        packaged_split,
-                        &merge_policy,
-                        retention_policy.as_ref(),
+                    let stage_splits_request = match StageSplitsRequest::try_from_splits_metadata(
+                        index_uid.clone(),
+                        split_metadata_list.clone(),
                     ) {
-                        Ok(prepared_split) => prepared_split,
+                        Ok(stage_splits_request) => stage_splits_request,
                         Err(error) => {
-                            error!(
-                                ?error,
-                                split_id = packaged_split.split_id(),
-                                "failed to prepare split for upload"
-                            );
+                            error!(?error, "failed to create stage splits request");
                             return;
                         }
                     };
-
-                    report_splits.push(ReportSplit {
-                        storage_uri: split_store.remote_uri().to_string(),
-                        split_id: packaged_split.split_id().to_string(),
-                    });
-
-                    split_metadata_list.push(split_metadata);
-                    split_payloads.push(split_payload);
-                }
-
-                let stage_splits_request = match StageSplitsRequest::try_from_splits_metadata(
-                    index_uid.clone(),
-                    split_metadata_list.clone(),
-                ) {
-                    Ok(stage_splits_request) => stage_splits_request,
-                    Err(error) => {
-                        error!(?error, "failed to create stage splits request");
+                    if let Err(error) = metastore.stage_splits(stage_splits_request).await {
+                        error!(?error, "failed to stage splits");
                         return;
+                    };
+
+                    counters
+                        .num_staged_splits
+                        .fetch_add(split_metadata_list.len() as u64, Ordering::Relaxed);
+
+                    let mut packaged_splits_and_metadata = Vec::with_capacity(batch.splits.len());
+
+                    event_broker.publish(ReportSplitsRequest { report_splits });
+
+                    for ((packaged_split, metadata), split_payload) in batch
+                        .splits
+                        .into_iter()
+                        .zip(split_metadata_list)
+                        .zip(split_payloads)
+                    {
+                        let upload_result = match tokio::time::timeout(
+                            upload_timeout,
+                            upload_split(
+                                &packaged_split,
+                                &metadata,
+                                split_payload,
+                                &split_store,
+                                counters.clone(),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(upload_result) => upload_result,
+                            Err(_elapsed) => {
+                                // Record the timeout fault before returning and dropping
+                                // `split_update_sender`, so Sequencer does not kill the shared
+                                // switch with a misleading channel error first.
+                                upload_kill_switch.kill_with_fault(anyhow::anyhow!(
+                                    "timed out uploading split `{}` after {upload_timeout:?}",
+                                    packaged_split.split_id()
+                                ));
+                                return;
+                            }
+                        };
+
+                        if let Err(error) = upload_result {
+                            upload_kill_switch.kill_with_fault(error.context(format!(
+                                "failed to upload split `{}`",
+                                packaged_split.split_id()
+                            )));
+                            return;
+                        }
+                        packaged_splits_and_metadata.push((packaged_split, metadata));
+                    }
+
+                    let splits_update = make_publish_operation(
+                        index_uid,
+                        packaged_splits_and_metadata,
+                        batch.checkpoint_delta_opt,
+                        batch.publish_lock,
+                        batch.merge_task_opt,
+                        batch.batch_parent_span,
+                    );
+
+                    let target = match &split_update_sender {
+                        SplitsUpdateSender::Sequencer(_) => "sequencer",
+                        SplitsUpdateSender::Publisher(_) => "publisher",
+                    };
+                    if let Err(error) = split_update_sender.send(splits_update, &ctx_clone).await {
+                        error!(?error, "failed to send splits update to {target}");
                     }
                 };
-                if let Err(error) = metastore.stage_splits(stage_splits_request).await {
-                    error!(?error, "failed to stage splits");
-                    return;
-                };
-
-                counters
-                    .num_staged_splits
-                    .fetch_add(split_metadata_list.len() as u64, Ordering::Relaxed);
-
-                let mut packaged_splits_and_metadata = Vec::with_capacity(batch.splits.len());
-
-                event_broker.publish(ReportSplitsRequest { report_splits });
-
-                for ((packaged_split, metadata), split_payload) in batch
-                    .splits
-                    .into_iter()
-                    .zip(split_metadata_list)
-                    .zip(split_payloads)
-                {
-                    let upload_result = upload_split(
-                        &packaged_split,
-                        &metadata,
-                        split_payload,
-                        &split_store,
-                        counters.clone(),
-                    )
-                    .await;
-
-                    if let Err(error) = upload_result {
-                        kill_switch.kill_with_fault(error.context(format!(
-                            "failed to upload split `{}`",
-                            packaged_split.split_id()
-                        )));
-                        return;
+                tokio::select! {
+                    biased;
+                    _ = kill_switch.wait_until_dead() => {
+                        warn!(split_ids=?split_ids, "kill switch was activated, cancelling upload");
                     }
-                    packaged_splits_and_metadata.push((packaged_split, metadata));
+                    _ = upload_fut => {}
                 }
-
-                let splits_update = make_publish_operation(
-                    index_uid,
-                    packaged_splits_and_metadata,
-                    batch.checkpoint_delta_opt,
-                    batch.publish_lock,
-                    batch.merge_task_opt,
-                    batch.batch_parent_span,
-                );
-
-                let target = match &split_update_sender {
-                    SplitsUpdateSender::Sequencer(_) => "sequencer",
-                    SplitsUpdateSender::Publisher(_) => "publisher",
-                };
-                if let Err(error) = split_update_sender.send(splits_update, &ctx_clone).await {
-                    error!(?error, "failed to send splits update to {target}");
-                    return;
-                }
-                // We explicitly drop it in order to force move the permit guard into the async
-                // task.
-                mem::drop(permit_guard);
             }
             .instrument(Span::current()),
             "upload_single_task",
@@ -592,7 +666,6 @@ async fn upload_split(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
 
     use quickwit_actors::{ObservationType, Universe};
     use quickwit_common::pubsub::EventSubscriber;
@@ -1152,7 +1225,7 @@ mod tests {
             uploader_handle.process_pending_and_observe().await.obs_type,
             ObservationType::Alive
         );
-        mem::drop(uploader_mailbox);
+        std::mem::drop(uploader_mailbox);
         let report_splits: ReportSplitsRequest = report_splits_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -1161,6 +1234,431 @@ mod tests {
         assert_eq!(split.storage_uri, "ram:///");
         assert_eq!(split.split_id, SPLIT_ULID_STR);
         universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct HangingPutStorage {
+        uri: quickwit_common::uri::Uri,
+        put_started: Arc<tokio::sync::Notify>,
+        put_cancelled: Arc<tokio::sync::Notify>,
+        put_delay: Option<Duration>,
+    }
+
+    #[async_trait]
+    impl quickwit_storage::Storage for HangingPutStorage {
+        async fn check_connectivity(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn put(
+            &self,
+            _path: &std::path::Path,
+            _payload: Box<dyn quickwit_storage::PutPayload>,
+        ) -> quickwit_storage::StorageResult<()> {
+            struct CancelGuard(Option<Arc<tokio::sync::Notify>>);
+            impl Drop for CancelGuard {
+                fn drop(&mut self) {
+                    if let Some(notify) = self.0.take() {
+                        notify.notify_one();
+                    }
+                }
+            }
+            let mut guard = CancelGuard(Some(Arc::clone(&self.put_cancelled)));
+            self.put_started.notify_one();
+            if let Some(delay) = self.put_delay {
+                tokio::time::sleep(delay).await;
+                guard.0 = None;
+                return Ok(());
+            }
+            std::future::pending().await
+        }
+
+        fn copy_to<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _path: &'life1 std::path::Path,
+            _output: &'life2 mut dyn quickwit_storage::SendableAsync,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = quickwit_storage::StorageResult<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            unimplemented!()
+        }
+
+        async fn get_slice(
+            &self,
+            _path: &std::path::Path,
+            _range: std::ops::Range<usize>,
+        ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
+            unimplemented!()
+        }
+
+        async fn get_slice_into(
+            &self,
+            _path: &std::path::Path,
+            _range: std::ops::Range<usize>,
+            _buffer: &mut [u8],
+        ) -> quickwit_storage::StorageResult<()> {
+            unimplemented!()
+        }
+
+        async fn get_slice_stream(
+            &self,
+            _path: &std::path::Path,
+            _range: std::ops::Range<usize>,
+        ) -> quickwit_storage::StorageResult<Box<dyn tokio::io::AsyncRead + Send + Unpin>> {
+            unimplemented!()
+        }
+
+        async fn get_all(
+            &self,
+            _path: &std::path::Path,
+        ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
+            unimplemented!()
+        }
+
+        async fn delete(&self, _path: &std::path::Path) -> quickwit_storage::StorageResult<()> {
+            unimplemented!()
+        }
+
+        async fn bulk_delete<'a>(
+            &self,
+            _paths: &[&'a std::path::Path],
+        ) -> Result<(), quickwit_storage::BulkDeleteError> {
+            unimplemented!()
+        }
+
+        async fn exists(&self, _path: &std::path::Path) -> quickwit_storage::StorageResult<bool> {
+            unimplemented!()
+        }
+
+        async fn file_num_bytes(
+            &self,
+            _path: &std::path::Path,
+        ) -> quickwit_storage::StorageResult<u64> {
+            unimplemented!()
+        }
+
+        fn uri(&self) -> &quickwit_common::uri::Uri {
+            &self.uri
+        }
+    }
+
+    fn make_test_split_batch(split_ids: &[&str]) -> PackagedSplitBatch {
+        let index_uid = IndexUid::new_with_random_ulid("test-index");
+        let splits = split_ids
+            .iter()
+            .enumerate()
+            .map(|(partition_idx, split_id)| PackagedSplit {
+                split_attrs: SplitAttrs {
+                    node_id: NodeId::from_str("test-node"),
+                    index_uid: index_uid.clone(),
+                    source_id: "test-source".to_string(),
+                    doc_mapping_uid: DocMappingUid::default(),
+                    partition_id: partition_idx as u64,
+                    time_range: None,
+                    uncompressed_docs_size_in_bytes: 1_000,
+                    num_docs: 10,
+                    replaced_split_ids: Vec::new(),
+                    split_id: (*split_id).into(),
+                    delete_opstamp: 0,
+                    num_merge_ops: 0,
+                },
+                serialized_split_fields: Vec::new(),
+                split_scratch_directory: TempDirectory::for_test(),
+                tags: Default::default(),
+                hotcache_bytes: Vec::new(),
+                split_files: Vec::new(),
+            })
+            .collect();
+        PackagedSplitBatch::new(splits, None, PublishLock::default(), None, Span::none())
+    }
+
+    #[tokio::test]
+    async fn test_stalled_upload_in_killed_pipeline_does_not_starve_healthy_pipeline()
+    -> anyhow::Result<()> {
+        let upload_semaphore = Arc::new(Semaphore::new(1));
+        let universe_a = Universe::new();
+        let (sequencer_a_mailbox, sequencer_a_inbox) =
+            universe_a.create_test_mailbox::<Sequencer<Publisher>>();
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let hanging_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///hung"),
+            put_started: Arc::clone(&put_started),
+            put_cancelled: Arc::clone(&put_cancelled),
+            put_delay: None,
+        });
+        let mut metastore_a = MockMetastoreService::new();
+        metastore_a
+            .expect_stage_splits()
+            .returning(|_| Ok(EmptyResponse {}));
+        let uploader_a = Uploader::new(
+            UploaderType::IndexUploader,
+            MetastoreServiceClient::from_mock(metastore_a),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
+            SplitsUpdateMailbox::Sequencer(sequencer_a_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_semaphore(Arc::clone(&upload_semaphore));
+        let (uploader_a_mailbox, uploader_a_handle) = universe_a.spawn_builder().spawn(uploader_a);
+        uploader_a_mailbox
+            .send_message(make_test_split_batch(&["stalled-split"]))
+            .await?;
+
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
+            .await
+            .expect("stalled upload should have started");
+
+        let mut publish_futures: Vec<oneshot::Receiver<SequencerCommand<SplitsUpdate>>> =
+            sequencer_a_inbox.drain_for_test_typed();
+        assert_eq!(publish_futures.len(), 1);
+        let sequencer_rx = publish_futures.pop().unwrap();
+
+        universe_a.kill();
+
+        tokio::time::timeout(Duration::from_secs(1), put_cancelled.notified())
+            .await
+            .expect("stalled upload task should be cancelled when kill_switch fires");
+        let sequencer_res = tokio::time::timeout(Duration::from_secs(1), sequencer_rx)
+            .await
+            .expect("sequencer oneshot sender should be dropped immediately on cancel");
+        assert!(sequencer_res.is_err());
+
+        let (exit_status, _) = uploader_a_handle.kill().await;
+        assert!(matches!(exit_status, ActorExitStatus::Killed));
+
+        let universe_b = Universe::new();
+        let (publisher_b_mailbox, publisher_b_inbox) =
+            universe_b.create_test_mailbox::<Publisher>();
+        let mut metastore_b = MockMetastoreService::new();
+        metastore_b
+            .expect_stage_splits()
+            .returning(|_| Ok(EmptyResponse {}));
+        let uploader_b = Uploader::new(
+            UploaderType::IndexUploader,
+            MetastoreServiceClient::from_mock(metastore_b),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(
+                Arc::new(RamStorage::default()),
+            ),
+            SplitsUpdateMailbox::Publisher(publisher_b_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_semaphore(Arc::clone(&upload_semaphore));
+        let (uploader_b_mailbox, _uploader_b_handle) = universe_b.spawn_builder().spawn(uploader_b);
+        uploader_b_mailbox
+            .send_message(make_test_split_batch(&["healthy-split"]))
+            .await?;
+
+        let healthy_uploaded = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !publisher_b_inbox.drain_for_test().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            healthy_uploaded.is_ok(),
+            "healthy pipeline B was starved of upload permits by killed pipeline A's detached task"
+        );
+
+        universe_b.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_stalled_upload_times_out_and_releases_permit_and_faults_kill_switch()
+    -> anyhow::Result<()> {
+        let upload_semaphore = Arc::new(Semaphore::new(1));
+        let universe_a = Universe::new();
+        let (sequencer_a_mailbox, sequencer_a_inbox) =
+            universe_a.create_test_mailbox::<Sequencer<Publisher>>();
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let hanging_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///hung-timeout"),
+            put_started: Arc::clone(&put_started),
+            put_cancelled: Arc::clone(&put_cancelled),
+            put_delay: None,
+        });
+        let mut metastore_a = MockMetastoreService::new();
+        metastore_a
+            .expect_stage_splits()
+            .returning(|_| Ok(EmptyResponse {}));
+        let kill_switch = quickwit_common::KillSwitch::default();
+        let uploader_a = Uploader::new(
+            UploaderType::IndexUploader,
+            MetastoreServiceClient::from_mock(metastore_a),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
+            SplitsUpdateMailbox::Sequencer(sequencer_a_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_timeout(Duration::from_millis(50))
+        .with_upload_semaphore(Arc::clone(&upload_semaphore));
+        let (uploader_a_mailbox, uploader_a_handle) = universe_a
+            .spawn_builder()
+            .set_kill_switch(kill_switch.clone())
+            .spawn(uploader_a);
+        uploader_a_mailbox
+            .send_message(make_test_split_batch(&["stalled-timeout-split"]))
+            .await?;
+
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
+            .await
+            .expect("stalled upload should have started");
+
+        let mut publish_futures: Vec<oneshot::Receiver<SequencerCommand<SplitsUpdate>>> =
+            sequencer_a_inbox.drain_for_test_typed();
+        assert_eq!(publish_futures.len(), 1);
+        let sequencer_rx = publish_futures.pop().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), put_cancelled.notified())
+            .await
+            .expect("stalled upload should be cancelled when upload_timeout elapses");
+
+        let sequencer_res = tokio::time::timeout(Duration::from_secs(1), sequencer_rx)
+            .await
+            .expect("sequencer oneshot sender should drop on upload timeout");
+        assert!(sequencer_res.is_err());
+
+        assert!(kill_switch.is_dead());
+        let fault = kill_switch
+            .fault()
+            .expect("upload timeout should record a fault on kill_switch");
+        assert!(
+            fault
+                .to_string()
+                .contains("timed out uploading split `stalled-timeout-split`"),
+            "unexpected fault: {fault}"
+        );
+
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(1),
+            Arc::clone(&upload_semaphore).acquire_owned(),
+        )
+        .await
+        .expect("semaphore permit should be released after upload timeout")?;
+
+        let (exit_status, _) = uploader_a_handle.kill().await;
+        assert!(matches!(exit_status, ActorExitStatus::Killed));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_multi_split_batch_succeeds_when_each_split_within_timeout() -> anyhow::Result<()>
+    {
+        let upload_semaphore = Arc::new(Semaphore::new(1));
+        let universe = Universe::new();
+        let (publisher_mailbox, publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let slow_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///slow-batch"),
+            put_started: Arc::clone(&put_started),
+            put_cancelled: Arc::clone(&put_cancelled),
+            put_delay: Some(Duration::from_millis(30)),
+        });
+        let mut metastore = MockMetastoreService::new();
+        metastore
+            .expect_stage_splits()
+            .returning(|_| Ok(EmptyResponse {}));
+        let kill_switch = quickwit_common::KillSwitch::default();
+        let uploader = Uploader::new(
+            UploaderType::IndexUploader,
+            MetastoreServiceClient::from_mock(metastore),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(slow_storage),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_timeout(Duration::from_millis(80))
+        .with_upload_semaphore(Arc::clone(&upload_semaphore));
+        let (uploader_mailbox, _uploader_handle) = universe
+            .spawn_builder()
+            .set_kill_switch(kill_switch.clone())
+            .spawn(uploader);
+        // 4 splits * 30ms = 120ms total (> 80ms per-split timeout), each split < 80ms.
+        uploader_mailbox
+            .send_message(make_test_split_batch(&[
+                "split-1", "split-2", "split-3", "split-4",
+            ]))
+            .await?;
+
+        let published = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !publisher_inbox.drain_for_test().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            published.is_ok(),
+            "batch making steady per-split progress should not time out"
+        );
+        assert!(!kill_switch.is_dead());
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_kill_switch_cancels_waiting_acquire_semaphore() -> anyhow::Result<()> {
+        let upload_semaphore = Arc::new(Semaphore::new(1));
+        let held_permit = Arc::clone(&upload_semaphore).acquire_owned().await?;
+
+        let universe = Universe::new();
+        let (publisher_mailbox, _publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore.expect_stage_splits().never();
+        let uploader = Uploader::new(
+            UploaderType::MergeUploader,
+            MetastoreServiceClient::from_mock(mock_metastore),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(
+                Arc::new(RamStorage::default()),
+            ),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_semaphore(Arc::clone(&upload_semaphore));
+        let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
+        uploader_mailbox
+            .send_message(make_test_split_batch(&["waiting-split"]))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        universe.kill();
+        let (exit_status, _) = tokio::time::timeout(Duration::from_secs(1), uploader_handle.join())
+            .await
+            .expect("uploader waiting on semaphore should exit immediately when killed");
+        assert!(matches!(exit_status, ActorExitStatus::Killed));
+        std::mem::drop(held_permit);
         Ok(())
     }
 }
