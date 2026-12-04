@@ -14,10 +14,9 @@
 
 #![recursion_limit = "256"]
 
+mod body_limit;
 mod build_info;
 mod cluster_api;
-#[cfg(feature = "datafusion")]
-mod datafusion_api;
 mod decompression;
 mod delete_task_api;
 mod developer_api;
@@ -30,6 +29,7 @@ mod indexing_api;
 mod ingest_api;
 mod jaeger_api;
 mod load_shield;
+mod mcp_api;
 mod metastore;
 mod metrics;
 mod metrics_api;
@@ -205,12 +205,6 @@ struct QuickwitServices {
     pub search_service: Arc<dyn SearchService>,
 
     pub env_filter_reload_fn: EnvFilterReloadFn,
-
-    /// Generic DataFusion session builder (present if searcher role is active
-    /// and the `datafusion` feature + `QW_ENABLE_DATAFUSION_ENDPOINT` env var
-    /// are both enabled).
-    #[cfg(feature = "datafusion")]
-    pub datafusion_session_builder: Option<Arc<quickwit_datafusion::DataFusionSessionBuilder>>,
 
     /// The control plane listens to various events.
     /// We must maintain a reference to the subscription handles to continue receiving
@@ -748,7 +742,7 @@ pub async fn serve_quickwit(
         };
 
     // Initialize Lambda invoker if enabled and searcher service is running
-    let searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
+    let mut searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
         if let Some(lambda_config) = &node_config.searcher_config.lambda {
             #[cfg(feature = "lambda")]
             {
@@ -756,11 +750,11 @@ pub async fn serve_quickwit(
                 warn!("offloading to lambda is EXPERIMENTAL. Use at your own risk");
                 let invoker =
                     quickwit_lambda_client::try_get_or_deploy_invoker(lambda_config).await?;
-                Arc::new(SearcherContext::new(
+                SearcherContext::new(
                     node_config.searcher_config.clone(),
                     search_split_cache_opt,
                     Some(invoker),
-                ))
+                )
             }
             #[cfg(not(feature = "lambda"))]
             {
@@ -768,17 +762,26 @@ pub async fn serve_quickwit(
                 bail!("lambda support is statically disabled, but enabled in configuration");
             }
         } else {
-            Arc::new(SearcherContext::new_without_invoker(
+            SearcherContext::new_without_invoker(
                 node_config.searcher_config.clone(),
                 search_split_cache_opt,
-            ))
+            )
         }
     } else {
-        Arc::new(SearcherContext::new_without_invoker(
+        SearcherContext::new_without_invoker(
             node_config.searcher_config.clone(),
             search_split_cache_opt,
-        ))
+        )
     };
+
+    if node_config.is_service_enabled(QuickwitService::Searcher) {
+        searcher_context
+            .initialize_storage_caches(&storage_resolver)
+            .await
+            .context("failed to open searcher storage caches")?;
+    }
+
+    let searcher_context = Arc::new(searcher_context);
 
     let read_replica_metastore_client_opt = local_metastore_server
         .resolve_read_only_client(&cluster, &node_config)
@@ -798,7 +801,7 @@ pub async fn serve_quickwit(
         "configured search metastore client"
     );
 
-    let (search_job_placer, search_service, searcher_pool) = setup_searcher(
+    let (search_job_placer, search_service) = setup_searcher(
         &node_config,
         cluster.change_stream(),
         // search remains available without a control plane because not all
@@ -809,24 +812,6 @@ pub async fn serve_quickwit(
     )
     .await
     .context("failed to start searcher service")?;
-
-    // Build the generic DataFusion session builder if this node is a searcher
-    // and the DataFusion endpoint is enabled. The whole code path is absent
-    // when the `datafusion` feature is off. A runtime setup failure (e.g.
-    // failing to install the object store registry) propagates — DataFusion
-    // should fail the node startup loudly rather than silently disabling
-    // itself.
-    #[cfg(feature = "datafusion")]
-    let datafusion_session_builder = datafusion_api::setup::build_datafusion_session_builder(
-        &node_config,
-        cluster.change_stream(),
-        search_metastore_client,
-        storage_resolver.clone(),
-    )?;
-    // The search job placer owns a clone of this pool; the local binding is not
-    // needed after the searcher and DataFusion setup paths have registered
-    // their listeners.
-    drop(searcher_pool);
 
     // The control plane listens for local shards updates to learn about each shard's ingestion
     // throughput. Ingesters (routers) do so to update their shard table.
@@ -953,8 +938,6 @@ pub async fn serve_quickwit(
         otlp_traces_service_opt,
         search_service,
         env_filter_reload_fn,
-        #[cfg(feature = "datafusion")]
-        datafusion_session_builder,
     });
     // Setup and start gRPC server.
     let (grpc_readiness_trigger_tx, grpc_readiness_signal_rx) = oneshot::channel::<()>();
@@ -1143,6 +1126,7 @@ fn ingester_service_layer_stack(
         .stack_retain_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_truncate_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_close_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
+        .stack_advertise_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_decommission_layer(quickwit_common::tower::OneTaskPerCallLayer)
 }
 
@@ -1341,7 +1325,7 @@ async fn setup_searcher(
     metastore: MetastoreServiceClient,
     storage_resolver: StorageResolver,
     searcher_context: Arc<SearcherContext>,
-) -> anyhow::Result<(SearchJobPlacer, Arc<dyn SearchService>, SearcherPool)> {
+) -> anyhow::Result<(SearchJobPlacer, Arc<dyn SearchService>)> {
     let searcher_pool = SearcherPool::default();
     let search_job_placer = SearchJobPlacer::new(searcher_pool.clone());
 
@@ -1401,7 +1385,7 @@ async fn setup_searcher(
         })
     });
     searcher_pool.listen_for_changes(searcher_change_stream);
-    Ok((search_job_placer, search_service, searcher_pool))
+    Ok((search_job_placer, search_service))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1938,7 +1922,7 @@ mod tests {
         let metastore = metastore_for_test();
         let (change_stream, change_stream_tx) = ClusterChangeStream::new_unbounded();
         let storage_resolver = StorageResolver::unconfigured();
-        let (search_job_placer, _searcher_service, _searcher_pool) = setup_searcher(
+        let (search_job_placer, _searcher_service) = setup_searcher(
             &node_config,
             change_stream,
             metastore,

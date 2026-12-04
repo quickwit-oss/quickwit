@@ -67,7 +67,6 @@ mod pulsar_source;
 #[cfg(feature = "queue-sources")]
 mod queue_sources;
 mod source_factory;
-mod source_sink;
 mod stdin_source;
 mod vec_source;
 mod void_source;
@@ -75,7 +74,7 @@ mod void_source;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -91,13 +90,15 @@ pub use kinesis::kinesis_source::{KinesisSource, KinesisSourceFactory};
 pub use pulsar_source::{PulsarSource, PulsarSourceFactory};
 #[cfg(feature = "sqs")]
 pub use queue_sources::sqs_queue;
-use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler};
+use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox};
 use quickwit_common::metrics::{
     IN_FLIGHT_FILE_SOURCE, IN_FLIGHT_INGEST_SOURCE, IN_FLIGHT_KAFKA_SOURCE,
     IN_FLIGHT_KINESIS_SOURCE, IN_FLIGHT_OTHER_SOURCE, IN_FLIGHT_PUBSUB_SOURCE,
     IN_FLIGHT_PULSAR_SOURCE,
 };
+use quickwit_common::pretty::PrettyDisplay;
 use quickwit_common::pubsub::EventBroker;
+use quickwit_common::rate_limited_warn;
 use quickwit_common::runtimes::RuntimeType;
 use quickwit_config::{
     FileSourceNotification, FileSourceParams, IndexingSettings, SourceConfig, SourceParams,
@@ -115,7 +116,6 @@ use quickwit_proto::types::{IndexUid, NodeIdRef, PipelineUid, ShardId};
 use quickwit_storage::StorageResolver;
 use serde_json::Value as JsonValue;
 pub use source_factory::{SourceFactory, SourceLoader, TypedSourceFactory};
-pub use source_sink::SourceSink;
 use tokio::runtime::Handle;
 use tracing::error;
 pub use vec_source::{VecSource, VecSourceFactory};
@@ -123,6 +123,7 @@ pub use void_source::{VoidSource, VoidSourceFactory};
 
 use self::doc_file_reader::dir_and_filename;
 use self::stdin_source::StdinSourceFactory;
+use crate::actors::DocProcessor;
 use crate::models::{RawDocBatch, SharedPublishToken};
 use crate::source::ingest::IngestSourceFactory;
 use crate::source::ingest_api_source::IngestApiSourceFactory;
@@ -244,7 +245,7 @@ pub trait Source: Send + 'static {
     /// This method will be called before any calls to `emit_batches`.
     async fn initialize(
         &mut self,
-        _source_sink: &SourceSink,
+        _doc_processor_mailbox: &Mailbox<DocProcessor>,
         _ctx: &SourceContext,
     ) -> Result<(), ActorExitStatus> {
         Ok(())
@@ -252,14 +253,14 @@ pub trait Source: Send + 'static {
 
     /// Main part of the source implementation, `emit_batches` can emit 0..n batches.
     ///
-    /// The `batch_sink` is a mailbox that has a bounded capacity.
-    /// In that case, `batch_sink` will block.
+    /// The `doc_processor_mailbox` is a mailbox that has a bounded capacity.
+    /// In that case, `doc_processor_mailbox` will block.
     ///
     /// It returns an optional duration specifying how long the batch requester
     /// should wait before polling again.
     async fn emit_batches(
         &mut self,
-        source_sink: &SourceSink,
+        doc_processor_mailbox: &Mailbox<DocProcessor>,
         ctx: &SourceContext,
     ) -> Result<Duration, ActorExitStatus>;
 
@@ -268,7 +269,7 @@ pub trait Source: Send + 'static {
     async fn assign_shards(
         &mut self,
         _assignment: Assignment,
-        _source_sink: &SourceSink,
+        _doc_processor_mailbox: &Mailbox<DocProcessor>,
         _ctx: &SourceContext,
     ) -> anyhow::Result<()> {
         Ok(())
@@ -308,6 +309,12 @@ pub trait Source: Send + 'static {
     /// A name identifying the type of source.
     fn name(&self) -> String;
 
+    /// Value of the `task` label on the Tokio task metrics of the source actor running this
+    /// source. See [`Actor::task_metrics_label`] for the contract.
+    fn task_metrics_label(&self) -> &'static str {
+        quickwit_actors::to_task_metrics_label(std::any::type_name::<Self>())
+    }
+
     /// Returns an observable_state for the actor.
     ///
     /// This object is simply a json object, and its content may vary depending on the
@@ -320,14 +327,14 @@ pub trait Source: Send + 'static {
 /// It mostly takes care of running a loop calling `emit_batches(...)`.
 pub struct SourceActor {
     source: Box<dyn Source>,
-    source_sink: SourceSink,
+    doc_processor_mailbox: Mailbox<DocProcessor>,
 }
 
 impl SourceActor {
-    pub fn new(source: Box<dyn Source>, source_sink: impl Into<SourceSink>) -> Self {
+    pub fn new(source: Box<dyn Source>, doc_processor_mailbox: Mailbox<DocProcessor>) -> Self {
         SourceActor {
             source,
-            source_sink: source_sink.into(),
+            doc_processor_mailbox,
         }
     }
 }
@@ -353,6 +360,10 @@ impl Actor for SourceActor {
         self.source.name()
     }
 
+    fn task_metrics_label(&self) -> &'static str {
+        self.source.task_metrics_label()
+    }
+
     fn observable_state(&self) -> Self::ObservableState {
         self.source.observable_state()
     }
@@ -366,7 +377,9 @@ impl Actor for SourceActor {
     }
 
     async fn initialize(&mut self, ctx: &SourceContext) -> Result<(), ActorExitStatus> {
-        self.source.initialize(&self.source_sink, ctx).await?;
+        self.source
+            .initialize(&self.doc_processor_mailbox, ctx)
+            .await?;
         self.handle(Loop, ctx).await?;
         Ok(())
     }
@@ -386,7 +399,10 @@ impl Handler<Loop> for SourceActor {
     type Reply = ();
 
     async fn handle(&mut self, _message: Loop, ctx: &SourceContext) -> Result<(), ActorExitStatus> {
-        let wait_for = self.source.emit_batches(&self.source_sink, ctx).await?;
+        let wait_for = self
+            .source
+            .emit_batches(&self.doc_processor_mailbox, ctx)
+            .await?;
         if wait_for.is_zero() {
             ctx.send_self_message(Loop).await?;
             return Ok(());
@@ -407,7 +423,7 @@ impl Handler<AssignShards> for SourceActor {
     ) -> Result<(), ActorExitStatus> {
         let AssignShards(assignment) = assign_shards_message;
         self.source
-            .assign_shards(assignment, &self.source_sink, ctx)
+            .assign_shards(assignment, &self.doc_processor_mailbox, ctx)
             .await?;
         Ok(())
     }
@@ -497,8 +513,23 @@ pub async fn check_source_connectivity(
     }
 }
 
+/// Suggest truncate messages processed later than this threshold trigger a warning.
+const SUGGEST_TRUNCATE_DELAY_WARN_THRESHOLD: Duration = Duration::from_millis(100);
+
 #[derive(Debug)]
-pub struct SuggestTruncate(pub SourceCheckpoint);
+pub struct SuggestTruncate {
+    pub checkpoint: SourceCheckpoint,
+    pub created_at: Instant,
+}
+
+impl SuggestTruncate {
+    pub fn new(checkpoint: SourceCheckpoint) -> Self {
+        Self {
+            checkpoint,
+            created_at: Instant::now(),
+        }
+    }
+}
 
 #[async_trait]
 impl Handler<SuggestTruncate> for SourceActor {
@@ -509,7 +540,21 @@ impl Handler<SuggestTruncate> for SourceActor {
         suggest_truncate: SuggestTruncate,
         ctx: &SourceContext,
     ) -> Result<(), ActorExitStatus> {
-        let SuggestTruncate(checkpoint) = suggest_truncate;
+        let SuggestTruncate {
+            checkpoint,
+            created_at,
+        } = suggest_truncate;
+        let delay = created_at.elapsed();
+
+        if delay > SUGGEST_TRUNCATE_DELAY_WARN_THRESHOLD {
+            rate_limited_warn!(
+                limit_per_min = 6,
+                source = self.source.name(),
+                delay_ms = delay.as_millis() as u64,
+                "suggest truncate message processed with delay of {}",
+                delay.pretty_display()
+            );
+        }
 
         if let Err(error) = self.source.suggest_truncate(checkpoint, ctx).await {
             // Failing to process suggest truncate does not

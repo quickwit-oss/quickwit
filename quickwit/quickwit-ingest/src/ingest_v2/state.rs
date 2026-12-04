@@ -28,7 +28,6 @@ use quickwit_common::rate_limiter::{RateLimiter, RateLimiterSettings};
 use quickwit_common::shared_consts::INGESTER_STATUS_KEY;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_metrics::{gauge, histogram, labels};
-use quickwit_proto::control_plane::AdviseResetShardsResponse;
 use quickwit_proto::ingest::ingester::IngesterStatus;
 use quickwit_proto::ingest::{IngestV2Error, IngestV2Result, ShardIds, ShardState};
 use quickwit_proto::types::{DocMappingUid, IndexUid, Position, QueueId, SourceId, split_queue_id};
@@ -39,7 +38,7 @@ use super::models::IngesterShard;
 use super::rate_meter::RateMeter;
 use super::wal_capacity_tracker::WalCapacityTracker;
 use crate::OpenShardCounts;
-use crate::mrecordlog_async::MultiRecordLogAsync;
+use crate::mrecordlog_async::{DEFAULT_WAL_PERSIST_POLICY, MultiRecordLogAsync};
 
 /// Stores the state of the ingester and attempts to prevent deadlocks by exposing an API that
 /// guarantees that the internal data structures are always locked in the same order.
@@ -104,7 +103,10 @@ impl InnerIngesterState {
         self.shards
             .values_mut()
             .filter(|shard| {
-                shard.is_open() && shard.index_uid == *index_uid && shard.source_id == *source_id
+                shard.is_open()
+                    && shard.is_advertisable
+                    && shard.index_uid == *index_uid
+                    && shard.source_id == *source_id
             })
             .map(|shard| (shard.rate_limiter.available_permits(), shard))
             .max_by_key(|(available_permits, _)| *available_permits)
@@ -242,15 +244,8 @@ impl IngesterState {
         let now = Instant::now();
 
         info!("opening WAL located at `{}`", wal_dir_path.display());
-        let open_result = MultiRecordLogAsync::open_with_prefs(
-            wal_dir_path,
-            mrecordlog::PersistPolicy::OnDelay {
-                interval: Duration::from_secs(5),
-                // TODO maybe we want to fsync too?
-                action: mrecordlog::PersistAction::Flush,
-            },
-        )
-        .await;
+        let open_result =
+            MultiRecordLogAsync::open_with_prefs(wal_dir_path, DEFAULT_WAL_PERSIST_POLICY).await;
 
         let mrecordlog = match open_result {
             Ok(mrecordlog) => {
@@ -638,28 +633,6 @@ impl FullyLockedIngesterState<'_> {
         shard.truncation_position_inclusive = truncate_up_to_position_inclusive;
         self.report_wal_usage();
     }
-
-    /// Deletes and truncates the shards as directed by the `advise_reset_shards_response` returned
-    /// by the control plane.
-    pub async fn reset_shards(&mut self, advise_reset_shards_response: &AdviseResetShardsResponse) {
-        info!("resetting shards");
-        for shard_ids in &advise_reset_shards_response.shards_to_delete {
-            for queue_id in shard_ids.queue_ids() {
-                self.delete_shard(&queue_id, "control-plane-reset-shards-rpc")
-                    .await;
-            }
-        }
-        for shard_id_positions in &advise_reset_shards_response.shards_to_truncate {
-            for (queue_id, publish_position) in shard_id_positions.queue_id_positions() {
-                self.truncate_shard(
-                    &queue_id,
-                    publish_position,
-                    "control-plane-reset-shards-rpc",
-                )
-                .await;
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -737,6 +710,35 @@ mod tests {
 
         let error = state.lock_fully("test").await.unwrap_err().to_string();
         assert!(error.contains("failed to initialize ingester"));
+    }
+
+    #[tokio::test]
+    async fn test_ingester_state_wal_survives_process_crash() {
+        let cluster = test_cluster().await;
+        let (wal_dir, state) = IngesterState::for_test(cluster).await;
+        let mut state_guard = state.lock_fully("test").await.unwrap();
+        state_guard.mrecordlog.create_queue("queue").await.unwrap();
+        // Far smaller than the 32 KiB write buffer of the WAL.
+        state_guard
+            .mrecordlog
+            .append_records("queue", None, std::iter::once(&b"acked-record"[..]))
+            .await
+            .unwrap();
+
+        // Copy the WAL while its writer is alive, so that dropping it cannot flush first: this is
+        // what a process crash leaves on disk.
+        let crash_dir = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(wal_dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), crash_dir.path().join(entry.file_name())).unwrap();
+        }
+        let recovered = mrecordlog::MultiRecordLog::open(crash_dir.path()).unwrap();
+        let records: Vec<Vec<u8>> = recovered
+            .range("queue", ..)
+            .unwrap()
+            .map(|record| record.payload.to_vec())
+            .collect();
+        assert_eq!(records, vec![b"acked-record".to_vec()]);
     }
 
     #[tokio::test]
@@ -847,6 +849,7 @@ mod tests {
     ) {
         let mut shard = IngesterShard::builder(index_uid, source_id, shard_id)
             .with_state(shard_state)
+            .advertisable()
             .build();
         shard.rate_limiter.acquire_bytes(used_capacity);
 
