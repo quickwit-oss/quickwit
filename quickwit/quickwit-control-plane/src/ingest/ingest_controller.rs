@@ -52,7 +52,7 @@ use rand::rngs::ThreadRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, rng};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::{Level, debug, enabled, error, info, instrument, warn};
 use ulid::Ulid;
 
@@ -398,13 +398,14 @@ impl IngestController {
         metastore: MetastoreServiceClient,
         ingester_pool: IngesterPool,
         ingest_api_config: &IngestApiConfig,
+        shard_budget_rx: watch::Receiver<Option<usize>>,
     ) -> Self {
         IngestController {
             metastore,
             ingester_pool,
             rebalance_semaphore: Arc::new(Semaphore::new(1)),
             stats: IngestControllerStats::default(),
-            scaling_arbiter: ScalingArbiter::new(ingest_api_config),
+            scaling_arbiter: ScalingArbiter::new(ingest_api_config, shard_budget_rx),
             scaling_permits: ScalingPermits::new(ingest_api_config),
         }
     }
@@ -1641,6 +1642,10 @@ mod tests {
 
     use super::*;
 
+    fn unbounded_shard_budget_rx() -> watch::Receiver<Option<usize>> {
+        watch::channel(None).1
+    }
+
     fn ingester_pool_entry(
         status: IngesterStatus,
         availability_zone: Option<&str>,
@@ -1776,6 +1781,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -1958,8 +1964,12 @@ mod tests {
             IngesterPoolEntry::ready_with_client(client.clone()),
         );
 
-        let mut controller =
-            IngestController::new(metastore, ingester_pool, &IngestApiConfig::default());
+        let mut controller = IngestController::new(
+            metastore,
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
 
         let mut model = ControlPlaneModel::default();
         model.add_index(index_metadata_0.clone());
@@ -1995,8 +2005,12 @@ mod tests {
         let metastore = MetastoreServiceClient::mocked();
         let ingester_pool = IngesterPool::default();
 
-        let mut controller =
-            IngestController::new(metastore, ingester_pool, &IngestApiConfig::default());
+        let mut controller = IngestController::new(
+            metastore,
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
         let mut model = ControlPlaneModel::default();
 
         let index_uid = IndexUid::for_test("test-index-0", 0);
@@ -2305,6 +2319,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let ingester_id_0 = NodeId::from_str("test-ingester-0");
@@ -2533,6 +2548,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -2722,6 +2738,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             ingester_pool,
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let opened_by_zone = controller
@@ -2874,6 +2891,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             ingester_pool,
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
         let skip_slow_ingester = FnvHashSet::from_iter([NodeId::from_str("test-slow-ingester")]);
         let skip_ingester = FnvHashSet::from_iter([NodeId::from_str("test-ingester")]);
@@ -3013,6 +3031,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3191,8 +3210,12 @@ mod tests {
         let metastore = MetastoreServiceClient::from_mock(MockMetastoreService::new());
         let ingester_pool = IngesterPool::default();
 
-        let mut controller =
-            IngestController::new(metastore, ingester_pool, &IngestApiConfig::default());
+        let mut controller = IngestController::new(
+            metastore,
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
 
         let mut model = ControlPlaneModel::default();
         let local_shards_update = LocalShardsUpdate {
@@ -3243,6 +3266,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3375,6 +3399,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3502,6 +3527,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3652,6 +3678,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3889,6 +3916,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3963,8 +3991,12 @@ mod tests {
         let metastore = MetastoreServiceClient::mocked();
         let ingester_pool = IngesterPool::default();
 
-        let controller =
-            IngestController::new(metastore, ingester_pool, &IngestApiConfig::default());
+        let controller = IngestController::new(
+            metastore,
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
 
         let mut model = ControlPlaneModel::default();
 
@@ -4036,8 +4068,12 @@ mod tests {
         let metastore = MetastoreServiceClient::mocked();
         let ingester_pool = IngesterPool::default();
 
-        let controller =
-            IngestController::new(metastore, ingester_pool, &IngestApiConfig::default());
+        let controller = IngestController::new(
+            metastore,
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
 
         let mut model = ControlPlaneModel::default();
 
@@ -4112,6 +4148,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let closed_shards = controller.close_shards(Vec::new()).await;
@@ -4269,6 +4306,7 @@ mod tests {
             metastore,
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -4761,6 +4799,7 @@ mod tests {
             MetastoreServiceClient::mocked(),
             ingester_pool.clone(),
             &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
         let shards_to_rebalance = controller.compute_shards_to_rebalance(&model);
 
