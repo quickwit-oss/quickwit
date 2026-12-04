@@ -20,6 +20,7 @@ pub mod postgres;
 pub mod control_plane_metastore;
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ops::{Bound, RangeInclusive};
 
 use async_trait::async_trait;
@@ -124,7 +125,7 @@ pub trait CreateIndexRequestExt {
     fn deserialize_index_config(&self) -> MetastoreResult<IndexConfig>;
 
     /// Deserializes the `source_configs_json` field of a [`CreateIndexRequest`] into an
-    /// `Vec` of [`SourceConfig`].
+    /// `Vec` of [`SourceConfig`] and checks that their VRL transforms compile.
     fn deserialize_source_configs(&self) -> MetastoreResult<Vec<SourceConfig>>;
 }
 
@@ -162,7 +163,7 @@ impl CreateIndexRequestExt for CreateIndexRequest {
     fn deserialize_source_configs(&self) -> MetastoreResult<Vec<SourceConfig>> {
         self.source_configs_json
             .iter()
-            .map(|source_config_json| serde_utils::from_json_str(source_config_json))
+            .map(|source_config_json| deserialize_source_config_to_write(source_config_json))
             .collect()
     }
 }
@@ -401,6 +402,16 @@ impl ListIndexesMetadataResponseExt for ListIndexesMetadataResponse {
     }
 }
 
+fn deserialize_source_config_to_write(source_config_json: &str) -> MetastoreResult<SourceConfig> {
+    let source_config: SourceConfig = serde_utils::from_json_str(source_config_json)?;
+    source_config
+        .validate_transform()
+        .map_err(|error| MetastoreError::InvalidArgument {
+            message: format!("{error:#}"),
+        })?;
+    Ok(source_config)
+}
+
 /// Helper trait to build a [`AddSourceRequest`] and deserialize its payload.
 pub trait AddSourceRequestExt {
     /// Creates a new [`AddSourceRequest`] from a [`SourceConfig`].
@@ -410,7 +421,7 @@ pub trait AddSourceRequestExt {
     ) -> MetastoreResult<AddSourceRequest>;
 
     /// Deserializes the `source_config_json` field of a [`AddSourceRequest`] into a
-    /// [`SourceConfig`].
+    /// [`SourceConfig`] and checks that its VRL transform compiles.
     fn deserialize_source_config(&self) -> MetastoreResult<SourceConfig>;
 }
 
@@ -428,7 +439,7 @@ impl AddSourceRequestExt for AddSourceRequest {
     }
 
     fn deserialize_source_config(&self) -> MetastoreResult<SourceConfig> {
-        serde_utils::from_json_str(&self.source_config_json)
+        deserialize_source_config_to_write(&self.source_config_json)
     }
 }
 
@@ -441,7 +452,7 @@ pub trait UpdateSourceRequestExt {
     ) -> MetastoreResult<UpdateSourceRequest>;
 
     /// Deserializes the `source_config_json` field of a [`UpdateSourceRequest`] into a
-    /// [`SourceConfig`].
+    /// [`SourceConfig`] and checks that its VRL transform compiles.
     fn deserialize_source_config(&self) -> MetastoreResult<SourceConfig>;
 }
 
@@ -459,7 +470,7 @@ impl UpdateSourceRequestExt for UpdateSourceRequest {
     }
 
     fn deserialize_source_config(&self) -> MetastoreResult<SourceConfig> {
-        serde_utils::from_json_str(&self.source_config_json)
+        deserialize_source_config_to_write(&self.source_config_json)
     }
 }
 /// Helper trait to build a [`DeleteTask`] and deserialize its payload.
@@ -676,13 +687,42 @@ pub struct ListSplitsQuery {
 
     /// Only return splits whose (index_uid, split_id) are lexicographically after this split
     pub after_split: Option<(IndexUid, SplitId)>,
+
+    /// Include only splits whose `split_id` appears in this set. An empty set means no inclusion
+    /// filter.
+    ///
+    /// `#[serde(default)]` keeps this field optional on the wire: the query crosses nodes as JSON,
+    /// so during a rolling upgrade an older caller serializes it without this key and an upgraded
+    /// metastore must still deserialize the query (an absent set defaults to an empty set).
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub included_split_ids: HashSet<SplitId>,
+
+    /// Exclude any split whose `split_id` appears in this set. Empty means no
+    /// exclusion.
+    ///
+    /// `#[serde(default)]` keeps this field optional on the wire: the query crosses nodes as JSON,
+    /// so during a rolling upgrade an older caller serializes it without this key and an upgraded
+    /// metastore must still deserialize the query (an absent set means "no exclusion").
+    #[serde(default)]
+    pub excluded_split_ids: HashSet<SplitId>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Ordering applied to the result of a [`ListSplitsQuery`].
 pub enum SortBy {
+    /// No ordering — the metastore may return splits in any order.
     None,
+    /// Order by `(delete_opstamp ASC, publish_timestamp ASC)`. Used by the
+    /// delete pipeline to process the splits with the most pending delete
+    /// work first.
     Staleness,
+    /// Order by `(index_uid ASC, split_id ASC)`, matching the splits-table
+    /// primary key. Used for stable pagination across all indexes.
     IndexUid,
+    /// Order by `(maturity_timestamp ASC, split_id ASC)`. Used by the
+    /// compaction planner so that under a backlog the splits closest to
+    /// becoming mature are processed first.
+    MaturityTimestamp,
 }
 
 impl SortBy {
@@ -702,6 +742,16 @@ impl SortBy {
                 .split_metadata
                 .index_uid
                 .cmp(&right_split.split_metadata.index_uid)
+                .then_with(|| {
+                    left_split
+                        .split_metadata
+                        .split_id
+                        .cmp(&right_split.split_metadata.split_id)
+                }),
+            SortBy::MaturityTimestamp => left_split
+                .split_metadata
+                .maturity_unix_timestamp()
+                .cmp(&right_split.split_metadata.maturity_unix_timestamp())
                 .then_with(|| {
                     left_split
                         .split_metadata
@@ -731,6 +781,8 @@ impl ListSplitsQuery {
             mature: Bound::Unbounded,
             sort_by: SortBy::None,
             after_split: None,
+            included_split_ids: HashSet::new(),
+            excluded_split_ids: HashSet::new(),
         }
     }
 
@@ -755,6 +807,8 @@ impl ListSplitsQuery {
             mature: Bound::Unbounded,
             sort_by: SortBy::None,
             after_split: None,
+            included_split_ids: HashSet::new(),
+            excluded_split_ids: HashSet::new(),
         })
     }
 
@@ -775,6 +829,8 @@ impl ListSplitsQuery {
             mature: Bound::Unbounded,
             sort_by: SortBy::None,
             after_split: None,
+            included_split_ids: HashSet::new(),
+            excluded_split_ids: HashSet::new(),
         }
     }
 
@@ -958,10 +1014,29 @@ impl ListSplitsQuery {
         self
     }
 
+    /// Sorts the splits by maturity_timestamp ascending, with split_id as a tiebreaker.
+    pub fn sort_by_maturity_timestamp(mut self) -> Self {
+        self.sort_by = SortBy::MaturityTimestamp;
+        self
+    }
+
     /// Only return splits whose (index_uid, split_id) are lexicographically after this split.
     /// This is only useful if results are sorted by index_uid and split_id.
     pub fn after_split(mut self, split_meta: &SplitMetadata) -> Self {
         self.after_split = Some((split_meta.index_uid.clone(), split_meta.split_id.clone()));
+        self
+    }
+
+    /// Excludes splits whose `split_id` is in the provided set. Used by the
+    /// compaction planner to skip splits it is already tracking locally.
+    pub fn with_excluded_split_ids(mut self, excluded_split_ids: HashSet<SplitId>) -> Self {
+        self.excluded_split_ids = excluded_split_ids;
+        self
+    }
+
+    /// Includes only splits whose `split_id` is in the provided set.
+    pub fn with_included_split_ids(mut self, included_split_ids: HashSet<SplitId>) -> Self {
+        self.included_split_ids = included_split_ids;
         self
     }
 }
@@ -1057,7 +1132,26 @@ fn use_shard_api(params: &SourceParams) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use quickwit_config::TransformConfig;
+
     use super::*;
+
+    #[test]
+    fn test_add_source_request_rejects_uncompilable_vrl_transform() {
+        let mut source_config = SourceConfig::for_test("test-source", SourceParams::void());
+        source_config.transform_config = Some(TransformConfig::for_test("foo"));
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let request = AddSourceRequest::try_from_source_config(index_uid, &source_config).unwrap();
+        let result = request.deserialize_source_config();
+
+        let vrl_feature_enabled = source_config.validate_transform().is_err();
+        if !vrl_feature_enabled {
+            result.unwrap();
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, MetastoreError::InvalidArgument { .. }));
+    }
 
     #[test]
     fn test_filter_contains() {
@@ -1187,5 +1281,52 @@ mod tests {
         let indexes_metadata = response.deserialize_indexes_metadata().await.unwrap();
         assert_eq!(indexes_metadata.len(), 1);
         assert_eq!(indexes_metadata[0], index_metadata);
+    }
+
+    #[test]
+    fn test_list_splits_query_excluded_split_ids_backward_compatible_serde() {
+        let index_uid = IndexUid::new_with_random_ulid("test-index");
+        let query = ListSplitsQuery::for_index(index_uid)
+            .with_excluded_split_ids(HashSet::from([SplitId::new()]));
+
+        let mut query_value: serde_json::Value =
+            serde_json::from_str(&serde_utils::to_json_str(&query).unwrap()).unwrap();
+        query_value
+            .as_object_mut()
+            .unwrap()
+            .remove("excluded_split_ids")
+            .expect("freshly serialized query should contain the field before removal");
+
+        let request = ListSplitsRequest {
+            query_json: query_value.to_string(),
+        };
+        let deserialized = request.deserialize_list_splits_query().unwrap();
+        assert!(deserialized.excluded_split_ids.is_empty());
+    }
+
+    #[test]
+    fn test_list_splits_query_included_split_ids_backward_compatible_serde() {
+        let index_uid = IndexUid::new_with_random_ulid("test-index");
+        let query = ListSplitsQuery::for_index(index_uid)
+            .with_included_split_ids(HashSet::from([SplitId::new()]));
+
+        let mut query_value: serde_json::Value =
+            serde_json::from_str(&serde_utils::to_json_str(&query).unwrap()).unwrap();
+        query_value
+            .as_object_mut()
+            .unwrap()
+            .remove("included_split_ids")
+            .expect("freshly serialized query should contain the field before removal");
+
+        let request = ListSplitsRequest {
+            query_json: query_value.to_string(),
+        };
+        let deserialized = request.deserialize_list_splits_query().unwrap();
+        assert!(deserialized.included_split_ids.is_empty());
+
+        let query = ListSplitsQuery::for_index(IndexUid::new_with_random_ulid("test-index"));
+        let query_value: serde_json::Value =
+            serde_json::from_str(&serde_utils::to_json_str(&query).unwrap()).unwrap();
+        assert!(query_value.get("included_split_ids").is_none());
     }
 }

@@ -71,6 +71,12 @@ impl ServiceError for IndexingError {
     }
 }
 
+impl quickwit_common::tower::GrpcStatusCode for IndexingError {
+    fn grpc_status_code(&self) -> tonic::Code {
+        self.error_code().grpc_status_code()
+    }
+}
+
 impl GrpcServiceError for IndexingError {
     fn new_internal(message: String) -> Self {
         Self::Internal(message)
@@ -131,7 +137,7 @@ impl IndexingPipelineId {
 
 impl Display for IndexingPipelineId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}:{}", self.index_uid, &self.source_id)
+        write!(f, "{}:{}", self.index_uid, self.source_id)
     }
 }
 
@@ -147,13 +153,13 @@ pub struct MergePipelineId {
 
 impl Display for MergePipelineId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "merge:{}:{}", self.index_uid, &self.source_id)
+        write!(f, "merge:{}:{}", self.index_uid, self.source_id)
     }
 }
 
 impl Display for IndexingTask {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}:{}", self.index_uid(), &self.source_id)
+        write!(f, "{}:{}", self.index_uid(), self.source_id)
     }
 }
 

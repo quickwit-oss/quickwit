@@ -18,13 +18,12 @@ futures = { workspace = true }
 http = { workspace = true }
 itertools = { workspace = true }
 mockall = { workspace = true, optional = true }
-once_cell = { workspace = true }
 ouroboros = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
 sea-query = { workspace = true, optional = true }
-sea-query-binder = { workspace = true, optional = true }
+sea-query-sqlx = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
@@ -41,6 +40,7 @@ uuid = { workspace = true }
 utoipa = { workspace = true }
 
 quickwit-common = { workspace = true }
+quickwit-metrics = { workspace = true }
 quickwit-config = { workspace = true }
 quickwit-doc-mapper = { workspace = true }
 quickwit-proto = { workspace = true }
@@ -66,5 +66,5 @@ quickwit-storage = { workspace = true, features = ["testsuite"] }
 
 [features]
 ci-test = []
-postgres = ["quickwit-proto/postgres", "sea-query", "sea-query-binder", "sqlx"]
+postgres = ["quickwit-proto/postgres", "sea-query", "sea-query-sqlx", "sqlx"]
 testsuite = ["mockall", "tempfile", "quickwit-config/testsuite"]

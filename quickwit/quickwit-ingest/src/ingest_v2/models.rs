@@ -15,40 +15,38 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use quickwit_common::rate_limiter::RateLimiter;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_proto::ingest::ShardState;
-use quickwit_proto::types::{NodeId, Position};
+use quickwit_proto::types::{IndexUid, Position, QueueId, ShardId, SourceId, queue_id};
 use tokio::sync::watch;
+use tracing::error;
 
-#[derive(Debug, Clone)]
-pub(super) enum IngesterShardType {
-    /// A primary shard hosted on a leader and replicated on a follower.
-    Primary { follower_id: NodeId },
-    /// A replica shard hosted on a follower.
-    Replica { leader_id: NodeId },
-    /// A shard hosted on a single node when the replication factor is set to 1.
-    Solo,
-}
+use crate::ingest_v2::rate_meter::RateMeter;
 
 /// Status of a shard: state + position of the last record written.
 pub(super) type ShardStatus = (ShardState, Position);
 
 #[derive(Debug)]
 pub(super) struct IngesterShard {
-    pub shard_type: IngesterShardType,
+    pub index_uid: IndexUid,
+    pub source_id: SourceId,
+    pub shard_id: ShardId,
     pub shard_state: ShardState,
     /// Position of the last record written in the shard's mrecordlog queue.
     pub replication_position_inclusive: Position,
     /// Position up to which the shard has been truncated.
     pub truncation_position_inclusive: Position,
+    pub rate_limiter: RateLimiter,
+    pub rate_meter: RateMeter,
     /// Whether the shard should be advertised to other nodes (routers) via gossip.
     ///
-    /// Because shards  are created in multiple steps, (e.g., init shard on leader, create shard in
-    /// metastore), we must receive a "signal" from the control plane confirming that a shard
-    /// was successfully opened before advertising it. Currently, this confirmation comes in the
-    /// form of `PersistRequest` or `FetchRequest`.
+    /// Because shards  are created in multiple steps, (e.g., init shard on ingester, create shard
+    /// in metastore), we must receive a "signal" from the control plane confirming that a
+    /// shard was successfully opened before advertising it. Currently, this confirmation comes
+    /// in the form of `PersistRequest` or `FetchRequest`.
     pub is_advertisable: bool,
-    /// Document mapper for the shard. Replica shards and closed solo shards do not have one.
+    /// Document mapper for the shard. Closed shards do not have one.
     pub doc_mapper_opt: Option<Arc<DocMapper>>,
     /// Whether to validate documents in this shard. True if no preprocessing (VRL) will happen
     /// before indexing.
@@ -59,86 +57,125 @@ pub(super) struct IngesterShard {
     pub last_write_instant: Instant,
 }
 
-impl IngesterShard {
-    pub fn new_primary(
-        follower_id: NodeId,
-        shard_state: ShardState,
-        replication_position_inclusive: Position,
-        truncation_position_inclusive: Position,
-        doc_mapper: Arc<DocMapper>,
-        now: Instant,
-        validate_docs: bool,
-    ) -> Self {
-        let shard_status = (shard_state, replication_position_inclusive.clone());
-        let (shard_status_tx, shard_status_rx) = watch::channel(shard_status);
-        Self {
-            shard_type: IngesterShardType::Primary { follower_id },
-            shard_state,
-            replication_position_inclusive,
-            truncation_position_inclusive,
-            is_advertisable: false,
-            doc_mapper_opt: Some(doc_mapper),
-            validate_docs,
-            shard_status_tx,
-            shard_status_rx,
-            last_write_instant: now,
-        }
+/// Builder for `IngesterShard`. By default, the shard is open, is empty (i.e. the replication and
+/// truncation positions are at the beginning), uses the default rate limiter and rate meter, has no
+/// doc mapper, does not validate documents, and is not advertisable.
+pub(super) struct IngesterShardBuilder {
+    index_uid: IndexUid,
+    source_id: SourceId,
+    shard_id: ShardId,
+    shard_state: ShardState,
+    replication_position_inclusive: Position,
+    truncation_position_inclusive: Position,
+    rate_limiter: RateLimiter,
+    rate_meter: RateMeter,
+    doc_mapper_opt: Option<Arc<DocMapper>>,
+    validate_docs: bool,
+    is_advertisable: bool,
+    last_write_instant: Option<Instant>,
+}
+
+impl IngesterShardBuilder {
+    /// Sets the shard state. Defaults to `ShardState::Open`.
+    pub fn with_state(mut self, shard_state: ShardState) -> Self {
+        self.shard_state = shard_state;
+        self
     }
 
-    pub fn new_replica(
-        leader_id: NodeId,
-        shard_state: ShardState,
-        replication_position_inclusive: Position,
-        truncation_position_inclusive: Position,
-        now: Instant,
-    ) -> Self {
-        let shard_status = (shard_state, replication_position_inclusive.clone());
+    /// Sets the rate limiter. Defaults to `RateLimiter::default()`.
+    pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
+    }
+
+    /// Sets the rate meter. Defaults to `RateMeter::default()`.
+    pub fn with_rate_meter(mut self, rate_meter: RateMeter) -> Self {
+        self.rate_meter = rate_meter;
+        self
+    }
+
+    /// Sets the doc mapper.
+    pub fn with_doc_mapper(mut self, doc_mapper: Arc<DocMapper>) -> Self {
+        self.doc_mapper_opt = Some(doc_mapper);
+        self
+    }
+
+    /// Sets the replication position. Defaults to `Position::Beginning`.
+    pub fn with_replication_position_inclusive(mut self, position: Position) -> Self {
+        self.replication_position_inclusive = position;
+        self
+    }
+
+    /// Sets the truncation position. Defaults to `Position::Beginning`.
+    pub fn with_truncation_position_inclusive(mut self, position: Position) -> Self {
+        self.truncation_position_inclusive = position;
+        self
+    }
+
+    /// Sets whether to validate documents. Defaults to `false`.
+    pub fn with_validate_docs(mut self, validate_docs: bool) -> Self {
+        self.validate_docs = validate_docs;
+        self
+    }
+
+    /// Sets whether the shard should be advertised to other nodes via gossip. Defaults to `false`.
+    pub fn advertisable(mut self) -> Self {
+        self.is_advertisable = true;
+        self
+    }
+
+    /// Sets the last write instant. Defaults to `Instant::now()`.
+    pub fn with_last_write(mut self, last_write_instant: Instant) -> Self {
+        self.last_write_instant = Some(last_write_instant);
+        self
+    }
+
+    /// Builds the `IngesterShard`. Uses `Instant::now()` for last write time if not specified.
+    pub fn build(self) -> IngesterShard {
+        let shard_status = (
+            self.shard_state,
+            self.replication_position_inclusive.clone(),
+        );
         let (shard_status_tx, shard_status_rx) = watch::channel(shard_status);
-        Self {
-            shard_type: IngesterShardType::Replica { leader_id },
-            shard_state,
-            replication_position_inclusive,
-            truncation_position_inclusive,
-            // This is irrelevant for replica shards since they are not advertised via gossip
-            // anyway.
-            is_advertisable: false,
+        IngesterShard {
+            index_uid: self.index_uid,
+            source_id: self.source_id,
+            shard_id: self.shard_id,
+            shard_state: self.shard_state,
+            replication_position_inclusive: self.replication_position_inclusive,
+            truncation_position_inclusive: self.truncation_position_inclusive,
+            rate_limiter: self.rate_limiter,
+            rate_meter: self.rate_meter,
+            is_advertisable: self.is_advertisable,
+            doc_mapper_opt: self.doc_mapper_opt,
+            validate_docs: self.validate_docs,
+            shard_status_tx,
+            shard_status_rx,
+            last_write_instant: self.last_write_instant.unwrap_or_else(Instant::now),
+        }
+    }
+}
+
+impl IngesterShard {
+    /// Creates a shard builder.
+    pub fn builder(
+        index_uid: IndexUid,
+        source_id: SourceId,
+        shard_id: ShardId,
+    ) -> IngesterShardBuilder {
+        IngesterShardBuilder {
+            index_uid,
+            source_id,
+            shard_id,
+            shard_state: ShardState::Open,
+            replication_position_inclusive: Position::Beginning,
+            truncation_position_inclusive: Position::Beginning,
+            rate_limiter: RateLimiter::default(),
+            rate_meter: RateMeter::default(),
             doc_mapper_opt: None,
             validate_docs: false,
-            shard_status_tx,
-            shard_status_rx,
-            last_write_instant: now,
-        }
-    }
-
-    pub fn new_solo(
-        shard_state: ShardState,
-        replication_position_inclusive: Position,
-        truncation_position_inclusive: Position,
-        doc_mapper_opt: Option<Arc<DocMapper>>,
-        now: Instant,
-        validate_docs: bool,
-    ) -> Self {
-        let shard_status = (shard_state, replication_position_inclusive.clone());
-        let (shard_status_tx, shard_status_rx) = watch::channel(shard_status);
-        Self {
-            shard_type: IngesterShardType::Solo,
-            shard_state,
-            replication_position_inclusive,
-            truncation_position_inclusive,
             is_advertisable: false,
-            doc_mapper_opt,
-            validate_docs,
-            shard_status_tx,
-            shard_status_rx,
-            last_write_instant: now,
-        }
-    }
-
-    pub fn follower_id_opt(&self) -> Option<&NodeId> {
-        match &self.shard_type {
-            IngesterShardType::Primary { follower_id, .. } => Some(follower_id),
-            IngesterShardType::Replica { .. } => None,
-            IngesterShardType::Solo => None,
+            last_write_instant: None,
         }
     }
 
@@ -159,12 +196,27 @@ impl IngesterShard {
         now.duration_since(self.last_write_instant) >= idle_timeout
     }
 
-    pub fn is_indexed(&self) -> bool {
-        self.shard_state.is_closed() && self.truncation_position_inclusive.is_eof()
-    }
-
-    pub fn is_replica(&self) -> bool {
-        matches!(self.shard_type, IngesterShardType::Replica { .. })
+    /// Returns `true` if the shard is unreachable to the control plane and empty.
+    // A non-advertisable shard means the control plane never got confirmation that this
+    // shard was initialized on this ingester (e.g. it lost the `init_shards` response),
+    // so it never recorded the shard in the metastore or handed it out to any router or
+    // indexer. Such a shard can never become advertisable (that requires a persist/fetch
+    // request, which requires the control plane to know about it) and is invisible to
+    // the other RPC or gossip-driven cleanup mechanisms. It's safe to delete: never
+    // having been advertised, it can't have received any writes.
+    pub fn is_empty_orphan(&self) -> bool {
+        if self.is_advertisable {
+            return false;
+        }
+        let is_empty = self.replication_position_inclusive.is_beginning();
+        if !is_empty {
+            error!(
+                "shard `{}` is not advertisable but is not empty, this should never happen, \
+                 please report",
+                self.queue_id()
+            );
+        }
+        is_empty
     }
 
     pub fn notify_shard_status(&self) {
@@ -176,6 +228,10 @@ impl IngesterShard {
         self.shard_status_tx
             .send(shard_status)
             .expect("channel should be open");
+    }
+
+    pub fn queue_id(&self) -> QueueId {
+        queue_id(&self.index_uid, &self.source_id, &self.shard_id)
     }
 
     pub fn set_replication_position_inclusive(
@@ -199,21 +255,6 @@ mod tests {
     use super::*;
 
     impl IngesterShard {
-        #[track_caller]
-        pub fn assert_is_solo(&self) {
-            assert!(matches!(self.shard_type, IngesterShardType::Solo))
-        }
-
-        #[track_caller]
-        pub fn assert_is_primary(&self) {
-            assert!(matches!(self.shard_type, IngesterShardType::Primary { .. }))
-        }
-
-        #[track_caller]
-        pub fn assert_is_replica(&self) {
-            assert!(matches!(self.shard_type, IngesterShardType::Replica { .. }))
-        }
-
         #[track_caller]
         pub fn assert_is_open(&self) {
             assert!(self.shard_state.is_open())
@@ -244,84 +285,60 @@ mod tests {
     }
 
     #[test]
-    fn test_new_primary_shard() {
+    fn test_shard_builder() {
         let doc_mapping: DocMapping = serde_json::from_str("{}").unwrap();
         let search_settings = SearchSettings::default();
         let doc_mapper = build_doc_mapper(&doc_mapping, &search_settings).unwrap();
 
-        let primary_shard = IngesterShard::new_primary(
-            "test-follower".into(),
-            ShardState::Closed,
-            Position::offset(42u64),
-            Position::Beginning,
-            doc_mapper,
-            Instant::now(),
-            true,
-        );
-        assert!(matches!(
-            &primary_shard.shard_type,
-            IngesterShardType::Primary { follower_id, .. } if *follower_id == "test-follower"
-        ));
-        assert!(!primary_shard.is_replica());
-        assert_eq!(primary_shard.shard_state, ShardState::Closed);
+        let shard = IngesterShard::builder(
+            IndexUid::for_test("test-index", 0),
+            SourceId::from("test-source"),
+            ShardId::from(1),
+        )
+        .with_state(ShardState::Closed)
+        .with_replication_position_inclusive(Position::offset(42u64))
+        .with_doc_mapper(doc_mapper)
+        .with_validate_docs(true)
+        .build();
+
+        assert_eq!(shard.shard_state, ShardState::Closed);
         assert_eq!(
-            primary_shard.replication_position_inclusive,
+            shard.replication_position_inclusive,
             Position::offset(42u64)
         );
-        assert_eq!(
-            primary_shard.truncation_position_inclusive,
-            Position::Beginning
-        );
-        assert!(!primary_shard.is_advertisable);
+        assert_eq!(shard.truncation_position_inclusive, Position::Beginning);
+        assert!(!shard.is_advertisable);
     }
 
     #[test]
-    fn test_new_replica_shard() {
-        let replica_shard = IngesterShard::new_replica(
-            "test-leader".into(),
-            ShardState::Closed,
-            Position::offset(42u64),
-            Position::Beginning,
-            Instant::now(),
-        );
-        assert!(matches!(
-            &replica_shard.shard_type,
-            IngesterShardType::Replica { leader_id } if *leader_id == "test-leader"
-        ));
-        assert!(replica_shard.is_replica());
-        assert_eq!(replica_shard.shard_state, ShardState::Closed);
-        assert_eq!(
-            replica_shard.replication_position_inclusive,
-            Position::offset(42u64)
-        );
-        assert_eq!(
-            replica_shard.truncation_position_inclusive,
-            Position::Beginning
-        );
-        assert!(!replica_shard.is_advertisable);
-    }
+    fn test_is_empty_orphan() {
+        let non_advertisable_empty_shard = IngesterShard::builder(
+            IndexUid::for_test("test-index", 0),
+            SourceId::from("test-source"),
+            ShardId::from(1),
+        )
+        .with_state(ShardState::Closed)
+        .build();
+        assert!(non_advertisable_empty_shard.is_empty_orphan());
 
-    #[test]
-    fn test_new_solo_shard() {
-        let solo_shard = IngesterShard::new_solo(
-            ShardState::Closed,
-            Position::offset(42u64),
-            Position::Beginning,
-            None,
-            Instant::now(),
-            false,
-        );
-        solo_shard.assert_is_solo();
-        assert!(!solo_shard.is_replica());
-        assert_eq!(solo_shard.shard_state, ShardState::Closed);
-        assert_eq!(
-            solo_shard.replication_position_inclusive,
-            Position::offset(42u64)
-        );
-        assert_eq!(
-            solo_shard.truncation_position_inclusive,
-            Position::Beginning
-        );
-        assert!(!solo_shard.is_advertisable);
+        let advertisable_empty_shard = IngesterShard::builder(
+            IndexUid::for_test("test-index", 0),
+            SourceId::from("test-source"),
+            ShardId::from(2),
+        )
+        .with_state(ShardState::Closed)
+        .advertisable()
+        .build();
+        assert!(!advertisable_empty_shard.is_empty_orphan());
+
+        let non_advertisable_non_empty_shard = IngesterShard::builder(
+            IndexUid::for_test("test-index", 0),
+            SourceId::from("test-source"),
+            ShardId::from(3),
+        )
+        .with_state(ShardState::Closed)
+        .with_replication_position_inclusive(Position::offset(42u64))
+        .build();
+        assert!(!non_advertisable_non_empty_shard.is_empty_orphan());
     }
 }

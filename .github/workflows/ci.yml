@@ -3,6 +3,8 @@ name: CI
 on:
   workflow_dispatch:
   pull_request:
+  merge_group:
+    types: [checks_requested]
   push:
     branches:
       - main
@@ -10,13 +12,13 @@ on:
     paths:
       - "quickwit/**"
       - "!quickwit/quickwit-ui/**"
+      - ".github/workflows/ci.yml"
 
 permissions:
   contents: read
 
 env:
   CARGO_INCREMENTAL: 0
-  QW_DISABLE_TELEMETRY: 1
   QW_TEST_DATABASE_URL: postgres://quickwit-dev:quickwit-dev@localhost:5432/quickwit-metastore-dev
   RUST_BACKTRACE: 1
   RUSTDOCFLAGS: -Dwarnings -Arustdoc::private_intra_doc_links
@@ -28,13 +30,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    name: Unit tests
-    runs-on: "ubuntu-latest"
+  unit-tests:
+    name: Unit tests (${{ matrix.partition }})
+    runs-on: "ubuntu-24.04"
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ["1/2", "2/2"]
+    env:
+      RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
     permissions:
       contents: read
-      actions: write
+      pull-requests: read
     services:
       # PostgreSQL service container
       postgres:
@@ -52,23 +60,93 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: modified
+        with:
+          filters: |
+            rust_src:
+              - quickwit/**/*.rs
+              - quickwit/**/*.toml
+              - quickwit/**/*.proto
+              - .github/workflows/ci.yml
       - name: Cleanup Disk Space
+        if: steps.modified.outputs.rust_src == 'true'
         run: |
           df -h
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /usr/share/swift
-          sudo rm -rf /usr/local/.ghcup
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          df -h
 
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+          if [ "$(df -BG / | awk 'NR==2 {gsub("G","",$4); print $4}')" -lt 30 ]; then
+            echo "Less than 30GiB available. Running cleanup..."
+            sudo rm -rf /usr/share/dotnet &
+            sudo rm -rf /usr/local/lib/android &
+            sudo rm -rf /usr/share/swift &
+            sudo rm -rf /usr/local/.ghcup &
+            sudo rm -rf /opt/hostedtoolcache/CodeQL &
+            wait
+            df -h
+          else
+            echo "30GiB or more available. Skipping cleanup."
+          fi
       - name: Install Ubuntu packages
-        run: sudo apt-get -y install protobuf-compiler
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v.6.1.0
+        if: steps.modified.outputs.rust_src == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install protobuf-compiler mold
+      - name: Setup stable Rust Toolchain
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          python-version: '3.11'
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+          toolchain: stable
+      - name: Setup cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.modified.outputs.rust_src == 'true'
+        with:
+          workspaces: "./quickwit -> target"
+          shared-key: "quickwit-cargo"
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == '1/2' }}
+      - name: Setup sccache
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install nextest
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        with:
+          tool: cargo-nextest
+      - name: cargo nextest (${{ matrix.partition }})
+        if: steps.modified.outputs.rust_src == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+        run: cargo nextest run --features=postgres --profile ci --partition hash:${{ matrix.partition }}
+        working-directory: ./quickwit
+      - name: Show sccache stats
+        if: always() && steps.modified.outputs.rust_src == 'true'
+        run: sccache --show-stats
+
+  rest-api-tests:
+    name: REST API tests (${{ matrix.shard }})
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: es-compat
+            args: --test scenarii/es_compatibility/
+          - shard: other
+            args: --exclude scenarii/es_compatibility/
+    env:
+      RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: modified
         with:
           filters: |
@@ -78,50 +156,79 @@ jobs:
               - quickwit/**/*.proto
               - quickwit/rest-api-tests/**
               - .github/workflows/ci.yml
+      - name: Install Ubuntu packages
+        if: steps.modified.outputs.rust_src == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install protobuf-compiler mold
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v.7.1.0
+        if: steps.modified.outputs.rust_src == 'true'
+        with:
+          python-version: '3.11'
       - name: Setup stable Rust Toolchain
         if: steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - name: Setup cache
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+      - name: Setup cache (read-only)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.modified.outputs.rust_src == 'true'
         with:
           workspaces: "./quickwit -> target"
-      - name: Install nextest
-        if: always() && steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/cache-cargo-install-action@34ce5120836e5f9f1508d8713d7fdea0e8facd6f # v3.0.1
-        with:
-          tool: cargo-nextest
-      - name: cargo nextest
-        if: always() && steps.modified.outputs.rust_src == 'true'
-        run: cargo nextest run --features=postgres --retries 1
-        working-directory: ./quickwit
-      - name: cargo build
-        if: always() && steps.modified.outputs.rust_src == 'true'
+          shared-key: "quickwit-cargo"
+          save-if: "false"
+      - name: Setup sccache
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Build quickwit binary
+        if: steps.modified.outputs.rust_src == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
         run: cargo build --features=postgres --bin quickwit
         working-directory: ./quickwit
-      - name: Install python packages
+      - name: Show sccache stats
         if: always() && steps.modified.outputs.rust_src == 'true'
+        run: sccache --show-stats
+      - name: Install python packages
+        if: steps.modified.outputs.rust_src == 'true'
         run: |
           pip install --user --require-hashes -r ${{ github.workspace }}/.github/workflows/requirements.txt
           pipenv install --deploy --ignore-pipfile
         working-directory: ./quickwit/rest-api-tests
-      - name: Run REST API tests
-        if: always() && steps.modified.outputs.rust_src == 'true'
-        run: pipenv run python3 ./run_tests.py --binary ../target/debug/quickwit
+      - name: Run REST API tests (${{ matrix.shard }})
+        if: steps.modified.outputs.rust_src == 'true'
+        run: pipenv run python3 ./run_tests.py --binary ../target/debug/quickwit ${{ matrix.args }}
         working-directory: ./quickwit/rest-api-tests
+
+  tests:
+    name: Unit tests
+    needs: [unit-tests, rest-api-tests]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check test results
+        run: |
+          if [ "${{ needs.unit-tests.result }}" != "success" ] || [ "${{ needs.rest-api-tests.result }}" != "success" ]; then
+            echo "unit-tests=${{ needs.unit-tests.result }}, rest-api-tests=${{ needs.rest-api-tests.result }}"
+            exit 1
+          fi
 
   lints:
     name: Lints
-    runs-on: "ubuntu-latest"
+    runs-on: "ubuntu-24.04"
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
     permissions:
       contents: read
-      actions: write
+      pull-requests: read
     steps:
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: modified
         with:
           filters: |
@@ -130,36 +237,42 @@ jobs:
               - quickwit/**/*.toml
               - quickwit/**/*.proto
               - .github/workflows/ci.yml
+            migrations:
+              - quickwit/quickwit-metastore/migrations/**
+              - quickwit/diesel-guard.toml
+              - .github/workflows/ci.yml
       - name: Install Ubuntu packages
-        if: always() && steps.modified.outputs.rust_src == 'true'
-        run: sudo apt-get -y install protobuf-compiler
-      - name: Setup nightly Rust Toolchain (for rustfmt)
         if: steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
-        with:
-          toolchain: nightly
-          components: rustfmt
+        run: |
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install protobuf-compiler libcurl4-openssl-dev mold
       - name: Setup stable Rust Toolchain
         if: steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
       - name: Setup cache
         if: steps.modified.outputs.rust_src == 'true'
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "./quickwit -> target"
+          shared-key: "lints"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo deny
-        if: always() && steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/cache-cargo-install-action@34ce5120836e5f9f1508d8713d7fdea0e8facd6f # v3.0.1
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
         with:
-          # 0.18 requires rustc 1.85
-          tool: cargo-deny@0.17.0
+          tool: cargo-deny@0.19.4
       - name: Install cargo machete
-        if: always() && steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/cache-cargo-install-action@34ce5120836e5f9f1508d8713d7fdea0e8facd6f # v3.0.1
+        if: steps.modified.outputs.rust_src == 'true'
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
         with:
           tool: cargo-machete
+      - name: Install diesel-guard
+        if: steps.modified.outputs.migrations == 'true'
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        with:
+          tool: diesel-guard@0.10.0
       - name: cargo clippy
         if: always() && steps.modified.outputs.rust_src == 'true'
         run: cargo clippy --workspace --tests --all-features
@@ -174,38 +287,67 @@ jobs:
         working-directory: ./quickwit
       - name: cargo doc
         if: always() && steps.modified.outputs.rust_src == 'true'
-        run: cargo doc
+        run: cargo doc --no-deps
         working-directory: ./quickwit
       - name: License headers check
         if: always()
         run: bash scripts/check_license_headers.sh
         working-directory: ./quickwit
+      # Install nightly only after Swatinem/rust-cache so daily nightly bumps do
+      # not invalidate the clippy/doc Rust cache key.
+      - name: Setup nightly Rust Toolchain (for rustfmt)
+        if: always() && steps.modified.outputs.rust_src == 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+          components: rustfmt
       - name: rustfmt
         if: always() && steps.modified.outputs.rust_src == 'true'
         run: cargo +nightly fmt --all -- --check
         working-directory: ./quickwit
+      - name: diesel-guard (Postgres migrations lint)
+        if: always() && steps.modified.outputs.migrations == 'true'
+        run: make migrations-lint
+        working-directory: ./quickwit
 
   thirdparty-license:
     name: Check Datadog third-party license file
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write
+      pull-requests: read
     steps:
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name != 'workflow_dispatch'
+        id: modified
+        with:
+          filters: |
+            licenses:
+              - quickwit/**/Cargo.toml
+              - quickwit/Cargo.lock
+              - quickwit/license-tool.toml
+              - LICENSE-3rdparty.csv
+              - .github/workflows/ci.yml
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
+        if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
 
       - name: Cache cargo tools
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin
-          key: ${{ runner.os }}-cargo-tools-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-dd-rust-license-tool-v1.0.7
 
       - name: Install dd-rust-license-tool
-        run: dd-rust-license-tool --help || cargo install --git https://github.com/DataDog/rust-license-tool.git --force
+        if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
+        run: dd-rust-license-tool --help || cargo install --git https://github.com/DataDog/rust-license-tool.git --tag v1.0.7 --locked --force
 
       - name: Check Datadog third-party license file
+        if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
         run: dd-rust-license-tool --config quickwit/license-tool.toml --manifest-path quickwit/Cargo.toml check

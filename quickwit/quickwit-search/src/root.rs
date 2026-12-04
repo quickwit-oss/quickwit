@@ -13,15 +13,18 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures::future::try_join_all;
+use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
+use prost::Message;
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::shared_consts;
+use quickwit_common::thread_pool::with_priority::Priority;
 use quickwit_common::uri::Uri;
 use quickwit_config::build_doc_mapper;
 use quickwit_doc_mapper::DYNAMIC_FIELD_NAME;
@@ -31,13 +34,14 @@ use quickwit_proto::metastore::{
     ListIndexesMetadataRequest, MetastoreService, MetastoreServiceClient,
 };
 use quickwit_proto::search::{
-    FetchDocsRequest, FetchDocsResponse, Hit, LeafHit, LeafRequestRef, LeafSearchRequest,
-    LeafSearchResponse, PartialHit, SearchPlanResponse, SearchRequest, SearchResponse,
-    SnippetRequest, SortDatetimeFormat, SortField, SortValue, SplitIdAndFooterOffsets,
+    FetchDocsRequest, FetchDocsResponse, Hit, LeafHit, LeafRequestRef, LeafResourceStats,
+    LeafSearchRequest, LeafSearchResponse, PartialHit, RootResourceStats, SearchPlanResponse,
+    SearchRequest, SearchResponse, SnippetRequest, SortDatetimeFormat, SortField, SortValue,
+    SplitIdAndFooterOffsets,
 };
 use quickwit_proto::types::{IndexUid, SplitId};
 use quickwit_query::query_ast::{
-    BoolQuery, QueryAst, QueryAstVisitor, RangeQuery, TermQuery, TermSetQuery,
+    BoolQuery, QueryAst, QueryAstVisitor, QueryFeatureCounts, RangeQuery, TermQuery, TermSetQuery,
 };
 use serde::{Deserialize, Serialize};
 use tantivy::TantivyError;
@@ -45,10 +49,13 @@ use tantivy::aggregation::agg_result::AggregationResults;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::collector::Collector;
 use tantivy::schema::{Field, FieldEntry, FieldType, Schema};
-use tracing::{debug, info, info_span, instrument};
+use tracing::{Span, debug, error, info, info_span, instrument};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::calculated_fields::parse_calculated_fields;
 use crate::cluster_client::ClusterClient;
 use crate::collector::{QuickwitAggregations, make_merge_collector};
+use crate::cost::{compute_query_complexity_factor, compute_split_query_cost};
 use crate::metrics_trackers::{RootSearchMetricsFuture, RootSearchMetricsStep};
 use crate::scroll_context::{ScrollContext, ScrollKeyAndStartOffset};
 use crate::search_job_placer::{Job, group_by, group_jobs_by_index_id};
@@ -61,8 +68,7 @@ use crate::{
 
 /// Maximum accepted scroll TTL.
 fn max_scroll_ttl() -> Duration {
-    static MAX_SCROLL_TTL_LOCK: OnceLock<Duration> = OnceLock::new();
-    *MAX_SCROLL_TTL_LOCK.get_or_init(|| {
+    static MAX_SCROLL_TTL_LOCK: LazyLock<Duration> = LazyLock::new(|| {
         let split_deletion_grace_period = shared_consts::split_deletion_grace_period();
         assert!(
             split_deletion_grace_period >= shared_consts::MINIMUM_DELETION_GRACE_PERIOD,
@@ -70,8 +76,9 @@ fn max_scroll_ttl() -> Duration {
              should not happen."
         );
         // We remove an extra margin of 2minutes from the split deletion grace period.
-        split_deletion_grace_period - Duration::from_secs(60 * 2)
-    })
+        split_deletion_grace_period - Duration::from_mins(2)
+    });
+    *MAX_SCROLL_TTL_LOCK
 }
 
 const SORT_DOC_FIELD_NAMES: &[&str] = &["_shard_doc", "_doc"];
@@ -87,6 +94,15 @@ pub struct SearchJob {
 }
 
 impl SearchJob {
+    /// Creates a split search job with a cost based on its document count and query complexity.
+    pub fn new(split_metadata: &SplitMetadata, query_complexity_factor: f32) -> Self {
+        Self {
+            index_uid: split_metadata.index_uid.clone(),
+            cost: compute_split_query_cost(split_metadata.num_docs as u64, query_complexity_factor),
+            offsets: extract_split_and_footer_offsets(split_metadata),
+        }
+    }
+
     /// Create a fake job from a split_id (used for hashing), and a cost.
     #[cfg(test)]
     pub fn for_test(split_id: &str, cost: usize) -> SearchJob {
@@ -105,16 +121,6 @@ impl SearchJob {
 impl From<SearchJob> for SplitIdAndFooterOffsets {
     fn from(search_job: SearchJob) -> Self {
         search_job.offsets
-    }
-}
-
-impl<'a> From<&'a SplitMetadata> for SearchJob {
-    fn from(split_metadata: &'a SplitMetadata) -> Self {
-        SearchJob {
-            index_uid: split_metadata.index_uid.clone(),
-            cost: compute_split_cost(split_metadata),
-            offsets: extract_split_and_footer_offsets(split_metadata),
-        }
     }
 }
 
@@ -249,12 +255,7 @@ fn validate_request_and_build_metadata(
         )?;
 
         // Validates the query by effectively building it against the current schema.
-        doc_mapper.query(
-            doc_mapper.schema(),
-            query_ast_resolved_for_index,
-            true,
-            None,
-        )?;
+        doc_mapper.query(doc_mapper.schema(), query_ast_resolved_for_index, true)?;
 
         let index_metadata_for_leaf_search = IndexMetasForLeafSearch {
             index_uri: index_metadata.index_uri().clone(),
@@ -363,6 +364,9 @@ fn simplify_search_request_for_scroll_api(req: &SearchRequest) -> crate::Result<
         // We remove all aggregation request.
         // The aggregation will not be computed for each scroll request.
         aggregation_request: None,
+        // Calculated fields are not needed for scroll requests since aggregations are stripped
+        // above.
+        calculated_fields: Vec::new(),
         // We remove the snippet fields. This feature is not supported for scroll requests.
         snippet_fields: Vec::new(),
         // We remove the scroll ttl parameter. It is irrelevant to process later request
@@ -372,6 +376,9 @@ fn simplify_search_request_for_scroll_api(req: &SearchRequest) -> crate::Result<
         // to recompute it afterward.
         count_hits: quickwit_proto::search::CountHits::Underestimate as i32,
         ignore_missing_indexes: req.ignore_missing_indexes,
+        skip_aggregation_finalization: false,
+        priority: req.priority,
+        query_source: req.query_source.clone(),
     })
 }
 
@@ -514,6 +521,9 @@ fn validate_request(
 
     validate_requested_snippet_fields(schema, &search_request.snippet_fields)?;
 
+    // Rejects invalid calculated fields before the request reaches the leaves.
+    let value_sources = parse_calculated_fields(&search_request.calculated_fields)?;
+
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         let aggs: QuickwitAggregations = serde_json::from_str(agg).map_err(|_err| {
             let err = serde_json::from_str::<tantivy::aggregation::agg_req::Aggregations>(agg)
@@ -522,7 +532,8 @@ fn validate_request(
         })?;
 
         // ensure that the required fast fields are indeed configured as fast fields.
-        let fast_field_names = aggs.fast_field_names();
+        // Calculated fields are resolved only for Tantivy aggregations.
+        let fast_field_names = aggs.fast_field_names(&value_sources);
         let dynamic_field = schema.get_field(DYNAMIC_FIELD_NAME).ok();
         for fast_field_name in &fast_field_names {
             check_is_fast_field(schema, fast_field_name, dynamic_field)?;
@@ -568,7 +579,12 @@ async fn search_partial_hits_phase_with_scroll(
     mut search_request: SearchRequest,
     split_metadatas: &[SplitMetadata],
     cluster_client: &ClusterClient,
-) -> crate::Result<(LeafSearchResponse, Option<ScrollKeyAndStartOffset>)> {
+    progress: &mut RootSearchProgress,
+) -> crate::Result<(
+    LeafSearchResponse,
+    Option<ScrollKeyAndStartOffset>,
+    Option<RootResourceStats>,
+)> {
     let scroll_ttl_opt = get_scroll_ttl_duration(&search_request)?;
 
     if let Some(scroll_ttl) = scroll_ttl_opt {
@@ -580,12 +596,13 @@ async fn search_partial_hits_phase_with_scroll(
             .max_hits
             .max(shared_consts::SCROLL_BATCH_LEN as u64);
         search_request.scroll_ttl_secs = None;
-        let mut leaf_search_resp = search_partial_hits_phase(
+        let (mut leaf_search_resp, root_resource_stats) = search_partial_hits_phase(
             searcher_context,
             indexes_metas_for_leaf_search,
             &search_request,
             split_metadatas,
             cluster_client,
+            progress,
         )
         .await?;
         let cached_partial_hits = leaf_search_resp.partial_hits.clone();
@@ -623,17 +640,22 @@ async fn search_partial_hits_phase_with_scroll(
         cluster_client
             .put_kv(&scroll_key, &payload, scroll_ttl)
             .await;
-        Ok((leaf_search_resp, Some(scroll_key_and_start_offset)))
+        Ok((
+            leaf_search_resp,
+            Some(scroll_key_and_start_offset),
+            root_resource_stats,
+        ))
     } else {
-        let leaf_search_resp = search_partial_hits_phase(
+        let (leaf_search_resp, root_resource_stats) = search_partial_hits_phase(
             searcher_context,
             indexes_metas_for_leaf_search,
             &search_request,
             split_metadatas,
             cluster_client,
+            progress,
         )
         .await?;
-        Ok((leaf_search_resp, None))
+        Ok((leaf_search_resp, None, root_resource_stats))
     }
 }
 
@@ -726,49 +748,334 @@ fn is_top_5pct_memory_intensive(num_bytes: u64, split_num_docs: u64) -> bool {
     is_memory_intensive
 }
 
+/// Emits a structured `info!` event with observed resource usage on success,
+/// error, or cancellation. Unavailable measurements are omitted. Work on pending
+/// leaf requests, including requests waiting for retries, is not included.
+///
+/// Field name prefixes:
+/// - `wleaf_`       — worst leaf (highest wall time)
+/// - `sleaf_`       — sum across all leaves
+/// - `wleaf_wsplit_` — worst split within the worst leaf
+/// - `wleaf_ssplit_` — sum of splits within the worst leaf
+/// - `sleaf_wsplit_` — worst split within the summed-leaf view
+/// - `sleaf_ssplit_` — sum of splits within the summed-leaf view
+///
+/// `leaf_wall_times_microsecs_second_slowest` is the second entry of the
+/// descending-sorted wall-time vector; the slowest is already captured by
+/// `wleaf_wall_time_microsecs`.
+fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
+    let search_request = &resource_log.request;
+    let progress = &resource_log.progress;
+    let resource_stats = progress.resource_stats();
+    let resource_stats = resource_stats.as_ref();
+    let leaf_worst = resource_stats.and_then(|stats| stats.leaf_resources_worst.as_ref());
+    let leaf_sum = resource_stats.and_then(|stats| stats.leaf_resources_sum.as_ref());
+    let leaf_times = resource_stats
+        .map(|stats| stats.leaf_wall_times_microsecs.as_slice())
+        .unwrap_or_default();
+    let leaf_wall_times_microsecs_len = leaf_times.len() as u64;
+    let leaf_wall_times_microsecs_avg = if leaf_times.is_empty() {
+        None
+    } else {
+        Some(leaf_times.iter().sum::<u64>() / leaf_wall_times_microsecs_len)
+    };
+    let leaf_wall_times_microsecs_second_slowest = leaf_times.get(1).copied();
+    let leaf_worst_split_worst = leaf_worst.and_then(|lw| lw.split_resources_worst.as_ref());
+    let leaf_worst_split_sum = leaf_worst.and_then(|lw| lw.split_resources_sum.as_ref());
+    let leaf_sum_split_worst = leaf_sum.and_then(|ls| ls.split_resources_worst.as_ref());
+    let leaf_sum_split_sum = leaf_sum.and_then(|ls| ls.split_resources_sum.as_ref());
+    let features = &resource_log.query_features;
+    info!(
+        query_features.bool_count = features.bool_count,
+        query_features.term_count = features.term_count,
+        query_features.term_set_count = features.term_set_count,
+        query_features.field_presence_count = features.field_presence_count,
+        query_features.full_text_count = features.full_text_count,
+        query_features.phrase_prefix_count = features.phrase_prefix_count,
+        query_features.range_count = features.range_count,
+        query_features.wildcard_count = features.wildcard_count,
+        query_features.regex_count = features.regex_count,
+        query_features.match_all_count = features.match_all_count,
+        query_features.match_none_count = features.match_none_count,
+        query_features.boost_count = features.boost_count,
+        query_features.calc_field_count = features.calc_field_count,
+        query_ast = search_request.query_ast.as_str(),
+        agg = search_request.aggregation_request(),
+        start_ts = ?(search_request.start_timestamp()..search_request.end_timestamp()),
+        count_required = search_request.count_hits().as_str_name(),
+        max_hits = search_request.max_hits,
+        priority = search_request.priority,
+        query_source = %search_request.query_source,
+        num_docs = resource_log.num_docs,
+        elapsed_time_micros = resource_log.start.elapsed().as_micros() as u64,
+        success = resource_log.success,
+        num_targeted_splits = progress.num_targeted_splits,
+        query_complexity_factor = progress.query_complexity_factor,
+        num_successful_splits = progress.num_successful_splits,
+        leaf_num_calls = progress.leaf_num_calls,
+        leaf_num_calls_including_retries = progress
+            .leaf_num_calls_including_retries
+            .load(Ordering::Relaxed),
+        num_failed_splits = progress.num_failed_splits,
+        leaf_response_bytes_sum = progress.leaf_response_bytes_sum,
+        leaf_response_bytes_max = progress.leaf_response_bytes_max,
+        leaf_wall_times_microsecs_avg,
+        leaf_wall_times_microsecs_second_slowest,
+        wleaf_wall_time_microsecs = leaf_worst.map(|lw| lw.wall_time_microsecs),
+        wleaf_partial_result_cache_num_splits =
+            leaf_worst.map(|lw| lw.partial_result_cache_num_splits),
+        wleaf_partial_result_cache_num_docs = leaf_worst.map(|lw| lw.partial_result_cache_num_docs),
+        wleaf_localexec_num_splits = leaf_worst.map(|lw| lw.localexec_num_splits),
+        wleaf_localexec_num_docs = leaf_worst.map(|lw| lw.localexec_num_docs),
+        wleaf_min_wait_for_search_permit_microsecs =
+            leaf_worst.and_then(|lw| lw.min_wait_for_search_permit_microsecs),
+        wleaf_min_wait_for_cpu_pool_microsecs =
+            leaf_worst.and_then(|lw| lw.min_wait_for_cpu_pool_microsecs),
+        wleaf_lambda_num_splits = leaf_worst.map(|lw| lw.lambda_num_splits),
+        wleaf_lambda_num_docs = leaf_worst.map(|lw| lw.lambda_num_docs),
+        wleaf_lambda_success_num_splits = leaf_worst.map(|lw| lw.lambda_success_num_splits),
+        wleaf_lambda_success_num_docs = leaf_worst.map(|lw| lw.lambda_success_num_docs),
+        wleaf_lambda_bottleneck = leaf_worst.map(|lw| lw.lambda_bottleneck),
+        wleaf_search_pool_cpu_threads = leaf_worst.map(|lw| lw.search_pool_cpu_threads),
+        wleaf_wsplit_split_num_docs = leaf_worst_split_worst.map(|lwsw| lwsw.split_num_docs),
+        wleaf_wsplit_input_memory_bytes =
+            leaf_worst_split_worst.map(|lwsw| lwsw.input_memory_bytes),
+        wleaf_wsplit_download_num_bytes =
+            leaf_worst_split_worst.map(|lwsw| lwsw.download_num_bytes),
+        wleaf_wsplit_download_num_requests =
+            leaf_worst_split_worst.map(|lwsw| lwsw.download_num_requests),
+        wleaf_wsplit_matched_num_docs = leaf_worst_split_worst.map(|lwsw| lwsw.matched_num_docs),
+        wleaf_wsplit_wait_for_search_permit_microsecs =
+            leaf_worst_split_worst.map(|lwsw| lwsw.wait_for_search_permit_microsecs),
+        wleaf_wsplit_warmup_microsecs = leaf_worst_split_worst.map(|lwsw| lwsw.warmup_microsecs),
+        wleaf_wsplit_wait_for_cpu_pool_microsecs =
+            leaf_worst_split_worst.map(|lwsw| lwsw.wait_for_cpu_pool_microsecs),
+        wleaf_wsplit_cpu_search_microsecs =
+            leaf_worst_split_worst.map(|lwsw| lwsw.cpu_search_microsecs),
+        wleaf_ssplit_split_num_docs = leaf_worst_split_sum.map(|lwss| lwss.split_num_docs),
+        wleaf_ssplit_input_memory_bytes = leaf_worst_split_sum.map(|lwss| lwss.input_memory_bytes),
+        wleaf_ssplit_download_num_bytes = leaf_worst_split_sum.map(|lwss| lwss.download_num_bytes),
+        wleaf_ssplit_download_num_requests =
+            leaf_worst_split_sum.map(|lwss| lwss.download_num_requests),
+        wleaf_ssplit_matched_num_docs = leaf_worst_split_sum.map(|lwss| lwss.matched_num_docs),
+        wleaf_ssplit_wait_for_search_permit_microsecs =
+            leaf_worst_split_sum.map(|lwss| lwss.wait_for_search_permit_microsecs),
+        wleaf_ssplit_warmup_microsecs = leaf_worst_split_sum.map(|lwss| lwss.warmup_microsecs),
+        wleaf_ssplit_wait_for_cpu_pool_microsecs =
+            leaf_worst_split_sum.map(|lwss| lwss.wait_for_cpu_pool_microsecs),
+        wleaf_ssplit_cpu_search_microsecs =
+            leaf_worst_split_sum.map(|lwss| lwss.cpu_search_microsecs),
+        sleaf_wall_time_microsecs = leaf_sum.map(|ls| ls.wall_time_microsecs),
+        sleaf_partial_result_cache_num_splits =
+            leaf_sum.map(|ls| ls.partial_result_cache_num_splits),
+        sleaf_partial_result_cache_num_docs = leaf_sum.map(|ls| ls.partial_result_cache_num_docs),
+        sleaf_localexec_num_splits = leaf_sum.map(|ls| ls.localexec_num_splits),
+        sleaf_localexec_num_docs = leaf_sum.map(|ls| ls.localexec_num_docs),
+        sleaf_min_wait_for_search_permit_microsecs =
+            leaf_sum.and_then(|ls| ls.min_wait_for_search_permit_microsecs),
+        sleaf_min_wait_for_cpu_pool_microsecs =
+            leaf_sum.and_then(|ls| ls.min_wait_for_cpu_pool_microsecs),
+        sleaf_lambda_num_splits = leaf_sum.map(|ls| ls.lambda_num_splits),
+        sleaf_lambda_num_docs = leaf_sum.map(|ls| ls.lambda_num_docs),
+        sleaf_lambda_success_num_splits = leaf_sum.map(|ls| ls.lambda_success_num_splits),
+        sleaf_lambda_success_num_docs = leaf_sum.map(|ls| ls.lambda_success_num_docs),
+        sleaf_lambda_bottleneck = leaf_sum.map(|ls| ls.lambda_bottleneck),
+        sleaf_search_pool_cpu_threads = leaf_sum.map(|ls| ls.search_pool_cpu_threads),
+        sleaf_wsplit_split_num_docs = leaf_sum_split_worst.map(|lssw| lssw.split_num_docs),
+        sleaf_wsplit_input_memory_bytes = leaf_sum_split_worst.map(|lssw| lssw.input_memory_bytes),
+        sleaf_wsplit_download_num_bytes = leaf_sum_split_worst.map(|lssw| lssw.download_num_bytes),
+        sleaf_wsplit_download_num_requests =
+            leaf_sum_split_worst.map(|lssw| lssw.download_num_requests),
+        sleaf_wsplit_matched_num_docs = leaf_sum_split_worst.map(|lssw| lssw.matched_num_docs),
+        sleaf_wsplit_wait_for_search_permit_microsecs =
+            leaf_sum_split_worst.map(|lssw| lssw.wait_for_search_permit_microsecs),
+        sleaf_wsplit_warmup_microsecs = leaf_sum_split_worst.map(|lssw| lssw.warmup_microsecs),
+        sleaf_wsplit_wait_for_cpu_pool_microsecs =
+            leaf_sum_split_worst.map(|lssw| lssw.wait_for_cpu_pool_microsecs),
+        sleaf_wsplit_cpu_search_microsecs =
+            leaf_sum_split_worst.map(|lssw| lssw.cpu_search_microsecs),
+        sleaf_ssplit_split_num_docs = leaf_sum_split_sum.map(|lsss| lsss.split_num_docs),
+        sleaf_ssplit_input_memory_bytes = leaf_sum_split_sum.map(|lsss| lsss.input_memory_bytes),
+        sleaf_ssplit_download_num_bytes = leaf_sum_split_sum.map(|lsss| lsss.download_num_bytes),
+        sleaf_ssplit_download_num_requests =
+            leaf_sum_split_sum.map(|lsss| lsss.download_num_requests),
+        sleaf_ssplit_matched_num_docs = leaf_sum_split_sum.map(|lsss| lsss.matched_num_docs),
+        sleaf_ssplit_wait_for_search_permit_microsecs =
+            leaf_sum_split_sum.map(|lsss| lsss.wait_for_search_permit_microsecs),
+        sleaf_ssplit_warmup_microsecs = leaf_sum_split_sum.map(|lsss| lsss.warmup_microsecs),
+        sleaf_ssplit_wait_for_cpu_pool_microsecs =
+            leaf_sum_split_sum.map(|lsss| lsss.wait_for_cpu_pool_microsecs),
+        sleaf_ssplit_cpu_search_microsecs =
+            leaf_sum_split_sum.map(|lsss| lsss.cpu_search_microsecs),
+        "root_resource_stats"
+    );
+}
+
+/// Keeps observed leaf measurements alive through later errors or cancellation.
+#[derive(Default)]
+pub(crate) struct RootSearchProgress {
+    leaf_responses: Vec<LeafSearchResponse>,
+    leaf_num_calls: u64,
+    leaf_num_calls_including_retries: Arc<AtomicU64>,
+    num_targeted_splits: Option<usize>,
+    num_successful_splits: u64,
+    num_failed_splits: u64,
+    // Protobuf encoded sizes of observed leaf responses
+    leaf_response_bytes_sum: u64,
+    leaf_response_bytes_max: u64,
+    query_complexity_factor: Option<f32>,
+}
+
+impl RootSearchProgress {
+    fn record_response(&mut self, response: &LeafSearchResponse) {
+        self.num_successful_splits += response.num_successful_splits;
+        self.num_failed_splits += response.failed_splits.len() as u64;
+        // Retain only measurements, without copying hits or aggregations.
+        self.leaf_responses.push(LeafSearchResponse {
+            resource_stats: response.resource_stats,
+            ..Default::default()
+        });
+    }
+
+    async fn collect_responses(
+        &mut self,
+        mut responses: impl Stream<Item = crate::Result<LeafSearchResponse>> + Unpin,
+    ) -> crate::Result<Vec<LeafSearchResponse>> {
+        let mut completed = Vec::new();
+        while let Some(result) = responses.next().await {
+            let response = result?;
+            // Track bytes here, not in record_response, which also receives synthetic
+            // metadata-count responses.
+            let response_bytes = response.encoded_len() as u64;
+            self.leaf_response_bytes_sum += response_bytes;
+            self.leaf_response_bytes_max = self.leaf_response_bytes_max.max(response_bytes);
+            self.record_response(&response);
+            completed.push(response);
+        }
+        Ok(completed)
+    }
+
+    fn resource_stats(&self) -> Option<RootResourceStats> {
+        compute_root_resource_stats(
+            &self.leaf_responses,
+            self.leaf_num_calls,
+            self.leaf_num_calls_including_retries
+                .load(Ordering::Relaxed),
+            self.num_failed_splits,
+        )
+    }
+}
+
+/// Build a `RootResourceStats` from the per-leaf responses captured before
+/// they are merged.
+///
+/// `leaf_resources_worst` is the leaf with the largest `wall_time_microsecs`.
+/// `leaf_resources_sum` is a field-wise sum of every leaf's stats.
+///
+/// Root specific stats are left as 0 and will be filled in within the root phase.
+fn compute_root_resource_stats(
+    leaf_responses: &[LeafSearchResponse],
+    leaf_num_calls: u64,
+    leaf_num_calls_including_retries: u64,
+    num_failed_splits: u64,
+) -> Option<RootResourceStats> {
+    let leaf_stats: Vec<&LeafResourceStats> = leaf_responses
+        .iter()
+        .filter_map(|resp| resp.resource_stats.as_ref())
+        .collect();
+    if leaf_stats.is_empty() {
+        return None;
+    }
+
+    let leaf_resources_worst = leaf_stats
+        .iter()
+        .copied()
+        .max_by_key(|stats| stats.wall_time_microsecs)
+        .cloned();
+
+    let mut leaf_wall_times_microsecs: Vec<u64> = leaf_stats
+        .iter()
+        .map(|stats| stats.wall_time_microsecs)
+        .collect();
+    leaf_wall_times_microsecs.sort_by_key(|time| std::cmp::Reverse(*time));
+
+    let mut leaf_resources_sum = LeafResourceStats::default();
+    for stats in &leaf_stats {
+        crate::add_leaf_stats(&mut leaf_resources_sum, stats);
+    }
+
+    Some(RootResourceStats {
+        leaf_resources_worst,
+        leaf_resources_sum: Some(leaf_resources_sum),
+        leaf_num_calls,
+        leaf_num_calls_including_retries,
+        num_failed_splits,
+        leaf_wall_times_microsecs,
+        root_first_phase_wall_time_microsecs: 0u64,
+        root_wall_time_microsecs: 0u64,
+    })
+}
+
 /// If this method fails for some splits, a partial search response is returned, with the list of
 /// faulty splits in the failed_splits field.
-#[instrument(level = "debug", skip_all)]
+#[instrument(skip_all)]
 pub(crate) async fn search_partial_hits_phase(
     searcher_context: &SearcherContext,
     indexes_metas_for_leaf_search: &IndexesMetasForLeafSearch,
     search_request: &SearchRequest,
     split_metadatas: &[SplitMetadata],
     cluster_client: &ClusterClient,
-) -> crate::Result<LeafSearchResponse> {
+    progress: &mut RootSearchProgress,
+) -> crate::Result<(LeafSearchResponse, Option<RootResourceStats>)> {
     let leaf_search_responses: Vec<LeafSearchResponse> =
         if is_metadata_count_request(search_request) {
-            get_count_from_metadata(split_metadatas)
+            let responses = get_count_from_metadata(split_metadatas);
+            for response in &responses {
+                progress.record_response(response);
+            }
+            responses
         } else {
-            let jobs: Vec<SearchJob> = split_metadatas.iter().map(SearchJob::from).collect();
+            let query_complexity_factor = compute_query_complexity_factor(search_request)?;
+            progress.query_complexity_factor = Some(query_complexity_factor);
+            let jobs: Vec<SearchJob> = split_metadatas
+                .iter()
+                .map(|split_metadata| SearchJob::new(split_metadata, query_complexity_factor))
+                .collect();
             let assigned_leaf_search_jobs = cluster_client
                 .search_job_placer
                 .assign_jobs(jobs, &HashSet::default())
                 .await?;
-            let mut leaf_request_tasks = Vec::new();
+            let leaf_request_tasks = FuturesUnordered::new();
             for (client, client_jobs) in assigned_leaf_search_jobs {
                 let leaf_request = jobs_to_leaf_request(
                     search_request,
                     indexes_metas_for_leaf_search,
                     client_jobs,
                 )?;
-                leaf_request_tasks.push(cluster_client.leaf_search(leaf_request, client.clone()));
+                leaf_request_tasks.push(cluster_client.leaf_search(
+                    leaf_request,
+                    client.clone(),
+                    progress.leaf_num_calls_including_retries.clone(),
+                ));
             }
-            try_join_all(leaf_request_tasks).await?
+            progress.leaf_num_calls = leaf_request_tasks.len() as u64;
+            progress.collect_responses(leaf_request_tasks).await?
         };
+
+    let root_resource_stats = progress.resource_stats();
 
     let merge_collector =
         make_merge_collector(search_request, searcher_context.get_aggregation_limits())?;
 
-    // Merging is a cpu-bound task.
-    // It should be executed by Tokio's blocking threads.
+    // Merging is a cpu-bound task. Prioritize it over queued split searches to avoid delaying the
+    // final response once all leaf responses are available.
 
     // Wrap into result for merge_fruits
     let leaf_search_results: Vec<tantivy::Result<LeafSearchResponse>> =
         leaf_search_responses.into_iter().map(Ok).collect_vec();
     let span = info_span!("merge_fruits");
     let leaf_search_response = crate::search_thread_pool()
-        .run_cpu_intensive(move || {
+        .run_cpu_intensive_with_priority(Priority::High, move || {
             let _span_guard = span.enter();
             merge_collector.merge_fruits(leaf_search_results)
         })
@@ -777,32 +1084,34 @@ pub(crate) async fn search_partial_hits_phase(
         .map_err(|error: TantivyError| crate::SearchError::Internal(error.to_string()))?;
     debug!(
         num_hits = leaf_search_response.num_hits,
-        failed_splits = ?leaf_search_response.failed_splits,
+        num_failed_splits = leaf_search_response.failed_splits.len(),
+        failed_splits = ?PrettySample::new(&leaf_search_response.failed_splits, 5),
         num_attempted_splits = leaf_search_response.num_attempted_splits,
         has_intermediate_aggregation_result = leaf_search_response.intermediate_aggregation_result.is_some(),
-        "Merged leaf search response."
+        "merged leaf search response"
     );
 
     if let Some(resource_stats) = &leaf_search_response.resource_stats
+        && let Some(split_resources_sum) = &resource_stats.split_resources_sum
         && is_top_5pct_memory_intensive(
-            resource_stats.short_lived_cache_num_bytes,
-            resource_stats.split_num_docs,
+            split_resources_sum.input_memory_bytes,
+            split_resources_sum.split_num_docs,
         )
     {
         // We log at most 5 times per minute.
         quickwit_common::rate_limited_info!(
             limit_per_min = 5,
-            split_num_docs = resource_stats.split_num_docs,
-            short_lived_cached_num_bytes = resource_stats.short_lived_cache_num_bytes,
+            split_num_docs = split_resources_sum.split_num_docs,
+            input_memory_bytes = split_resources_sum.input_memory_bytes,
             "memory intensive query"
         );
     }
 
     if !leaf_search_response.failed_splits.is_empty() {
-        quickwit_common::rate_limited_error!(limit_per_min=6, failed_splits = ?leaf_search_response.failed_splits, "leaf search response contains at least one failed split");
+        quickwit_common::rate_limited_error!(limit_per_min=6, num_failed_splits = leaf_search_response.failed_splits.len(), failed_splits = ?PrettySample::new(&leaf_search_response.failed_splits, 5), "leaf search response contains failed splits");
     }
 
-    Ok(leaf_search_response)
+    Ok((leaf_search_response, root_resource_stats))
 }
 
 pub(crate) fn get_snippet_request(search_request: &SearchRequest) -> Option<SnippetRequest> {
@@ -864,11 +1173,11 @@ pub(crate) async fn fetch_docs_phase(
 
     // Build map of Split ID > index ID to add the index ID to the hits.
     // Used for ES compatibility.
-    let split_id_to_index_id_map: HashMap<&SplitId, &str> = split_metadatas
+    let split_id_to_index_id_map: HashMap<SplitId, &str> = split_metadatas
         .iter()
         .map(|split_metadata| {
             (
-                &split_metadata.split_id,
+                split_metadata.split_id().clone(),
                 split_metadata.index_uid.index_id.as_str(),
             )
         })
@@ -901,7 +1210,7 @@ pub(crate) async fn fetch_docs_phase(
 
 fn build_hit_with_position(
     mut leaf_hit: LeafHit,
-    split_id_to_index_id_map: &HashMap<&SplitId, &str>,
+    split_id_to_index_id_map: &HashMap<SplitId, &str>,
     hit_order: &HashMap<(String, u32, u32), usize>,
     sort_field_1_datetime_format_opt: &Option<SortDatetimeFormat>,
     sort_field_2_datetime_format_opt: &Option<SortDatetimeFormat>,
@@ -935,7 +1244,7 @@ fn build_hit_with_position(
     }
     let position = *hit_order.get(&key).expect("hit order must be present");
     let index_id = split_id_to_index_id_map
-        .get(&partial_hit_ref.split_id)
+        .get(partial_hit_ref.split_id.as_str())
         .map(|split_id| split_id.to_string())
         .unwrap_or_default();
 
@@ -972,40 +1281,53 @@ fn get_sort_field_datetime_format(
 async fn root_search_aux(
     searcher_context: &SearcherContext,
     indexes_metas_for_leaf_search: &IndexesMetasForLeafSearch,
-    search_request: SearchRequest,
+    search_request: &SearchRequest,
     split_metadatas: Vec<SplitMetadata>,
     cluster_client: &ClusterClient,
+    progress: &mut RootSearchProgress,
 ) -> crate::Result<SearchResponse> {
     debug!(split_metadatas = ?PrettySample::new(&split_metadatas, 5));
-    let (first_phase_result, scroll_key_and_start_offset_opt): (
+    let start = Instant::now();
+    let (first_phase_result, scroll_key_and_start_offset_opt, mut root_resource_stats_opt): (
         LeafSearchResponse,
         Option<ScrollKeyAndStartOffset>,
+        Option<RootResourceStats>,
     ) = search_partial_hits_phase_with_scroll(
         searcher_context,
         indexes_metas_for_leaf_search,
         search_request.clone(),
         &split_metadatas[..],
         cluster_client,
+        progress,
     )
     .await?;
+
+    if let Some(root_resource_stats) = root_resource_stats_opt.as_mut() {
+        root_resource_stats.root_first_phase_wall_time_microsecs =
+            start.elapsed().as_micros() as u64;
+    }
 
     let hits = fetch_docs_phase(
         indexes_metas_for_leaf_search,
         &first_phase_result.partial_hits,
         &split_metadatas[..],
-        &search_request,
+        search_request,
         cluster_client,
     )
     .await?;
 
     let mut aggregation_result_postcard_opt = finalize_aggregation_if_any(
-        &search_request,
+        search_request,
         first_phase_result.intermediate_aggregation_result,
         searcher_context,
     )?;
     // In case there is no index, we don't want the response to contain any aggregation structure
     if indexes_metas_for_leaf_search.is_empty() {
         aggregation_result_postcard_opt = None;
+    }
+
+    if let Some(root_resource_stats) = root_resource_stats_opt.as_mut() {
+        root_resource_stats.root_wall_time_microsecs = start.elapsed().as_micros() as u64;
     }
 
     Ok(SearchResponse {
@@ -1019,6 +1341,7 @@ async fn root_search_aux(
             .map(ToString::to_string),
         failed_splits: first_phase_result.failed_splits,
         num_successful_splits: first_phase_result.num_successful_splits,
+        resource_stats: root_resource_stats_opt,
     })
 }
 
@@ -1062,6 +1385,9 @@ fn finalize_aggregation_if_any(
     let Some(aggregations_json) = search_request.aggregation_request.as_ref() else {
         return Ok(None);
     };
+    if search_request.skip_aggregation_finalization {
+        return Ok(intermediate_aggregation_result_bytes_opt);
+    }
     let aggregations: QuickwitAggregations = serde_json::from_str(aggregations_json)?;
     let aggregation_result_postcard = finalize_aggregation(
         intermediate_aggregation_result_bytes_opt,
@@ -1079,40 +1405,38 @@ fn finalize_aggregation_if_any(
 /// We put this check here and not in the metastore to make sure the logic is independent
 /// of the metastore implementation, and some different use cases could require different
 /// behaviors. This specification was principally motivated by #4042.
-pub fn check_all_index_metadata_found(
-    index_metadatas: &[IndexMetadata],
+pub fn ensure_all_indexes_found(
+    indexes_metadata: &[IndexMetadata],
     index_id_patterns: &[String],
 ) -> crate::Result<()> {
     let mut index_ids: HashSet<&str> = index_id_patterns
         .iter()
-        .map(|index_ptn| index_ptn.as_str())
-        .filter(|index_ptn| !index_ptn.contains('*') && !index_ptn.starts_with('-'))
+        .filter(|pattern| !pattern.contains('*') && !pattern.starts_with('-'))
+        .map(|pattern| pattern.as_str())
         .collect();
 
     if index_ids.is_empty() {
-        // All of the patterns are wildcard patterns.
+        // All the patterns are wildcard or negative patterns.
         return Ok(());
     }
-
-    for index_metadata in index_metadatas {
-        index_ids.remove(index_metadata.index_uid.index_id.as_str());
+    for index_metadata in indexes_metadata {
+        index_ids.remove(index_metadata.index_id());
     }
-
-    if !index_ids.is_empty() {
-        let missing_index_ids = index_ids
-            .into_iter()
-            .map(|missing_index_id| missing_index_id.to_string())
-            .collect();
-        return Err(SearchError::IndexesNotFound {
-            index_ids: missing_index_ids,
-        });
+    if index_ids.is_empty() {
+        return Ok(());
     }
+    let not_found_index_ids = index_ids
+        .into_iter()
+        .map(|index_id| index_id.to_string())
+        .collect();
 
-    Ok(())
+    Err(SearchError::IndexesNotFound {
+        index_ids: not_found_index_ids,
+    })
 }
 
 async fn refine_and_list_matches(
-    metastore: &mut MetastoreServiceClient,
+    metastore: &MetastoreServiceClient,
     search_request: &mut SearchRequest,
     indexes_metadata: Vec<IndexMetadata>,
     query_ast_resolved: QueryAst,
@@ -1153,9 +1477,11 @@ async fn refine_and_list_matches(
 }
 
 /// Fetches the list of splits and their metadata from the metastore
+#[instrument(skip_all)]
 async fn plan_splits_for_root_search(
     search_request: &mut SearchRequest,
-    metastore: &mut MetastoreServiceClient,
+    metastore: &MetastoreServiceClient,
+    query_features: &mut QueryFeatureCounts,
 ) -> crate::Result<(Vec<SplitMetadata>, IndexesMetasForLeafSearch)> {
     let list_indexes_metadatas_request = ListIndexesMetadataRequest {
         index_id_patterns: search_request.index_id_patterns.clone(),
@@ -1167,10 +1493,7 @@ async fn plan_splits_for_root_search(
         .await?;
 
     if !search_request.ignore_missing_indexes {
-        check_all_index_metadata_found(
-            &indexes_metadata[..],
-            &search_request.index_id_patterns[..],
-        )?;
+        ensure_all_indexes_found(&indexes_metadata[..], &search_request.index_id_patterns[..])?;
     }
 
     if indexes_metadata.is_empty() {
@@ -1178,6 +1501,8 @@ async fn plan_splits_for_root_search(
     }
 
     let request_metadata = validate_request_and_build_metadata(&indexes_metadata, search_request)?;
+    *query_features = QueryFeatureCounts::from_query_ast(&request_metadata.query_ast_resolved);
+
     let split_metadatas = refine_and_list_matches(
         metastore,
         search_request,
@@ -1193,6 +1518,24 @@ async fn plan_splits_for_root_search(
     ))
 }
 
+/// Emits exactly one event on success, error, or cancellation, using all leaf
+/// responses observed so far. Kept alive through fetch-docs and finalization.
+struct RootSearchResourceLog {
+    request: SearchRequest,
+    start: Instant,
+    // Available only after planning completes.
+    num_docs: Option<usize>,
+    query_features: QueryFeatureCounts,
+    progress: RootSearchProgress,
+    success: bool,
+}
+
+impl Drop for RootSearchResourceLog {
+    fn drop(&mut self) {
+        log_root_resource_stats(self);
+    }
+}
+
 /// Performs a distributed search.
 /// 1. Sends leaf requests over gRPC to multiple leaf nodes.
 /// 2. Merges the search results.
@@ -1201,15 +1544,25 @@ async fn plan_splits_for_root_search(
 #[instrument(skip_all)]
 pub async fn root_search(
     searcher_context: &SearcherContext,
-    mut search_request: SearchRequest,
-    mut metastore: MetastoreServiceClient,
+    search_request: SearchRequest,
+    metastore: &MetastoreServiceClient,
     cluster_client: &ClusterClient,
 ) -> crate::Result<SearchResponse> {
     let start_instant = Instant::now();
+    let mut resource_log = RootSearchResourceLog {
+        request: search_request,
+        start: start_instant,
+        num_docs: None,
+        query_features: QueryFeatureCounts::default(),
+        progress: RootSearchProgress::default(),
+        success: false,
+    };
+    let search_request = &mut resource_log.request;
+    let query_features = &mut resource_log.query_features;
 
     let (split_metadatas, indexes_meta_for_leaf_search) = RootSearchMetricsFuture {
         start: start_instant,
-        tracked: plan_splits_for_root_search(&mut search_request, &mut metastore),
+        tracked: plan_splits_for_root_search(search_request, metastore, query_features),
         is_success: None,
         step: RootSearchMetricsStep::Plan,
     }
@@ -1217,23 +1570,37 @@ pub async fn root_search(
 
     let num_docs: usize = split_metadatas.iter().map(|split| split.num_docs).sum();
     let num_splits = split_metadatas.len();
+    resource_log.progress.num_targeted_splits = Some(num_splits);
+    resource_log.num_docs = Some(num_docs);
 
-    // It would have been nice to add those in the context of the trace span,
-    // but with our current logging setting, it makes logs too verbose.
     info!(
         query_ast = search_request.query_ast.as_str(),
         agg = search_request.aggregation_request(),
         start_ts = ?(search_request.start_timestamp()..search_request.end_timestamp()),
         count_required = search_request.count_hits().as_str_name(),
+        max_hits = search_request.max_hits,
         num_docs = num_docs,
         num_splits = num_splits,
+        priority = search_request.priority,
+        query_source = %search_request.query_source,
         "root_search"
     );
+
+    // set attributes directly on the trace so it doesn't make logs too verbose
+    Span::current().set_attribute("query_ast", search_request.query_ast.clone());
+    Span::current().set_attribute("num_docs", num_docs as i64);
+    Span::current().set_attribute("num_splits", num_splits as i64);
+    if let Some(start_timestamp) = search_request.start_timestamp {
+        Span::current().set_attribute("start_timestamp", start_timestamp);
+    }
+    if let Some(end_timestamp) = search_request.end_timestamp {
+        Span::current().set_attribute("end_timestamp", end_timestamp);
+    }
 
     if let Some(max_total_split_searches) = searcher_context.searcher_config.max_splits_per_search
         && max_total_split_searches < num_splits
     {
-        tracing::error!(
+        error!(
             num_splits,
             max_total_split_searches,
             index=?search_request.index_id_patterns,
@@ -1253,6 +1620,7 @@ pub async fn root_search(
             search_request,
             split_metadatas,
             cluster_client,
+            &mut resource_log.progress,
         ),
         is_success: None,
         step: RootSearchMetricsStep::Exec {
@@ -1263,6 +1631,7 @@ pub async fn root_search(
 
     if let Ok(search_response) = &mut search_response_result {
         search_response.elapsed_time_micros = start_instant.elapsed().as_micros() as u64;
+        resource_log.success = true;
     }
 
     search_response_result
@@ -1271,7 +1640,7 @@ pub async fn root_search(
 /// Returns details on how a query would be executed
 pub async fn search_plan(
     mut search_request: SearchRequest,
-    mut metastore: MetastoreServiceClient,
+    metastore: &MetastoreServiceClient,
 ) -> crate::Result<SearchPlanResponse> {
     let list_indexes_metadatas_request = ListIndexesMetadataRequest {
         index_id_patterns: search_request.index_id_patterns.clone(),
@@ -1283,10 +1652,7 @@ pub async fn search_plan(
         .await?;
 
     if !search_request.ignore_missing_indexes {
-        check_all_index_metadata_found(
-            &indexes_metadata[..],
-            &search_request.index_id_patterns[..],
-        )?;
+        ensure_all_indexes_found(&indexes_metadata[..], &search_request.index_id_patterns[..])?;
     }
     if indexes_metadata.is_empty() {
         return Ok(SearchPlanResponse {
@@ -1306,7 +1672,7 @@ pub async fn search_plan(
 
     let request_metadata = validate_request_and_build_metadata(&indexes_metadata, &search_request)?;
     let split_metadatas = refine_and_list_matches(
-        &mut metastore,
+        metastore,
         &mut search_request,
         indexes_metadata,
         request_metadata.query_ast_resolved.clone(),
@@ -1319,7 +1685,6 @@ pub async fn search_plan(
         doc_mapper.schema(),
         request_metadata.query_ast_resolved.clone(),
         true,
-        None,
     )?;
     let merge_collector = make_merge_collector(&search_request, Default::default())?;
     warmup_info.merge(merge_collector.warmup_info());
@@ -1641,7 +2006,7 @@ async fn assign_client_fetch_docs_jobs(
             .iter()
             .map(|metadata| {
                 (
-                    metadata.split_id().to_string(),
+                    metadata.split_id.to_string(),
                     (
                         metadata.index_uid.clone(),
                         extract_split_and_footer_offsets(metadata),
@@ -1677,18 +2042,12 @@ async fn assign_client_fetch_docs_jobs(
         fetch_docs_req_jobs.push(fetch_docs_job);
     }
 
+    // don't do a second call to GetLoad to place fetch_docs jobs
     let assigned_jobs = client_pool
-        .assign_jobs(fetch_docs_req_jobs, &HashSet::new())
+        .assign_jobs_ignoring_load(fetch_docs_req_jobs, &HashSet::new())
         .await?;
 
     Ok(assigned_jobs)
-}
-
-// Measure the cost associated to searching in a given split metadata.
-fn compute_split_cost(split_metadata: &SplitMetadata) -> usize {
-    // TODO this formula could be tuned a lot more. The general idea is that there is a fixed
-    // cost to searching a split, plus a somewhat-linear cost depending on the size of the split
-    5 + split_metadata.num_docs / 100_000
 }
 
 /// Builds a LeafSearchRequest to one node, from a list of [`SearchJob`].
@@ -1809,7 +2168,8 @@ mod tests {
     use quickwit_indexing::MockSplitBuilder;
     use quickwit_metastore::{IndexMetadata, ListSplitsRequestExt, ListSplitsResponseExt};
     use quickwit_proto::metastore::{
-        ListIndexesMetadataResponse, ListSplitsResponse, MockMetastoreService,
+        ListIndexesMetadataResponse, ListSplitsResponse, MetastoreServiceClient,
+        MockMetastoreService,
     };
     use quickwit_proto::search::{
         ScrollRequest, SortByValue, SortOrder, SortValue, SplitSearchError,
@@ -1819,6 +2179,76 @@ mod tests {
 
     use super::*;
     use crate::{MockSearchService, searcher_pool_for_test};
+
+    #[tokio::test]
+    async fn test_root_progress_retains_completed_responses_on_error_or_cancellation() {
+        for fail in [false, true] {
+            let mut progress = RootSearchProgress::default();
+            let response = LeafSearchResponse {
+                num_successful_splits: 3,
+                resource_stats: Some(LeafResourceStats {
+                    wall_time_microsecs: 41,
+                    localexec_num_docs: 17,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let response_bytes = response.encode_to_vec().len() as u64;
+            let remaining = futures::stream::once(async move {
+                if fail {
+                    Err(SearchError::Internal("leaf failed".to_string()))
+                } else {
+                    futures::future::pending().await
+                }
+            });
+            let responses = futures::stream::iter([Ok(response)]).chain(remaining);
+            let mut search = Box::pin(progress.collect_responses(Box::pin(responses)));
+            if fail {
+                assert!(search.await.is_err());
+            } else {
+                assert!(futures::poll!(search.as_mut()).is_pending());
+                drop(search);
+            }
+            assert_eq!(progress.num_successful_splits, 3);
+            assert_eq!(progress.leaf_response_bytes_sum, response_bytes);
+            assert_eq!(progress.leaf_response_bytes_max, response_bytes);
+            let stats = progress.resource_stats().unwrap();
+            assert_eq!(stats.leaf_wall_times_microsecs, vec![41]);
+            assert_eq!(stats.leaf_resources_sum.unwrap().localexec_num_docs, 17);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_root_progress_tracks_leaf_response_bytes() {
+        let mut progress = RootSearchProgress::default();
+        let responses = vec![
+            LeafSearchResponse {
+                intermediate_aggregation_result: Some(vec![42; 256]),
+                ..Default::default()
+            },
+            LeafSearchResponse {
+                num_hits: 7,
+                ..Default::default()
+            },
+            LeafSearchResponse::default(),
+        ];
+
+        let total_bytes: u64 = responses
+            .iter()
+            .map(|response| response.encode_to_vec().len() as u64)
+            .sum();
+        let max_bytes: u64 = responses
+            .iter()
+            .map(|response| response.encode_to_vec().len() as u64)
+            .max()
+            .unwrap();
+        progress
+            .collect_responses(futures::stream::iter(responses.into_iter().map(Ok)))
+            .await
+            .unwrap();
+        assert_eq!(progress.leaf_response_bytes_sum, total_bytes);
+        assert_eq!(progress.leaf_response_bytes_max, max_bytes);
+    }
 
     #[track_caller]
     fn check_snippet_fields_validation(snippet_fields: &[String]) -> anyhow::Result<()> {
@@ -1851,6 +2281,16 @@ mod tests {
             field_is_not_text_err.to_string(),
             "the snippet field `ip` must be of type `Str`, got `IpAddr`"
         );
+    }
+
+    #[test]
+    fn test_scroll_request_preserves_query_source() {
+        let request = SearchRequest {
+            query_source: "dashboard".to_string(),
+            ..Default::default()
+        };
+        let scroll_request = simplify_search_request_for_scroll_api(&request).unwrap();
+        assert_eq!(scroll_request.query_source, request.query_source);
     }
 
     #[test]
@@ -2665,7 +3105,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -2735,7 +3175,7 @@ mod tests {
         let search_response = root_search(
             &searcher_context,
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -2827,13 +3267,342 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
         .unwrap();
         assert_eq!(search_response.num_hits, 3);
         assert_eq!(search_response.hits.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_root_resource_stats_returns_none_for_empty_input() {
+        assert!(compute_root_resource_stats(&[], 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn test_compute_root_resource_stats_returns_none_when_no_leaf_carries_stats() {
+        // A leaf without `resource_stats` should be ignored: with every leaf
+        // missing stats, `compute_root_resource_stats` returns `None`. The
+        // scalar counter arguments are still preserved if we ever decide to
+        // emit a stats payload anyway, but per the current contract they are
+        // dropped together with the rest.
+        let responses = vec![
+            LeafSearchResponse {
+                resource_stats: None,
+                ..Default::default()
+            },
+            LeafSearchResponse {
+                resource_stats: None,
+                ..Default::default()
+            },
+        ];
+        assert!(compute_root_resource_stats(&responses, 2, 2, 0).is_none());
+    }
+
+    #[test]
+    fn test_compute_root_resource_stats_aggregates_per_leaf_stats() {
+        use quickwit_proto::search::SplitResourceStats;
+
+        let split_a = SplitResourceStats {
+            split_num_docs: 10,
+            download_num_bytes: 4_096,
+            download_num_requests: 2,
+            warmup_microsecs: 100,
+            cpu_search_microsecs: 200,
+            ..Default::default()
+        };
+        let split_b = SplitResourceStats {
+            split_num_docs: 20,
+            download_num_bytes: 8_192,
+            download_num_requests: 3,
+            warmup_microsecs: 150,
+            cpu_search_microsecs: 350,
+            ..Default::default()
+        };
+        let leaf_a = LeafSearchResponse {
+            resource_stats: Some(LeafResourceStats {
+                localexec_num_splits: 1,
+                localexec_num_docs: 10,
+                lambda_bottleneck: 0,
+                split_resources_sum: Some(split_a),
+                split_resources_worst: Some(split_a),
+                wall_time_microsecs: 1_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let leaf_b = LeafSearchResponse {
+            resource_stats: Some(LeafResourceStats {
+                localexec_num_splits: 1,
+                localexec_num_docs: 20,
+                lambda_bottleneck: 1,
+                split_resources_sum: Some(split_b),
+                split_resources_worst: Some(split_b),
+                wall_time_microsecs: 2_500,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let root_stats = compute_root_resource_stats(
+            &[leaf_a, leaf_b],
+            /* leaf_num_calls */ 2,
+            /* including_retries */ 3,
+            /* num_failed_splits */ 1,
+        )
+        .expect("expected `RootResourceStats` to be produced");
+
+        // Scalar fields are passed through verbatim.
+        assert_eq!(root_stats.leaf_num_calls, 2);
+        assert_eq!(root_stats.leaf_num_calls_including_retries, 3);
+        assert_eq!(root_stats.num_failed_splits, 1);
+
+        // `leaf_resources_worst` is the leaf with the largest `wall_time_microsecs`.
+        let worst = root_stats
+            .leaf_resources_worst
+            .expect("worst leaf should be set");
+        assert_eq!(worst.wall_time_microsecs, 2_500);
+        assert_eq!(worst.localexec_num_docs, 20);
+
+        // `leaf_wall_times_microsecs` lists every leaf's wall time, largest first.
+        assert_eq!(&root_stats.leaf_wall_times_microsecs, &[2_500, 1_000]);
+
+        // `leaf_resources_sum` field-wise sums every numeric counter, including
+        // `wall_time_microsecs` and `lambda_bottleneck` (post-`add_leaf_stats`
+        // refactor: everything is extensive).
+        let sum = root_stats.leaf_resources_sum.expect("sum should be set");
+        assert_eq!(sum.localexec_num_splits, 2);
+        assert_eq!(sum.localexec_num_docs, 30);
+        assert_eq!(sum.lambda_bottleneck, 1);
+        assert_eq!(sum.wall_time_microsecs, 3_500);
+
+        // `split_resources_sum` rolls up every contributing split.
+        let split_sum = sum
+            .split_resources_sum
+            .expect("split_resources_sum should be set");
+        assert_eq!(split_sum.split_num_docs, 30);
+        assert_eq!(split_sum.download_num_bytes, 12_288);
+        assert_eq!(split_sum.download_num_requests, 5);
+        assert_eq!(split_sum.warmup_microsecs, 250);
+        assert_eq!(split_sum.cpu_search_microsecs, 550);
+    }
+
+    #[test]
+    fn test_compute_root_resource_stats_skips_leaves_without_stats() {
+        // A mix of stats-bearing and stats-less leaves: the latter are
+        // silently dropped (we cannot synthesize stats we never received).
+        use quickwit_proto::search::SplitResourceStats;
+        let split = SplitResourceStats {
+            split_num_docs: 7,
+            ..Default::default()
+        };
+        let responses = vec![
+            LeafSearchResponse {
+                resource_stats: None,
+                ..Default::default()
+            },
+            LeafSearchResponse {
+                resource_stats: Some(LeafResourceStats {
+                    localexec_num_splits: 1,
+                    localexec_num_docs: 7,
+                    split_resources_sum: Some(split),
+                    split_resources_worst: Some(split),
+                    wall_time_microsecs: 500,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let root_stats = compute_root_resource_stats(&responses, 2, 2, 0)
+            .expect("at least one leaf carried stats");
+        let sum = root_stats.leaf_resources_sum.unwrap();
+        assert_eq!(sum.localexec_num_splits, 1);
+        assert_eq!(sum.wall_time_microsecs, 500);
+        // `leaf_num_calls` reflects the call count (passed in by the caller),
+        // not the number of leaves that returned stats.
+        assert_eq!(root_stats.leaf_num_calls, 2);
+    }
+
+    /// End-to-end check that `SearchResponse.resource_stats` is populated by
+    /// `root_search` when the leaf responses carry `LeafResourceStats`. This
+    /// is the same function the gRPC `RootSearch` handler invokes (see
+    /// `service::SearchServiceImpl::root_search`, which is a thin wrapper
+    /// over the free function called here), so it covers the gRPC root code
+    /// path end-to-end with mocked metastore + leaf services.
+    #[tokio::test]
+    async fn test_root_search_populates_resource_stats() -> anyhow::Result<()> {
+        use quickwit_proto::search::{LeafResourceStats, SplitResourceStats};
+
+        let search_request = quickwit_proto::search::SearchRequest {
+            index_id_patterns: vec!["test-index".to_string()],
+            query_ast: qast_json_helper("test", &["body"]),
+            max_hits: 10,
+            ..Default::default()
+        };
+        let mut mock_metastore = MockMetastoreService::new();
+        let index_metadata = IndexMetadata::for_test("test-index", "ram:///test-index");
+        let index_uid = index_metadata.index_uid.clone();
+        mock_metastore
+            .expect_list_indexes_metadata()
+            .returning(move |_index_ids_query| {
+                Ok(ListIndexesMetadataResponse::for_test(vec![
+                    index_metadata.clone(),
+                ]))
+            });
+        mock_metastore
+            .expect_list_splits()
+            .returning(move |_filter| {
+                let splits = vec![
+                    MockSplitBuilder::new("split1")
+                        .with_index_uid(&index_uid)
+                        .build(),
+                    MockSplitBuilder::new("split2")
+                        .with_index_uid(&index_uid)
+                        .build(),
+                ];
+                let splits_response = ListSplitsResponse::try_from_splits(splits).unwrap();
+                Ok(ServiceStream::from(vec![Ok(splits_response)]))
+            });
+
+        // The two leaves report distinct stats so we can verify that root
+        // aggregation produces a meaningful `leaf_resources_sum` and selects
+        // the longer-running leaf as `leaf_resources_worst`.
+        let split1_stats = SplitResourceStats {
+            split_num_docs: 10,
+            input_memory_bytes: 1_024,
+            download_num_bytes: 4_096,
+            download_num_requests: 2,
+            matched_num_docs: 5,
+            warmup_microsecs: 100,
+            cpu_search_microsecs: 200,
+            ..Default::default()
+        };
+        let split2_stats = SplitResourceStats {
+            split_num_docs: 20,
+            input_memory_bytes: 2_048,
+            download_num_bytes: 8_192,
+            download_num_requests: 3,
+            matched_num_docs: 7,
+            warmup_microsecs: 150,
+            cpu_search_microsecs: 350,
+            ..Default::default()
+        };
+        let leaf_stats_1 = LeafResourceStats {
+            localexec_num_splits: 1,
+            localexec_num_docs: 10,
+            split_resources_sum: Some(split1_stats),
+            split_resources_worst: Some(split1_stats),
+            wall_time_microsecs: 1_000,
+            ..Default::default()
+        };
+        let leaf_stats_2 = LeafResourceStats {
+            localexec_num_splits: 1,
+            localexec_num_docs: 20,
+            split_resources_sum: Some(split2_stats),
+            split_resources_worst: Some(split2_stats),
+            wall_time_microsecs: 2_500,
+            ..Default::default()
+        };
+
+        let mut mock_search_service_1 = MockSearchService::new();
+        mock_search_service_1.expect_leaf_search().returning(
+            move |_leaf_search_req: quickwit_proto::search::LeafSearchRequest| {
+                Ok(quickwit_proto::search::LeafSearchResponse {
+                    num_hits: 2,
+                    partial_hits: vec![
+                        mock_partial_hit("split1", 3, 1),
+                        mock_partial_hit("split1", 1, 3),
+                    ],
+                    failed_splits: Vec::new(),
+                    num_attempted_splits: 1,
+                    num_successful_splits: 1,
+                    resource_stats: Some(leaf_stats_1),
+                    ..Default::default()
+                })
+            },
+        );
+        mock_search_service_1.expect_fetch_docs().returning(
+            |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
+                Ok(quickwit_proto::search::FetchDocsResponse {
+                    hits: get_doc_for_fetch_req(fetch_docs_req),
+                })
+            },
+        );
+        let mut mock_search_service_2 = MockSearchService::new();
+        mock_search_service_2.expect_leaf_search().returning(
+            move |_leaf_search_req: quickwit_proto::search::LeafSearchRequest| {
+                Ok(quickwit_proto::search::LeafSearchResponse {
+                    num_hits: 1,
+                    partial_hits: vec![mock_partial_hit("split2", 2, 2)],
+                    failed_splits: Vec::new(),
+                    num_attempted_splits: 1,
+                    num_successful_splits: 1,
+                    resource_stats: Some(leaf_stats_2),
+                    ..Default::default()
+                })
+            },
+        );
+        mock_search_service_2.expect_fetch_docs().returning(
+            |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
+                Ok(quickwit_proto::search::FetchDocsResponse {
+                    hits: get_doc_for_fetch_req(fetch_docs_req),
+                })
+            },
+        );
+        let searcher_pool = searcher_pool_for_test([
+            ("127.0.0.1:1001", mock_search_service_1),
+            ("127.0.0.1:1002", mock_search_service_2),
+        ]);
+        let search_job_placer = SearchJobPlacer::new(searcher_pool);
+        let cluster_client = ClusterClient::new(search_job_placer.clone());
+
+        let search_response = root_search(
+            &SearcherContext::for_test(),
+            search_request,
+            &MetastoreServiceClient::from_mock(mock_metastore),
+            &cluster_client,
+        )
+        .await?;
+
+        assert_eq!(search_response.num_hits, 3);
+
+        let root_stats = search_response
+            .resource_stats
+            .expect("root resource_stats should be populated");
+        assert_eq!(root_stats.leaf_num_calls, 2);
+        assert_eq!(root_stats.leaf_num_calls_including_retries, 2);
+        assert_eq!(root_stats.num_failed_splits, 0);
+
+        // `leaf_resources_worst` is the leaf with the largest wall_time.
+        let worst = root_stats
+            .leaf_resources_worst
+            .expect("leaf_resources_worst should be set");
+        assert_eq!(worst.wall_time_microsecs, 2_500);
+        assert_eq!(worst.localexec_num_splits, 1);
+
+        // `leaf_resources_sum` field-wise sums every numeric counter across
+        // leaves; `wall_time_microsecs` is summed too after the recent
+        // `add_leaf_stats` refactor.
+        let sum = root_stats
+            .leaf_resources_sum
+            .expect("leaf_resources_sum should be set");
+        assert_eq!(sum.localexec_num_splits, 2);
+        assert_eq!(sum.localexec_num_docs, 30);
+        assert_eq!(sum.wall_time_microsecs, 3_500);
+
+        // `split_resources_sum` aggregates per-split contributions across all
+        // local splits in every leaf.
+        let split_sum = sum
+            .split_resources_sum
+            .expect("split_resources_sum should be set");
+        assert_eq!(split_sum.split_num_docs, 30);
+        assert_eq!(split_sum.download_num_bytes, 12_288);
+        assert_eq!(split_sum.download_num_requests, 5);
+        assert_eq!(split_sum.matched_num_docs, 12);
+
         Ok(())
     }
 
@@ -2911,7 +3680,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -3043,7 +3812,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request.clone(),
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await?;
@@ -3225,7 +3994,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request.clone(),
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await?;
@@ -3349,7 +4118,7 @@ mod tests {
         let search_response = root_search(
             &searcher_context,
             search_request,
-            mock_metastore_client.clone(),
+            &mock_metastore_client,
             &cluster_client,
         )
         .await
@@ -3368,7 +4137,7 @@ mod tests {
         let search_error = root_search(
             &searcher_context,
             search_request,
-            mock_metastore_client,
+            &mock_metastore_client,
             &cluster_client,
         )
         .await
@@ -3493,7 +4262,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -3633,7 +4402,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -3714,7 +4483,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -3781,7 +4550,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -3871,7 +4640,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -3953,7 +4722,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -4002,7 +4771,7 @@ mod tests {
                     max_hits: 10,
                     ..Default::default()
                 },
-                metastore.clone(),
+                &metastore,
                 &cluster_client,
             )
             .await
@@ -4018,7 +4787,7 @@ mod tests {
                     max_hits: 10,
                     ..Default::default()
                 },
-                metastore,
+                &metastore,
                 &cluster_client,
             )
             .await
@@ -4083,7 +4852,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await;
@@ -4133,7 +4902,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            metastore.clone(),
+            &metastore,
             &cluster_client,
         )
         .await;
@@ -4153,7 +4922,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            metastore,
+            &metastore,
             &cluster_client,
         )
         .await;
@@ -4203,7 +4972,7 @@ mod tests {
             });
         let search_response = search_plan(
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
         )
         .await
         .unwrap();
@@ -4290,7 +5059,7 @@ mod tests {
                 ignore_missing_indexes: true,
                 ..Default::default()
             },
-            mock_metastore_service.clone(),
+            &mock_metastore_service,
         )
         .await
         .unwrap();
@@ -4304,7 +5073,7 @@ mod tests {
                 ignore_missing_indexes: false,
                 ..Default::default()
             },
-            mock_metastore_service.clone(),
+            &mock_metastore_service,
         )
         .await
         .unwrap_err();
@@ -4671,7 +5440,7 @@ mod tests {
             let search_response = root_search(
                 &searcher_context,
                 search_request,
-                MetastoreServiceClient::from_mock(mock_metastore),
+                &MetastoreServiceClient::from_mock(mock_metastore),
                 &cluster_client,
             )
             .await
@@ -4937,7 +5706,7 @@ mod tests {
             let search_response = root_search(
                 &searcher_context,
                 search_request,
-                MetastoreServiceClient::from_mock(mock_metastore),
+                &MetastoreServiceClient::from_mock(mock_metastore),
                 &cluster_client,
             )
             .await
@@ -5119,7 +5888,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -5240,7 +6009,7 @@ mod tests {
         let search_response = root_search(
             &SearcherContext::for_test(),
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
@@ -5293,12 +6062,101 @@ mod tests {
         let search_error = root_search(
             &searcher_context,
             search_request,
-            MetastoreServiceClient::from_mock(mock_metastore),
+            &MetastoreServiceClient::from_mock(mock_metastore),
             &cluster_client,
         )
         .await
         .unwrap_err();
         assert!(matches!(search_error, SearchError::InvalidArgument { .. }));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_finalize_aggregation_if_any_no_aggregation_request() {
+        let search_request = SearchRequest {
+            aggregation_request: None,
+            skip_aggregation_finalization: false,
+            ..Default::default()
+        };
+        let searcher_context = SearcherContext::for_test();
+        let result =
+            finalize_aggregation_if_any(&search_request, Some(vec![1, 2, 3]), &searcher_context)
+                .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_finalize_aggregation_if_any_skip_finalization_returns_intermediate_bytes() {
+        let agg_req = r#"{"avg_price": {"avg": {"field": "price"}}}"#;
+        let intermediate_bytes = vec![42, 43, 44];
+        let search_request = SearchRequest {
+            aggregation_request: Some(agg_req.to_string()),
+            skip_aggregation_finalization: true,
+            ..Default::default()
+        };
+        let searcher_context = SearcherContext::for_test();
+        let result = finalize_aggregation_if_any(
+            &search_request,
+            Some(intermediate_bytes.clone()),
+            &searcher_context,
+        )
+        .unwrap();
+        assert_eq!(result, Some(intermediate_bytes));
+    }
+
+    #[tokio::test]
+    async fn test_finalize_aggregation_if_any_skip_finalization_none_bytes() {
+        let agg_req = r#"{"avg_price": {"avg": {"field": "price"}}}"#;
+        let search_request = SearchRequest {
+            aggregation_request: Some(agg_req.to_string()),
+            skip_aggregation_finalization: true,
+            ..Default::default()
+        };
+        let searcher_context = SearcherContext::for_test();
+        let result = finalize_aggregation_if_any(&search_request, None, &searcher_context).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_finalize_aggregation_if_any_default_finalizes() {
+        let agg_req = r#"{"avg_price": {"avg": {"field": "price"}}}"#;
+        let intermediate_results = IntermediateAggregationResults::default();
+        let intermediate_bytes = postcard::to_stdvec(&intermediate_results).unwrap();
+        let search_request = SearchRequest {
+            aggregation_request: Some(agg_req.to_string()),
+            skip_aggregation_finalization: false,
+            ..Default::default()
+        };
+        let searcher_context = SearcherContext::for_test();
+        let result = finalize_aggregation_if_any(
+            &search_request,
+            Some(intermediate_bytes.clone()),
+            &searcher_context,
+        )
+        .unwrap();
+        // Result should be Some (finalized), but different from intermediate bytes
+        assert!(result.is_some());
+        assert_ne!(result.unwrap(), intermediate_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_finalize_aggregation_if_any_false_flag_finalizes() {
+        let agg_req = r#"{"avg_price": {"avg": {"field": "price"}}}"#;
+        let intermediate_results = IntermediateAggregationResults::default();
+        let intermediate_bytes = postcard::to_stdvec(&intermediate_results).unwrap();
+        let search_request = SearchRequest {
+            aggregation_request: Some(agg_req.to_string()),
+            skip_aggregation_finalization: false,
+            ..Default::default()
+        };
+        let searcher_context = SearcherContext::for_test();
+        let result = finalize_aggregation_if_any(
+            &search_request,
+            Some(intermediate_bytes.clone()),
+            &searcher_context,
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert_ne!(result.unwrap(), intermediate_bytes);
     }
 }

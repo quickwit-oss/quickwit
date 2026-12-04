@@ -18,10 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use bytesize::ByteSize;
 use http::HeaderMap;
 use quickwit_common::net::HostAddr;
@@ -31,17 +31,25 @@ use quickwit_common::shared_consts::{
 use quickwit_common::uri::Uri;
 use quickwit_proto::indexing::CpuCapacity;
 use quickwit_proto::tonic::codec::CompressionEncoding;
-use quickwit_proto::types::NodeId;
+use quickwit_proto::types::{AvailabilityZone, NodeId};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{info, warn};
 
+use crate::docs_clustering::DocsClusteringConfig;
 use crate::node_config::serialize::load_node_config_with_env;
-use crate::serde_utils::DurationAsStr;
+use crate::serde_utils::HumanDuration;
 use crate::service::QuickwitService;
 use crate::storage_config::StorageConfigs;
 use crate::{ConfigFormat, MetastoreConfigs};
 
 pub const DEFAULT_QW_CONFIG_PATH: &str = "config/quickwit.yaml";
+
+/// Highest Chitchat protocol version accepted by Quickwit configuration.
+pub const MAX_GOSSIP_PROTOCOL_VERSION: u8 = 1;
+
+/// Upper bound of the default `warmup_single_split_max_allocation`, for large warmup memory
+/// budgets.
+const DEFAULT_WARMUP_SINGLE_SPLIT_MAX_ALLOCATION_CAP: ByteSize = ByteSize::gb(4);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,8 +58,27 @@ pub struct RestConfig {
     pub cors_allow_origins: Vec<String>,
     #[serde(with = "http_serde::header_map")]
     pub extra_headers: HeaderMap,
-    #[serde(default)]
-    pub tls: Option<TlsConfig>,
+    #[serde(default, rename = "tls")]
+    pub tls_config: Option<TlsConfig>,
+    // See `GrpcConfig::max_connection_age`. Closes long-lived keep-alive connections so an updated
+    // TLS certificate is eventually presented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connection_age: Option<HumanDuration>,
+    // See `GrpcConfig::max_connection_age_grace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connection_age_grace: Option<HumanDuration>,
+}
+
+/// Configuration for the optional plaintext health-check HTTP server.
+///
+/// This server exposes only the `/health/livez` and `/health/startupz` endpoints over plain HTTP
+/// (no TLS), plus `/health/readyz`, a deprecated alias for `startupz`. It lets liveness and startup
+/// probes reach the node even when the main REST API is put behind mTLS. It is disabled unless
+/// `health.listen_port` (or the `QW_HEALTH_LISTEN_PORT` environment variable) is set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthConfig {
+    pub listen_addr: SocketAddr,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,20 +86,28 @@ pub struct RestConfig {
 pub struct GrpcConfig {
     #[serde(default = "GrpcConfig::default_max_message_size")]
     pub max_message_size: ByteSize,
-    #[serde(default)]
-    pub tls: Option<TlsConfig>,
+    #[serde(default, rename = "tls")]
+    pub tls_config: Option<TlsConfig>,
     // If set, keeps idle connection alive by periodically perform a
     // keep alive ping request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<KeepAliveConfig>,
+    // Maximum lifetime of an inbound connection before the server sends an HTTP/2 GOAWAY and the
+    // peer reconnects. Disabled when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connection_age: Option<HumanDuration>,
+    // Grace period after the GOAWAY before a still-draining connection is forcefully closed.
+    // Requires `max_connection_age` to be set. Waits indefinitely when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connection_age_grace: Option<HumanDuration>,
 }
 
-fn default_http2_keep_alive_interval() -> DurationAsStr {
-    DurationAsStr::try_from("10s".to_string()).unwrap()
+fn default_http2_keep_alive_interval() -> HumanDuration {
+    HumanDuration::try_from("10s".to_string()).unwrap()
 }
 
-fn default_keep_alive_timeout() -> DurationAsStr {
-    DurationAsStr::try_from("5s".to_string()).unwrap()
+fn default_keep_alive_timeout() -> HumanDuration {
+    HumanDuration::try_from("5s".to_string()).unwrap()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,23 +115,14 @@ pub struct KeepAliveConfig {
     // Set the HTTP/2 KEEP_ALIVE_INTERVAL. This is the time the connection
     // should be idle before sending a keepalive ping.
     #[serde(default = "default_http2_keep_alive_interval")]
-    pub interval: DurationAsStr,
+    pub interval: HumanDuration,
 
     // Set the HTTP/2 KEEP_ALIVE_TIMEOUT. This is the time to wait for an ACK
     // after sending a keepalive ping. If the server doesn't respond within
     // this time, the connection might be considered dead.
     // Tonic uses hyper's default (20 seconds) if not set.
     #[serde(default = "default_keep_alive_timeout")]
-    pub timeout: DurationAsStr,
-}
-
-impl From<KeepAliveConfig> for quickwit_common::tower::KeepAliveConfig {
-    fn from(val: KeepAliveConfig) -> Self {
-        quickwit_common::tower::KeepAliveConfig {
-            interval: *val.interval,
-            timeout: *val.timeout,
-        }
-    }
+    pub timeout: HumanDuration,
 }
 
 impl GrpcConfig {
@@ -110,6 +136,13 @@ impl GrpcConfig {
             "max gRPC message size (`grpc.max_message_size`) must be at least 1MB, got `{}`",
             self.max_message_size
         );
+        if let Some(tls_config) = &self.tls_config {
+            tls_config.validate()?;
+        }
+        ensure!(
+            !(self.max_connection_age_grace.is_some() && self.max_connection_age.is_none()),
+            "`grpc.max_connection_age_grace` requires `grpc.max_connection_age` to be set"
+        );
         Ok(())
     }
 }
@@ -118,8 +151,10 @@ impl Default for GrpcConfig {
     fn default() -> Self {
         Self {
             max_message_size: Self::default_max_message_size(),
-            tls: None,
+            tls_config: None,
             keep_alive: None,
+            max_connection_age: None,
+            max_connection_age_grace: None,
         }
     }
 }
@@ -129,12 +164,33 @@ impl Default for GrpcConfig {
 pub struct TlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    // Path to a PEM file holding the trusted CA certificate(s). Multiple CA certificates may be
+    // concatenated in the same file: all of them are trusted.
     #[serde(default)]
     pub ca_path: String,
     #[serde(default)]
     pub expected_name: Option<String>,
-    #[serde(default)]
-    pub validate_client: bool,
+    #[serde(default, alias = "validate_client")]
+    pub verify_client_cert: bool,
+    // How often the certificate and key files are polled for changes and hot-reloaded (e.g.
+    // `"5m"`). An immediate reload can also be triggered out-of-band with `SIGHUP`.
+    #[serde(alias = "cert_reload_interval", default = "default_cert_poll_interval")]
+    pub cert_poll_interval: HumanDuration,
+}
+
+impl TlsConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.cert_poll_interval.is_zero(),
+            "`tls.cert_poll_interval` must be greater than zero, got `{}`",
+            self.cert_poll_interval
+        );
+        Ok(())
+    }
+}
+
+fn default_cert_poll_interval() -> HumanDuration {
+    HumanDuration::try_from("5m".to_string()).expect("`5m`should be a valid human duration")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -177,7 +233,7 @@ impl IndexerConfig {
         }
         #[cfg(not(any(test, feature = "testsuite")))]
         {
-            quickwit_common::get_bool_from_env("QW_ENABLE_OTLP_ENDPOINT", true)
+            quickwit_common::get_bool_from_env_cached!("QW_ENABLE_OTLP_ENDPOINT", true)
         }
     }
 
@@ -233,6 +289,82 @@ impl Default for IndexerConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactorConfig {
+    /// Maximum number of concurrent merges, which hold the CPU for
+    /// a long time. Defaults to `num_cpus - 1`.
+    #[serde(default = "CompactorConfig::default_max_concurrent_merge_executions")]
+    pub max_concurrent_merge_executions: NonZeroUsize,
+    /// Number of pipelines to run per merge executions. Scalar. Since merges perform a lot
+    /// of IO, multiple concurrent merges can be interleaved.
+    #[serde(default = "CompactorConfig::default_pipeline_slots_per_merge_execution")]
+    pub pipeline_slots_per_merge_execution: NonZeroUsize,
+    /// Maximum number of concurrent split uploads across all pipelines.
+    #[serde(default = "CompactorConfig::default_max_concurrent_split_uploads")]
+    pub max_concurrent_split_uploads: NonZeroUsize,
+    /// Limits the IO throughput of the split downloader and the merge executor.
+    #[serde(default)]
+    pub max_merge_write_throughput: Option<ByteSize>,
+    /// Maximum amount of time to wait for the compactor to finish decommissioning gracefully
+    /// on shutdown before giving up. Can be overridden with the
+    /// `QW_COMPACTOR_DECOMMISSION_TIMEOUT` environment variable.
+    #[serde(default = "CompactorConfig::default_decommission_timeout")]
+    decommission_timeout: HumanDuration,
+}
+
+impl CompactorConfig {
+    fn default_max_concurrent_merge_executions() -> NonZeroUsize {
+        let cpus = quickwit_common::num_cpus().saturating_sub(1);
+        NonZeroUsize::new(cpus).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    fn default_pipeline_slots_per_merge_execution() -> NonZeroUsize {
+        NonZeroUsize::new(2).unwrap()
+    }
+
+    fn default_max_concurrent_split_uploads() -> NonZeroUsize {
+        NonZeroUsize::new(12).unwrap()
+    }
+
+    fn default_decommission_timeout() -> HumanDuration {
+        HumanDuration::try_from("300s".to_string())
+            .expect("`300s` should be a valid human duration")
+    }
+
+    /// Returns the compactor decommission timeout, as defined in the environment variable or in
+    /// the configuration, in that order (the environment variable overrides the configuration).
+    pub fn decommission_timeout(&self) -> Duration {
+        quickwit_common::get_duration_from_env(
+            "QW_COMPACTOR_DECOMMISSION_TIMEOUT",
+            Duration::from(self.decommission_timeout.clone()),
+        )
+    }
+
+    #[cfg(any(test, feature = "testsuite"))]
+    pub fn for_test() -> Self {
+        CompactorConfig {
+            max_concurrent_merge_executions: NonZeroUsize::new(2).unwrap(),
+            pipeline_slots_per_merge_execution: Self::default_pipeline_slots_per_merge_execution(),
+            max_concurrent_split_uploads: NonZeroUsize::new(4).unwrap(),
+            max_merge_write_throughput: None,
+            decommission_timeout: Self::default_decommission_timeout(),
+        }
+    }
+}
+
+impl Default for CompactorConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_merge_executions: Self::default_max_concurrent_merge_executions(),
+            pipeline_slots_per_merge_execution: Self::default_pipeline_slots_per_merge_execution(),
+            max_concurrent_split_uploads: Self::default_max_concurrent_split_uploads(),
+            max_merge_write_throughput: None,
+            decommission_timeout: Self::default_decommission_timeout(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SplitCacheLimits {
@@ -259,21 +391,66 @@ impl SplitCacheLimits {
     }
 }
 
+/// Feuer cache settings for memory and optional disk storage.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageCacheConfig {
+    /// Populated from `SearcherConfig::storage_cache_directory` during resolution.
+    /// This is runtime state, not a per-cache configuration setting.
+    #[serde(skip)]
+    pub directory: Option<PathBuf>,
+    /// Set to zero to disable the disk tier and cache only in memory.
+    #[serde(with = "crate::serde_utils::bytesize_serde")]
+    pub disk_capacity: ByteSize,
+    /// Memory capacity.
+    #[serde(with = "crate::serde_utils::bytesize_serde")]
+    pub memory_capacity: ByteSize,
+}
+
+impl StorageCacheConfig {
+    /// Return the directory after resolving the shared searcher setting.
+    pub fn directory(&self) -> anyhow::Result<&Path> {
+        let directory = self.directory.as_deref().context(
+            "storage_cache_directory must be set when disk_capacity is greater than zero",
+        )?;
+        ensure!(
+            !directory.as_os_str().is_empty(),
+            "storage_cache_directory must not be empty"
+        );
+        Ok(directory)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.disk_capacity.as_u64() > 0 || self.directory.is_some() {
+            self.directory()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearcherConfig {
     pub aggregation_memory_limit: ByteSize,
     pub aggregation_bucket_limit: u32,
 
-    #[serde(alias = "fast_field_cache_capacity")]
+    /// Legacy fast-field memory budget, combined with the footer budget by
+    /// [`Self::resolved_storage_cache`] when `storage_cache` is omitted.
+    #[serde(rename = "fast_field_cache", alias = "fast_field_cache_capacity")]
     #[serde(
-        deserialize_with = "CacheConfig::deserialize_with_default::<_, {ByteSize::gb(1).as_u64()}>"
+        default,
+        deserialize_with = "deserialize_legacy_cache::<_, {ByteSize::gb(1).as_u64()}>"
     )]
-    pub fast_field_cache: CacheConfig,
-    #[serde(alias = "split_footer_cache_capacity")]
-    #[serde(deserialize_with = "CacheConfig::deserialize_with_default::<_, \
-                                {ByteSize::mb(500).as_u64()}>")]
-    pub split_footer_cache: CacheConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_fast_field_cache: Option<CacheConfig>,
+    /// Legacy footer memory budget, defaulting to 500 MB when omitted.
+    #[serde(rename = "split_footer_cache", alias = "split_footer_cache_capacity")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_legacy_cache::<_, {ByteSize::mb(500).as_u64()}>"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_split_footer_cache: Option<CacheConfig>,
     #[serde(alias = "partial_request_cache_capacity")]
     #[serde(deserialize_with = "CacheConfig::deserialize_with_default::<_, \
                                 {ByteSize::mb(64).as_u64()}>")]
@@ -293,46 +470,187 @@ pub struct SearcherConfig {
     // TODO document and fix if necessary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_cache: Option<SplitCacheLimits>,
+    /// Feuer cache for split footer and body ranges.
+    /// Omitted or `null` combines the legacy memory budgets (1 GB + 500 MB by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_cache: Option<StorageCacheConfig>,
+    /// Shared directory for storage, partial-request, and predicate cache files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_cache_directory: Option<PathBuf>,
     #[serde(default = "SearcherConfig::default_request_timeout_secs")]
     request_timeout_secs: NonZeroU64,
+    #[serde(default = "SearcherConfig::default_request_timeout_secs")]
+    leaf_request_timeout_secs: NonZeroU64,
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_timeout_policy: Option<StorageTimeoutPolicy>,
+    /// Routes read-only metastore requests from searchers to
+    /// nodes running the `metastore_read_replica` service.
+    #[serde(default)]
+    pub use_metastore_read_replica: bool,
     pub warmup_memory_budget: ByteSize,
     pub warmup_single_split_initial_allocation: ByteSize,
+    /// Maximum warmup memory a single split search can reserve. A split search that would need
+    /// more fails, even if the searcher has warmup memory left.
+    ///
+    /// Defaults to `max(warmup_single_split_initial_allocation, min(4GB, warmup_memory_budget /
+    /// 4))`: use [`SearcherConfig::effective_warmup_single_split_max_allocation`] to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_single_split_max_allocation: Option<ByteSize>,
+    /// Lambda configuration for serverless leaf search execution.
+    /// If set, enables Lambda execution for leaf search.
+    ///
+    /// If set, and Quickwit cannot access the Lambda (after a deploy attempt if
+    /// auto deploy is set up), Quickwit will log an error and
+    /// fail on startup.
+    #[serde(default)]
+    pub lambda: Option<LambdaConfig>,
+}
+
+/// Configuration for AWS Lambda leaf search execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LambdaConfig {
+    /// AWS Lambda function name.
+    #[serde(default = "LambdaConfig::default_function_name")]
+    pub function_name: String,
+    /// Maximum number of splits per Lambda invocation.
+    #[serde(default = "LambdaConfig::default_max_splits_per_invocation")]
+    pub max_splits_per_invocation: NonZeroUsize,
+    /// Maximum number of splits to process locally before offloading to Lambda.
+    /// When the number of pending split searches exceeds this threshold,
+    /// new splits are offloaded to Lambda instead of being queued locally.
+    /// A value of 0 offloads everything to Lambda.
+    #[serde(default = "LambdaConfig::default_offload_threshold")]
+    pub offload_threshold: usize,
+    /// Auto-deploy configuration. If set, Quickwit will automatically deploy
+    /// the Lambda function at startup.
+    /// If deploying a lambda fails, Quickwit will log an error and fail.
+    #[serde(default)]
+    pub auto_deploy: Option<LambdaDeployConfig>,
+}
+
+impl LambdaConfig {
+    #[cfg(feature = "testsuite")]
+    pub fn for_test() -> Self {
+        Self {
+            function_name: Self::default_function_name(),
+            max_splits_per_invocation: Self::default_max_splits_per_invocation(),
+            offload_threshold: Self::default_offload_threshold(),
+            auto_deploy: None,
+        }
+    }
+
+    fn default_function_name() -> String {
+        "quickwit-lambda-search".to_string()
+    }
+    fn default_max_splits_per_invocation() -> NonZeroUsize {
+        NonZeroUsize::new(10).unwrap()
+    }
+    fn default_offload_threshold() -> usize {
+        100
+    }
+}
+
+/// Configuration for automatic Lambda function deployment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LambdaDeployConfig {
+    /// IAM execution role ARN for the Lambda function.
+    /// The role only requires GetObject permission to the targeted S3 bucket.
+    pub execution_role_arn: String,
+    /// Memory size for the Lambda function.
+    /// It will be rounded up to the nearest multiple of 1MiB.
+    #[serde(default = "LambdaDeployConfig::default_memory_size")]
+    pub memory_size: ByteSize,
+    /// Timeout for Lambda invocations in seconds.
+    #[serde(default = "LambdaDeployConfig::default_invocation_timeout_secs")]
+    pub invocation_timeout_secs: u64,
+}
+
+impl LambdaDeployConfig {
+    fn default_memory_size() -> ByteSize {
+        // Empirically this implies between 4 and 6 vCPUs.
+        ByteSize::gib(5)
+    }
+    fn default_invocation_timeout_secs() -> u64 {
+        15
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
-    #[serde(default)]
-    capacity: Option<ByteSize>,
+    #[serde(
+        default,
+        alias = "capacity",
+        serialize_with = "crate::serde_utils::bytesize_serde::serialize_optional"
+    )]
+    memory_capacity: Option<ByteSize>,
+    /// Accepted for compatibility. Searcher caches manage their own eviction policy.
     #[serde(default)]
     policy: Option<CachePolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::serde_utils::bytesize_serde::serialize_optional"
+    )]
+    disk_capacity: Option<ByteSize>,
 
-    // Cache configs inside the virtual cache aren't allowed to contain virtual cache
+    // Accepted for compatibility. Searcher caches ignore virtual-cache simulations.
     #[serde(default)]
     pub virtual_caches: Vec<CacheConfig>,
 }
 
 impl CacheConfig {
-    pub fn default_with_capacity(capacity: ByteSize) -> Self {
+    pub fn no_cache() -> Self {
         CacheConfig {
-            capacity: Some(capacity),
+            memory_capacity: None,
             policy: None,
+            disk_capacity: None,
             virtual_caches: Vec::new(),
         }
     }
 
-    pub fn capacity(&self) -> ByteSize {
-        // this should always be there
-        self.capacity.unwrap_or_default()
+    pub fn default_with_memory_capacity(memory_capacity: ByteSize) -> Self {
+        CacheConfig {
+            memory_capacity: Some(memory_capacity),
+            policy: None,
+            disk_capacity: None,
+            virtual_caches: Vec::new(),
+        }
     }
 
-    pub fn capacity_for_virtual_cache(&mut self, real_capacity: ByteSize) -> ByteSize {
-        let capacity = self.capacity.unwrap_or(real_capacity);
-        self.capacity = Some(capacity);
-        capacity
+    /// Validate result-cache settings and resolve optional disk configuration.
+    /// Without disk settings, returns `None` so callers use the memory capacity directly.
+    pub fn storage_cache(
+        &self,
+        directory: Option<&Path>,
+    ) -> anyhow::Result<Option<StorageCacheConfig>> {
+        let Some(disk_capacity) = self.disk_capacity else {
+            return Ok(None);
+        };
+        let config = StorageCacheConfig {
+            directory: directory.map(Path::to_path_buf),
+            disk_capacity,
+            memory_capacity: self.memory_capacity(),
+        };
+        config.validate()?;
+        Ok((disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0).then_some(config))
+    }
+
+    pub fn memory_capacity(&self) -> ByteSize {
+        // this should always be there
+        self.memory_capacity.unwrap_or_default()
+    }
+
+    pub fn memory_capacity_for_virtual_cache(
+        &mut self,
+        real_memory_capacity: ByteSize,
+    ) -> ByteSize {
+        let memory_capacity = self.memory_capacity.unwrap_or(real_memory_capacity);
+        self.memory_capacity = Some(memory_capacity);
+        memory_capacity
     }
 
     pub fn policy(&self) -> CachePolicy {
@@ -345,7 +663,7 @@ impl CacheConfig {
         policy
     }
 
-    fn deserialize_with_default<'de, D, const DEFAULT_CAPACITY: u64>(
+    fn deserialize_with_default<'de, D, const DEFAULT_MEMORY_CAPACITY: u64>(
         deserializer: D,
     ) -> Result<CacheConfig, D::Error>
     where D: Deserializer<'de> {
@@ -353,16 +671,29 @@ impl CacheConfig {
 
         let mut cache_config: CacheConfig =
             PickFirst::<(Same, FromInto<ByteSize>)>::deserialize_as(deserializer)?;
-        if cache_config.capacity.is_none() {
-            cache_config.capacity = Some(ByteSize::b(DEFAULT_CAPACITY));
+        if cache_config.memory_capacity.is_none() {
+            cache_config.memory_capacity = Some(ByteSize::b(DEFAULT_MEMORY_CAPACITY));
         }
         Ok(cache_config)
     }
 }
 
+fn deserialize_legacy_cache<'de, D, const DEFAULT_MEMORY_CAPACITY: u64>(
+    deserializer: D,
+) -> Result<Option<CacheConfig>, D::Error>
+where D: Deserializer<'de> {
+    let config = CacheConfig::deserialize_with_default::<D, DEFAULT_MEMORY_CAPACITY>(deserializer)?;
+    if config.disk_capacity.is_some() {
+        return Err(serde::de::Error::custom(
+            "disk_capacity is not supported by legacy cache settings",
+        ));
+    }
+    Ok(Some(config))
+}
+
 impl From<ByteSize> for CacheConfig {
-    fn from(capacity: ByteSize) -> Self {
-        CacheConfig::default_with_capacity(capacity)
+    fn from(memory_capacity: ByteSize) -> Self {
+        CacheConfig::default_with_memory_capacity(memory_capacity)
     }
 }
 
@@ -376,7 +707,7 @@ pub enum CachePolicy {
 }
 
 impl std::fmt::Display for CachePolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             CachePolicy::Lru => f.write_str("lru"),
             CachePolicy::S3Fifo => f.write_str("s3-fifo"),
@@ -421,52 +752,145 @@ impl StorageTimeoutPolicy {
 impl Default for SearcherConfig {
     fn default() -> Self {
         SearcherConfig {
-            fast_field_cache: CacheConfig::default_with_capacity(ByteSize::gb(1)),
-            split_footer_cache: CacheConfig::default_with_capacity(ByteSize::mb(500)),
-            partial_request_cache: CacheConfig::default_with_capacity(ByteSize::mb(64)),
-            predicate_cache: CacheConfig::default_with_capacity(ByteSize::mb(256)),
+            legacy_fast_field_cache: None,
+            legacy_split_footer_cache: None,
+            partial_request_cache: CacheConfig::default_with_memory_capacity(ByteSize::mb(64)),
+            predicate_cache: CacheConfig::default_with_memory_capacity(ByteSize::mb(256)),
             max_num_concurrent_split_searches: 100,
             max_splits_per_search: None,
             _max_num_concurrent_split_streams: None,
             aggregation_memory_limit: ByteSize::mb(500),
             aggregation_bucket_limit: 65000,
             split_cache: None,
+            storage_cache: None,
+            storage_cache_directory: None,
             request_timeout_secs: Self::default_request_timeout_secs(),
+            leaf_request_timeout_secs: Self::default_request_timeout_secs(),
             storage_timeout_policy: None,
+            use_metastore_read_replica: false,
             warmup_memory_budget: ByteSize::gb(100),
-            warmup_single_split_initial_allocation: ByteSize::gb(1),
+            warmup_single_split_initial_allocation: ByteSize::mb(300),
+            warmup_single_split_max_allocation: None,
+            lambda: None,
         }
     }
 }
 
 impl SearcherConfig {
-    /// The timeout after which a search should be cancelled
+    /// The timeout applied at the gRPC layer for search requests
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs.get())
+    }
+    /// The timeout applied at the leaf search layer
+    pub fn leaf_request_timeout(&self) -> Duration {
+        Duration::from_secs(self.leaf_request_timeout_secs.get())
     }
     fn default_request_timeout_secs() -> NonZeroU64 {
         NonZeroU64::new(30).unwrap()
     }
-    fn validate(&self) -> anyhow::Result<()> {
+    /// Maximum warmup memory a single split search can reserve:
+    /// `warmup_single_split_max_allocation` if set, otherwise
+    /// `max(warmup_single_split_initial_allocation, min(4GB, warmup_memory_budget / 4))`.
+    ///
+    /// Never above `warmup_memory_budget` for a config that was validated.
+    pub fn effective_warmup_single_split_max_allocation(&self) -> ByteSize {
+        if let Some(warmup_single_split_max_allocation) = self.warmup_single_split_max_allocation {
+            warmup_single_split_max_allocation
+        } else {
+            let quarter_budget = ByteSize(self.warmup_memory_budget.as_u64() / 4);
+            self.warmup_single_split_initial_allocation
+                .max(quarter_budget.min(DEFAULT_WARMUP_SINGLE_SPLIT_MAX_ALLOCATION_CAP))
+        }
+    }
+    fn validate_warmup_memory(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.warmup_single_split_initial_allocation <= self.warmup_memory_budget,
+            "warmup_single_split_initial_allocation ({}) must be lower or equal to \
+             warmup_memory_budget ({})",
+            self.warmup_single_split_initial_allocation,
+            self.warmup_memory_budget
+        );
+        if let Some(warmup_single_split_max_allocation) = self.warmup_single_split_max_allocation {
+            anyhow::ensure!(
+                warmup_single_split_max_allocation <= self.warmup_memory_budget,
+                "warmup_single_split_max_allocation ({}) must be lower or equal to \
+                 warmup_memory_budget ({})",
+                warmup_single_split_max_allocation,
+                self.warmup_memory_budget
+            );
+            // Otherwise, the initial allocation would be silently capped to the max.
+            anyhow::ensure!(
+                self.warmup_single_split_initial_allocation <= warmup_single_split_max_allocation,
+                "warmup_single_split_initial_allocation ({}) must be lower or equal to \
+                 warmup_single_split_max_allocation ({})",
+                self.warmup_single_split_initial_allocation,
+                warmup_single_split_max_allocation
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolve `storage_cache`. Explicit settings take precedence over legacy memory budgets.
+    /// Otherwise, the legacy budgets sum to a memory-only cache. A zero sum disables it.
+    pub fn resolved_storage_cache(&self) -> anyhow::Result<Option<StorageCacheConfig>> {
+        if let Some(config) = &self.storage_cache {
+            let mut config = config.clone();
+            config.directory = self.storage_cache_directory.clone();
+            config.validate().context("invalid storage_cache")?;
+            return Ok(
+                (config.disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0)
+                    .then_some(config),
+            );
+        }
+        let fast_field_capacity = self
+            .legacy_fast_field_cache
+            .as_ref()
+            .map(CacheConfig::memory_capacity)
+            .unwrap_or(ByteSize::gb(1));
+        let footer_capacity = self
+            .legacy_split_footer_cache
+            .as_ref()
+            .map(CacheConfig::memory_capacity)
+            .unwrap_or(ByteSize::mb(500));
+        let memory_capacity = fast_field_capacity
+            .as_u64()
+            .checked_add(footer_capacity.as_u64())
+            .context("combined fast_field_cache and split_footer_cache capacities overflow u64")?;
+        if memory_capacity == 0 {
+            return Ok(None);
+        }
+        Ok(Some(StorageCacheConfig {
+            directory: None,
+            disk_capacity: ByteSize::b(0),
+            memory_capacity: ByteSize::b(memory_capacity),
+        }))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_warmup_memory()?;
+        if let Some(directory) = &self.storage_cache_directory {
+            ensure!(
+                !directory.as_os_str().is_empty(),
+                "storage_cache_directory must not be empty"
+            );
+        }
+        self.resolved_storage_cache()?;
+        let directory = self.storage_cache_directory.as_deref();
+        self.partial_request_cache
+            .storage_cache(directory)
+            .context("invalid partial_request_cache")?;
+        self.predicate_cache
+            .storage_cache(directory)
+            .context("invalid predicate_cache")?;
         if let Some(split_cache_limits) = self.split_cache {
-            if self.max_num_concurrent_split_searches
-                > split_cache_limits.max_file_descriptors.get() as usize
-            {
-                anyhow::bail!(
-                    "max_num_concurrent_split_searches ({}) must be lower or equal to \
-                     split_cache.max_file_descriptors ({})",
-                    self.max_num_concurrent_split_searches,
-                    split_cache_limits.max_file_descriptors
-                );
-            }
-            if self.warmup_single_split_initial_allocation > self.warmup_memory_budget {
-                anyhow::bail!(
-                    "warmup_single_split_initial_allocation ({}) must be lower or equal to \
-                     warmup_memory_budget ({})",
-                    self.warmup_single_split_initial_allocation,
-                    self.warmup_memory_budget
-                );
-            }
+            anyhow::ensure!(
+                self.max_num_concurrent_split_searches
+                    <= split_cache_limits.max_file_descriptors.get() as usize,
+                "max_num_concurrent_split_searches ({}) must be lower or equal to \
+                 split_cache.max_file_descriptors ({})",
+                self.max_num_concurrent_split_searches,
+                split_cache_limits.max_file_descriptors
+            );
         }
         Ok(())
     }
@@ -486,8 +910,14 @@ pub struct IngestApiConfig {
     pub max_queue_memory_usage: ByteSize,
     /// Maximum disk space taken by the ingest WAL
     pub max_queue_disk_usage: ByteSize,
-    replication_factor: usize,
-    pub content_length_limit: ByteSize,
+    /// Deprecated: ingest replication is no longer supported.
+    #[serde(default, rename = "replication_factor", skip_serializing)]
+    _replication_factor: Option<serde::de::IgnoredAny>,
+    /// Maximum size of a request body on the wire, i.e. before decompression.
+    #[serde(alias = "content_length_limit")]
+    pub max_body_size: ByteSize,
+    /// Maximum size of a request body after decompression.
+    pub max_decompressed_body_size: ByteSize,
     /// (hidden) Targeted throughput for each shard
     pub shard_throughput_limit: ByteSize,
     /// (hidden) Maximum accumulated throughput capacity for underutilized
@@ -500,6 +930,10 @@ pub struct IngestApiConfig {
     pub shard_scale_up_factor: f32,
     #[serde(default)]
     pub grpc_compression_algorithm: Option<CompressionAlgorithm>,
+    /// Maximum amount of time to wait for the ingester to finish decommissioning gracefully
+    /// on shutdown before giving up. Can be overridden with the
+    /// `QW_INGEST_DECOMMISSION_TIMEOUT` environment variable.
+    decommission_timeout: HumanDuration,
 }
 
 impl Default for IngestApiConfig {
@@ -507,38 +941,41 @@ impl Default for IngestApiConfig {
         Self {
             max_queue_memory_usage: ByteSize::gib(2),
             max_queue_disk_usage: ByteSize::gib(4),
-            replication_factor: 1,
-            content_length_limit: ByteSize::mib(10),
+            _replication_factor: None,
+            max_body_size: ByteSize::mib(10),
+            max_decompressed_body_size: ByteSize::mib(256),
             shard_throughput_limit: DEFAULT_SHARD_THROUGHPUT_LIMIT,
             shard_burst_limit: DEFAULT_SHARD_BURST_LIMIT,
             shard_scale_up_factor: DEFAULT_SHARD_SCALE_UP_FACTOR,
             grpc_compression_algorithm: None,
+            decommission_timeout: HumanDuration::try_from("300s".to_string())
+                .expect("`300s` should be a valid human duration"),
         }
     }
 }
 
 impl IngestApiConfig {
-    /// Returns the replication factor, as defined in environment variable or in the configuration
-    /// in that order (the environment variable can overrides the configuration).
-    pub fn replication_factor(&self) -> anyhow::Result<NonZeroUsize> {
-        if let Ok(replication_factor_str) = env::var("QW_INGEST_REPLICATION_FACTOR") {
-            let replication_factor = match replication_factor_str.trim() {
-                "1" => 1,
-                "2" => 2,
-                _ => bail!(
-                    "replication factor must be either 1 or 2, got `{replication_factor_str}`"
-                ),
-            };
-            return Ok(NonZeroUsize::new(replication_factor)
-                .expect("replication factor should be either 1 or 2"));
+    fn warn_if_replication_factor_is_set(&self) {
+        if env::var_os("QW_INGEST_REPLICATION_FACTOR").is_some() {
+            warn!(
+                "ignoring environment variable `QW_INGEST_REPLICATION_FACTOR`: ingest replication \
+                 is no longer supported"
+            );
+        } else if self._replication_factor.is_some() {
+            warn!(
+                "ignoring ingest config parameter `ingest_api.replication_factor`: ingest \
+                 replication is no longer supported"
+            );
         }
-        ensure!(
-            self.replication_factor >= 1 && self.replication_factor <= 2,
-            "replication factor must be either 1 or 2, got `{}`",
-            self.replication_factor
-        );
-        Ok(NonZeroUsize::new(self.replication_factor)
-            .expect("replication factor should be either 1 or 2"))
+    }
+
+    /// Returns the ingester decommission timeout, as defined in the environment variable or in
+    /// the configuration, in that order (the environment variable overrides the configuration).
+    pub fn decommission_timeout(&self) -> Duration {
+        quickwit_common::get_duration_from_env(
+            "QW_INGEST_DECOMMISSION_TIMEOUT",
+            Duration::from(self.decommission_timeout.clone()),
+        )
     }
 
     pub fn grpc_compression_encoding(&self) -> Option<CompressionEncoding> {
@@ -551,34 +988,45 @@ impl IngestApiConfig {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        self.replication_factor()?;
+        self.warn_if_replication_factor_is_set();
         ensure!(
             self.max_queue_disk_usage > ByteSize::mib(256),
             "max_queue_disk_usage must be at least 256 MiB, got `{}`",
-            self.max_queue_disk_usage
+            self.max_queue_disk_usage.display().si()
         );
         ensure!(
             self.max_queue_disk_usage >= self.max_queue_memory_usage,
             "max_queue_disk_usage ({}) must be at least max_queue_memory_usage ({})",
-            self.max_queue_disk_usage,
-            self.max_queue_memory_usage
+            self.max_queue_disk_usage.display().si(),
+            self.max_queue_memory_usage.display().si()
         );
         info!(
             "ingestion shard throughput limit: {}",
-            self.shard_throughput_limit
+            self.shard_throughput_limit.display().si()
         );
         ensure!(
             self.shard_throughput_limit >= ByteSize::mib(1)
                 && self.shard_throughput_limit <= ByteSize::mib(20),
             "shard_throughput_limit ({}) must be within 1mb and 20mb",
-            self.shard_throughput_limit
+            self.shard_throughput_limit.display().si()
+        );
+        ensure!(
+            self.max_decompressed_body_size <= ByteSize::gib(4),
+            "max_decompressed_body_size ({}) must be at most 4GiB",
+            self.max_decompressed_body_size.display().iec()
+        );
+        ensure!(
+            self.max_decompressed_body_size >= self.max_body_size,
+            "max_decompressed_body_size ({}) must be at least max_body_size ({})",
+            self.max_decompressed_body_size.display().iec(),
+            self.max_body_size.display().iec()
         );
         // The newline delimited format is persisted as something a bit larger
         // (lines prefixed with their length)
-        let estimated_persist_size = ByteSize::b(3 * self.content_length_limit.as_u64() / 2);
+        let estimated_persist_size = ByteSize::b(3 * self.max_body_size.as_u64() / 2);
         ensure!(
             self.shard_burst_limit >= estimated_persist_size,
-            "shard_burst_limit ({}) must be at least 1.5*content_length_limit ({})",
+            "shard_burst_limit ({}) must be at least 1.5*max_body_size ({})",
             self.shard_burst_limit,
             estimated_persist_size,
         );
@@ -618,7 +1066,7 @@ pub struct JaegerConfig {
 
 impl JaegerConfig {
     pub fn lookback_period(&self) -> Duration {
-        Duration::from_secs(self.lookback_period_hours.get() * 3600)
+        Duration::from_hours(self.lookback_period_hours.get())
     }
 
     pub fn max_trace_duration(&self) -> Duration {
@@ -632,7 +1080,7 @@ impl JaegerConfig {
         }
         #[cfg(not(any(test, feature = "testsuite")))]
         {
-            quickwit_common::get_bool_from_env("QW_ENABLE_JAEGER_ENDPOINT", true)
+            quickwit_common::get_bool_from_env_cached!("QW_ENABLE_JAEGER_ENDPOINT", true)
         }
     }
 
@@ -663,19 +1111,29 @@ impl Default for JaegerConfig {
 #[derive(Clone, Debug, Serialize)]
 pub struct NodeConfig {
     pub cluster_id: String,
+    /// Additional cluster IDs accepted during a rolling cluster rename.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_cluster_ids: Vec<String>,
     pub node_id: NodeId,
-    pub availability_zone: Option<String>,
+    pub availability_zone: Option<AvailabilityZone>,
     pub enabled_services: HashSet<QuickwitService>,
     pub gossip_listen_addr: SocketAddr,
     pub grpc_listen_addr: SocketAddr,
     pub gossip_advertise_addr: SocketAddr,
     pub grpc_advertise_addr: SocketAddr,
     pub gossip_interval: Duration,
+    pub gossip_protocol_version: u8,
     pub peer_seeds: Vec<String>,
     pub data_dir_path: PathBuf,
     pub metastore_uri: Uri,
+    /// Optional PostgreSQL read replica URI. It is used as the connection URI by nodes running the
+    /// [`QuickwitService::MetastoreReadReplica`] role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metastore_read_replica_uri: Option<Uri>,
     pub default_index_root_uri: Uri,
     pub rest_config: RestConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_config: Option<HealthConfig>,
     pub grpc_config: GrpcConfig,
     pub storage_configs: StorageConfigs,
     pub metastore_configs: MetastoreConfigs,
@@ -683,6 +1141,11 @@ pub struct NodeConfig {
     pub searcher_config: SearcherConfig,
     pub ingest_api_config: IngestApiConfig,
     pub jaeger_config: JaegerConfig,
+    pub compactor_config: CompactorConfig,
+    #[serde(skip_serializing)]
+    pub enable_standalone_compactors: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs_clustering_config: Option<DocsClusteringConfig>,
 }
 
 impl NodeConfig {
@@ -692,8 +1155,22 @@ impl NodeConfig {
 
     /// Parses and validates a [`NodeConfig`] from a given URI and config content.
     pub async fn load(config_format: ConfigFormat, config_content: &[u8]) -> anyhow::Result<Self> {
+        Self::load_with_enabled_services(config_format, config_content, None).await
+    }
+
+    /// Parses and validates a [`NodeConfig`] after overriding its enabled services.
+    ///
+    /// The override takes precedence over both the config file and `QW_ENABLED_SERVICES` and is
+    /// applied before service-dependent validation.
+    pub async fn load_with_enabled_services(
+        config_format: ConfigFormat,
+        config_content: &[u8],
+        enabled_services: Option<&HashSet<QuickwitService>>,
+    ) -> anyhow::Result<Self> {
         let env_vars = env::vars().collect::<HashMap<_, _>>();
-        let config = load_node_config_with_env(config_format, config_content, &env_vars).await?;
+        let config =
+            load_node_config_with_env(config_format, config_content, &env_vars, enabled_services)
+                .await?;
         if !config.data_dir_path.try_exists()? {
             bail!(
                 "data dir `{}` does not exist",
@@ -732,6 +1209,9 @@ impl NodeConfig {
     pub fn redact(&mut self) {
         self.metastore_configs.redact();
         self.metastore_uri.redact();
+        if let Some(metastore_read_replica_uri) = &mut self.metastore_read_replica_uri {
+            metastore_read_replica_uri.redact();
+        }
         self.storage_configs.redact();
     }
 
@@ -747,6 +1227,14 @@ impl NodeConfig {
     pub fn for_test_from_ports(rest_listen_port: u16, grpc_listen_port: u16) -> Self {
         serialize::node_config_for_tests_from_ports(rest_listen_port, grpc_listen_port)
     }
+
+    /// Test config with `enable_standalone_compactors = true`.
+    #[cfg(any(test, feature = "testsuite"))]
+    pub fn for_test_with_standalone_compactors() -> Self {
+        let mut node_config = Self::for_test();
+        node_config.enable_standalone_compactors = true;
+        node_config
+    }
 }
 
 #[cfg(test)]
@@ -755,6 +1243,383 @@ mod tests {
 
     use super::*;
     use crate::IndexerConfig;
+
+    #[test]
+    fn test_cache_defaults_and_capacity_aliases() {
+        let defaults = SearcherConfig::default();
+        assert_eq!(
+            defaults.resolved_storage_cache().unwrap().unwrap(),
+            StorageCacheConfig {
+                directory: None,
+                disk_capacity: ByteSize::b(0),
+                memory_capacity: ByteSize::mb(1500),
+            }
+        );
+        for yaml in [
+            "{}",
+            "storage_cache: null",
+            "fast_field_cache: {}\nsplit_footer_cache: {virtual_caches: []}",
+            "partial_request_cache_capacity: 64M\npredicate_cache_capacity: 256M",
+            "partial_request_cache: {memory_capacity: 64M}\npredicate_cache: {capacity: 256M, \
+             virtual_caches: []}",
+        ] {
+            let config: SearcherConfig = serde_yaml::from_str(yaml).unwrap();
+            config.validate().unwrap();
+            assert_eq!(
+                config.resolved_storage_cache().unwrap(),
+                defaults.resolved_storage_cache().unwrap()
+            );
+            assert_eq!(
+                config.partial_request_cache.memory_capacity(),
+                ByteSize::mb(64)
+            );
+            assert_eq!(config.predicate_cache.memory_capacity(), ByteSize::mb(256));
+            for cache in [&config.partial_request_cache, &config.predicate_cache] {
+                assert!(
+                    cache
+                        .storage_cache(config.storage_cache_directory.as_deref())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        for (yaml, memory_capacity) in [
+            ("fast_field_cache_capacity: 32M", ByteSize::mb(532)),
+            ("fast_field_cache: {capacity: 32M}", ByteSize::mb(532)),
+            ("split_footer_cache_capacity: 32M", ByteSize::mb(1032)),
+            (
+                "split_footer_cache: {memory_capacity: 32M}",
+                ByteSize::mb(1032),
+            ),
+            ("fast_field_cache: 0", ByteSize::mb(500)),
+            ("split_footer_cache: 0", ByteSize::gb(1)),
+            (
+                "fast_field_cache: 32M\nsplit_footer_cache: 64M",
+                ByteSize::mb(96),
+            ),
+            (
+                "fast_field_cache: 18446744073709551615\nsplit_footer_cache: 0",
+                ByteSize::b(u64::MAX),
+            ),
+        ] {
+            let config: SearcherConfig = serde_yaml::from_str(yaml).unwrap();
+            config.validate().unwrap();
+            assert_eq!(
+                config
+                    .resolved_storage_cache()
+                    .unwrap()
+                    .unwrap()
+                    .memory_capacity,
+                memory_capacity,
+                "{yaml}"
+            );
+        }
+        for yaml in [
+            "partial_request_cache_capacity: 0\npredicate_cache: {memory_capacity: \
+             0}\nfast_field_cache_capacity: 0\nsplit_footer_cache_capacity: 0",
+            "storage_cache: {memory_capacity: 0, disk_capacity: 0}\npartial_request_cache: \
+             {memory_capacity: 0, disk_capacity: 0}\npredicate_cache: {memory_capacity: 0, \
+             disk_capacity: 0}",
+        ] {
+            let config: SearcherConfig = serde_yaml::from_str(yaml).unwrap();
+            config.validate().unwrap();
+            for cache in [&config.partial_request_cache, &config.predicate_cache] {
+                assert_eq!(cache.memory_capacity(), ByteSize::b(0));
+                assert!(cache.storage_cache(None).unwrap().is_none());
+            }
+            assert!(config.resolved_storage_cache().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_storage_caches_share_directory() {
+        let config: SearcherConfig = serde_yaml::from_str(
+            "storage_cache_directory: /tmp/feuer\nstorage_cache: {disk_capacity: 300GiB, \
+             memory_capacity: 1GiB}\npartial_request_cache: {disk_capacity: \
+             20GiB}\npredicate_cache: {disk_capacity: 0}",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let directory = config.storage_cache_directory.as_deref();
+        for cache in [
+            config.resolved_storage_cache().unwrap(),
+            config
+                .partial_request_cache
+                .storage_cache(directory)
+                .unwrap(),
+            config.predicate_cache.storage_cache(directory).unwrap(),
+        ] {
+            assert_eq!(cache.unwrap().directory().unwrap(), Path::new("/tmp/feuer"));
+        }
+        // Resolution leaves the user-specified configuration unchanged.
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized["storage_cache"].get("path").is_none());
+        assert_eq!(
+            serialized["storage_cache"]["disk_capacity"],
+            ByteSize::gib(300).as_u64()
+        );
+        assert_eq!(serialized["storage_cache_directory"], "/tmp/feuer");
+        assert!(serialized.get("fast_field_cache").is_none());
+        let roundtrip: SearcherConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.storage_cache, config.storage_cache);
+        assert_eq!(
+            roundtrip.storage_cache_directory,
+            config.storage_cache_directory
+        );
+
+        // Resolved directories are runtime state and never become per-cache settings.
+        let resolved = config.resolved_storage_cache().unwrap().unwrap();
+        let serialized = serde_json::to_value(resolved).unwrap();
+        assert!(serialized.get("directory").is_none());
+        assert!(serialized.get("path").is_none());
+    }
+
+    #[test]
+    fn test_cache_rejects_per_cache_directories() {
+        for name in [
+            "storage_cache",
+            "partial_request_cache",
+            "predicate_cache",
+            "fast_field_cache",
+            "split_footer_cache",
+        ] {
+            for field in ["path", "directory"] {
+                let yaml = format!(
+                    "storage_cache_directory: /tmp/cache\n{name}: {{{field}: /tmp/other, \
+                     disk_capacity: 1G, memory_capacity: 1M}}"
+                );
+                assert!(
+                    serde_yaml::from_str::<SearcherConfig>(&yaml).is_err(),
+                    "{yaml}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_storage_cache_overrides_legacy_budgets() {
+        for legacy in [
+            "fast_field_cache: 0\nsplit_footer_cache: 0",
+            // Overridden budgets are validated but never summed.
+            "fast_field_cache: 18446744073709551615\nsplit_footer_cache: 1",
+        ] {
+            for settings in [
+                "disk_capacity: 0, memory_capacity: 128M",
+                "disk_capacity: 1G, memory_capacity: 128M",
+            ] {
+                let config: SearcherConfig = serde_yaml::from_str(&format!(
+                    "{legacy}\nstorage_cache_directory: /tmp/cache\nstorage_cache: {{{settings}}}"
+                ))
+                .unwrap();
+                config.validate().unwrap();
+                let resolved = config.resolved_storage_cache().unwrap().unwrap();
+                let explicit = config.storage_cache.unwrap();
+                assert_eq!(resolved.memory_capacity, explicit.memory_capacity);
+                assert_eq!(resolved.disk_capacity, explicit.disk_capacity);
+                assert_eq!(resolved.directory().unwrap(), Path::new("/tmp/cache"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_storage_cache_memory_only() {
+        let config: SearcherConfig = serde_yaml::from_str(
+            "storage_cache: {disk_capacity: 0, memory_capacity: 32M}\npartial_request_cache: \
+             {disk_capacity: 0, memory_capacity: 32M}\npredicate_cache: {disk_capacity: 0, \
+             memory_capacity: 32M}",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        for cache in [
+            config.resolved_storage_cache().unwrap(),
+            config.partial_request_cache.storage_cache(None).unwrap(),
+            config.predicate_cache.storage_cache(None).unwrap(),
+        ] {
+            let cache = cache.unwrap();
+            assert!(cache.directory.is_none());
+            assert_eq!(cache.disk_capacity, ByteSize::b(0));
+            assert_eq!(cache.memory_capacity, ByteSize::mb(32));
+        }
+    }
+
+    #[test]
+    fn test_cache_capacities_round_trip_exactly() {
+        let cache: CacheConfig =
+            serde_yaml::from_str("{capacity: 64000001, disk_capacity: 1000000001}").unwrap();
+        let serialized = serde_json::to_value(&cache).unwrap();
+        assert_eq!(serialized["memory_capacity"], 64000001u64);
+        assert_eq!(serialized["disk_capacity"], 1000000001u64);
+        assert!(serialized.get("capacity").is_none());
+        assert_eq!(
+            serde_json::from_value::<CacheConfig>(serialized).unwrap(),
+            cache
+        );
+        assert!(
+            serde_yaml::from_str::<CacheConfig>("{capacity: 64MiB, memory_capacity: 128MiB}")
+                .is_err()
+        );
+
+        let config: SearcherConfig = serde_yaml::from_str(
+            "fast_field_cache_capacity: 32M\nsplit_footer_cache_capacity: 64M",
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            serialized["fast_field_cache"]["memory_capacity"],
+            32_000_000u64
+        );
+        assert_eq!(
+            serialized["split_footer_cache"]["memory_capacity"],
+            64_000_000u64
+        );
+        let round_trip: SearcherConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            round_trip.legacy_fast_field_cache,
+            config.legacy_fast_field_cache
+        );
+        assert_eq!(
+            round_trip.legacy_split_footer_cache,
+            config.legacy_split_footer_cache
+        );
+    }
+
+    #[test]
+    fn test_cache_rejects_invalid_settings() {
+        for (yaml, message) in [
+            (
+                "storage_cache_directory: ''",
+                "storage_cache_directory must not be empty",
+            ),
+            (
+                "storage_cache: {disk_capacity: 1G, memory_capacity: 1M}",
+                "storage_cache_directory must be set when disk_capacity is greater than zero",
+            ),
+            (
+                "predicate_cache: {disk_capacity: 1G}",
+                "storage_cache_directory must be set when disk_capacity is greater than zero",
+            ),
+            (
+                "fast_field_cache: 18446744073709551615\nsplit_footer_cache: 1",
+                "capacities overflow",
+            ),
+        ] {
+            let config: SearcherConfig = serde_yaml::from_str(yaml).unwrap();
+            let error = format!("{:#}", config.validate().unwrap_err());
+            assert!(error.contains(message), "{yaml}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_searcher_caches_ignore_policy_and_virtual_caches() {
+        for name in [
+            "fast_field_cache",
+            "split_footer_cache",
+            "fast_field_cache_capacity",
+            "split_footer_cache_capacity",
+            "partial_request_cache",
+            "partial_request_cache_capacity",
+            "predicate_cache",
+            "predicate_cache_capacity",
+        ] {
+            for policy in ["lru", "s3-fifo", "tiny-lfu"] {
+                for capacity in ["0", "32M"] {
+                    for extra in [
+                        "",
+                        "storage_cache: {disk_capacity: 0, memory_capacity: 128M}",
+                        "storage_cache_directory: /tmp/cache",
+                    ] {
+                        let disk = if extra.starts_with("storage_cache_directory")
+                            && (name.starts_with("partial_request")
+                                || name.starts_with("predicate"))
+                            && capacity != "0"
+                        {
+                            ", disk_capacity: 1G"
+                        } else {
+                            ""
+                        };
+                        let baseline: SearcherConfig = serde_yaml::from_str(&format!(
+                            "{name}: {{capacity: {capacity}{disk}}}\n{extra}"
+                        ))
+                        .unwrap();
+                        let config: SearcherConfig = serde_yaml::from_str(&format!(
+                            "{name}: {{capacity: {capacity}{disk}, policy: {policy}, \
+                             virtual_caches: [{{capacity: 2G, policy: tiny-lfu}}]}}\n{extra}"
+                        ))
+                        .unwrap();
+                        config.validate().unwrap();
+                        assert_eq!(
+                            config.resolved_storage_cache().unwrap(),
+                            baseline.resolved_storage_cache().unwrap()
+                        );
+                        for (cache, expected) in [
+                            (
+                                &config.partial_request_cache,
+                                &baseline.partial_request_cache,
+                            ),
+                            (&config.predicate_cache, &baseline.predicate_cache),
+                        ] {
+                            assert_eq!(cache.memory_capacity(), expected.memory_capacity());
+                            assert_eq!(
+                                cache
+                                    .storage_cache(config.storage_cache_directory.as_deref())
+                                    .unwrap(),
+                                expected
+                                    .storage_cache(baseline.storage_cache_directory.as_deref())
+                                    .unwrap()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_legacy_cache_settings_are_validated_even_when_overridden() {
+        for name in [
+            "fast_field_cache",
+            "split_footer_cache",
+            "fast_field_cache_capacity",
+            "split_footer_cache_capacity",
+        ] {
+            for (settings, message) in [
+                ("disk_capacity: 0", "disk_capacity is not supported"),
+                ("disk_capacity: 1G", "disk_capacity is not supported"),
+            ] {
+                for explicit in [
+                    "",
+                    "storage_cache: {disk_capacity: 0, memory_capacity: 128M}",
+                ] {
+                    let error = serde_yaml::from_str::<SearcherConfig>(&format!(
+                        "{name}: {{capacity: 0, {settings}}}\n{explicit}"
+                    ))
+                    .unwrap_err()
+                    .to_string();
+                    assert!(error.contains(message), "{name}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_node_config_redact_metastore_uris() {
+        let mut config = NodeConfig::for_test();
+        config.metastore_uri = Uri::for_test("postgresql://username:password@host:5432/db");
+        config.metastore_read_replica_uri = Some(Uri::for_test(
+            "postgresql://replica-user:replica-password@replica-host:5432/db",
+        ));
+
+        config.redact();
+
+        assert_eq!(
+            config.metastore_uri,
+            "postgresql://username:***redacted***@host:5432/db"
+        );
+        assert_eq!(
+            config.metastore_read_replica_uri.unwrap(),
+            "postgresql://replica-user:***redacted***@replica-host:5432/db"
+        );
+    }
 
     #[test]
     fn test_indexer_config_serialization() {
@@ -783,23 +1648,6 @@ mod tests {
         }
         {
             let indexer_config: IndexerConfig =
-                serde_yaml::from_str(r#"merge_concurrency: 5"#).unwrap();
-            assert_eq!(
-                indexer_config.merge_concurrency,
-                NonZeroUsize::new(5).unwrap()
-            );
-            let indexer_config_json = serde_json::to_value(&indexer_config).unwrap();
-            assert_eq!(
-                indexer_config_json
-                    .get("merge_concurrency")
-                    .unwrap()
-                    .as_u64()
-                    .unwrap(),
-                5
-            );
-        }
-        {
-            let indexer_config: IndexerConfig =
                 serde_yaml::from_str(r#"cpu_capacity: 1500m"#).unwrap();
             assert_eq!(
                 indexer_config.cpu_capacity,
@@ -815,6 +1663,122 @@ mod tests {
                 "1500m"
             );
         }
+    }
+
+    #[test]
+    fn test_searcher_config_warmup_single_split_max_allocation_default() {
+        let searcher_config = SearcherConfig {
+            warmup_memory_budget: ByteSize::gb(8),
+            ..Default::default()
+        };
+        assert_eq!(searcher_config.warmup_single_split_max_allocation, None);
+        assert_eq!(
+            searcher_config.effective_warmup_single_split_max_allocation(),
+            ByteSize::gb(2)
+        );
+        searcher_config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_searcher_config_warmup_single_split_max_allocation_default_large_budget() {
+        // A quarter of the budget (25GB) is above the 4GB cap.
+        let searcher_config = SearcherConfig {
+            warmup_memory_budget: ByteSize::gb(100),
+            ..Default::default()
+        };
+        assert_eq!(
+            searcher_config.effective_warmup_single_split_max_allocation(),
+            ByteSize::gb(4)
+        );
+        searcher_config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_searcher_config_warmup_single_split_max_allocation_default_small_budget() {
+        // A quarter of the budget (250MB) is below the initial allocation (300MB): the default
+        // max is the initial allocation, so the initial allocation is never capped.
+        let searcher_config = SearcherConfig {
+            warmup_memory_budget: ByteSize::gb(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            searcher_config.warmup_single_split_initial_allocation,
+            ByteSize::mb(300)
+        );
+        assert_eq!(
+            searcher_config.effective_warmup_single_split_max_allocation(),
+            ByteSize::mb(300)
+        );
+        searcher_config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_searcher_config_warmup_single_split_max_allocation_explicit() {
+        let searcher_config: SearcherConfig = serde_json::from_str(
+            r#"{"warmup_memory_budget": "8GB", "warmup_single_split_max_allocation": "1GB"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            searcher_config.warmup_single_split_max_allocation,
+            Some(ByteSize::gb(1))
+        );
+        assert_eq!(
+            searcher_config.effective_warmup_single_split_max_allocation(),
+            ByteSize::gb(1)
+        );
+        searcher_config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_searcher_config_warmup_single_split_max_allocation_validation() {
+        let above_budget_config = SearcherConfig {
+            warmup_memory_budget: ByteSize::gb(8),
+            warmup_single_split_max_allocation: Some(ByteSize::gb(9)),
+            ..Default::default()
+        };
+        assert_eq!(
+            above_budget_config.validate().unwrap_err().to_string(),
+            format!(
+                "warmup_single_split_max_allocation ({}) must be lower or equal to \
+                 warmup_memory_budget ({})",
+                ByteSize::gb(9),
+                ByteSize::gb(8)
+            )
+        );
+
+        // Checked even without a split cache.
+        let initial_above_budget_config = SearcherConfig {
+            warmup_memory_budget: ByteSize::mb(100),
+            ..Default::default()
+        };
+        assert!(initial_above_budget_config.split_cache.is_none());
+        assert_eq!(
+            initial_above_budget_config
+                .validate()
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "warmup_single_split_initial_allocation ({}) must be lower or equal to \
+                 warmup_memory_budget ({})",
+                ByteSize::mb(300),
+                ByteSize::mb(100)
+            )
+        );
+
+        let max_below_initial_config = SearcherConfig {
+            warmup_memory_budget: ByteSize::gb(8),
+            warmup_single_split_max_allocation: Some(ByteSize::mb(200)),
+            ..Default::default()
+        };
+        assert_eq!(
+            max_below_initial_config.validate().unwrap_err().to_string(),
+            format!(
+                "warmup_single_split_initial_allocation ({}) must be lower or equal to \
+                 warmup_single_split_max_allocation ({})",
+                ByteSize::mb(300),
+                ByteSize::mb(200)
+            )
+        );
     }
 
     #[test]
@@ -871,42 +1835,126 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_ingest_api_max_body_size_default_and_alias() {
+        let default_config = IngestApiConfig::default();
+        assert_eq!(default_config.max_body_size, ByteSize::mib(10));
+
+        // Former name, kept as an alias.
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                content_length_limit: 20M
+            "#,
+        )
+        .unwrap();
+        assert_eq!(ingest_api_config.max_body_size, ByteSize::mb(20));
+        assert!(ingest_api_config.validate().is_ok());
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                max_body_size: 20M
+            "#,
+        )
+        .unwrap();
+        assert_eq!(ingest_api_config.max_body_size, ByteSize::mb(20));
+    }
+
+    #[test]
+    fn test_ingest_api_max_decompressed_body_size() {
+        let default_config = IngestApiConfig::default();
+        assert_eq!(
+            default_config.max_decompressed_body_size,
+            ByteSize::mib(256)
+        );
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                max_body_size: 10MiB
+                max_decompressed_body_size: 1MiB
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ingest_api_config.validate().unwrap_err().to_string(),
+            "max_decompressed_body_size (1.0 MiB) must be at least max_body_size (10.0 MiB)"
+        );
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                max_decompressed_body_size: 5GiB
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ingest_api_config.validate().unwrap_err().to_string(),
+            "max_decompressed_body_size (5.0 GiB) must be at most 4GiB"
+        );
+    }
+
+    #[test]
+    fn test_ingest_api_config_decommission_timeout() {
+        let default_config = IngestApiConfig::default();
+        assert_eq!(
+            default_config.decommission_timeout(),
+            Duration::from_mins(5)
+        );
+
+        let yaml_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                decommission_timeout: 2m
+            "#,
+        )
+        .unwrap();
+        assert_eq!(yaml_config.decommission_timeout(), Duration::from_mins(2));
+    }
+
+    #[test]
+    fn test_compactor_config_decommission_timeout() {
+        let default_config = CompactorConfig::default();
+        assert_eq!(
+            default_config.decommission_timeout(),
+            Duration::from_mins(5)
+        );
+
+        let yaml_config: CompactorConfig = serde_yaml::from_str(
+            r#"
+                decommission_timeout: 2m
+            "#,
+        )
+        .unwrap();
+        assert_eq!(yaml_config.decommission_timeout(), Duration::from_mins(2));
+    }
+
     #[track_caller]
     fn test_keepalive_config_serialization_aux(
         keep_alive_json: serde_json::Value,
-        expected: quickwit_common::tower::KeepAliveConfig,
+        expected_interval: Duration,
+        expected_timeout: Duration,
     ) {
-        let keep_alive_config: KeepAliveConfig =
-            serde_json::from_value(keep_alive_json.clone()).unwrap();
-        let keep_alive_deser: quickwit_common::tower::KeepAliveConfig =
-            keep_alive_config.clone().into();
-        assert_eq!(&keep_alive_deser, &expected);
-        let keep_alive_config_deser_ser = serde_json::to_value(keep_alive_config).unwrap();
-        let keep_alive_config_deser_ser_deser: KeepAliveConfig =
-            serde_json::from_value(keep_alive_config_deser_ser).unwrap();
-        let keep_alive_config_deser_ser_deser: quickwit_common::tower::KeepAliveConfig =
-            keep_alive_config_deser_ser_deser.into();
-        assert_eq!(&keep_alive_config_deser_ser_deser, &expected);
+        let keep_alive_config: KeepAliveConfig = serde_json::from_value(keep_alive_json).unwrap();
+        assert_eq!(*keep_alive_config.interval, expected_interval);
+        assert_eq!(*keep_alive_config.timeout, expected_timeout);
+        // The config round-trips through serde unchanged.
+        let reserialized = serde_json::to_value(&keep_alive_config).unwrap();
+        let roundtripped: KeepAliveConfig = serde_json::from_value(reserialized).unwrap();
+        assert_eq!(*roundtripped.interval, expected_interval);
+        assert_eq!(*roundtripped.timeout, expected_timeout);
     }
 
     #[test]
     fn test_keepalive_config_serialization() {
         test_keepalive_config_serialization_aux(
             serde_json::json!({}),
-            quickwit_common::tower::KeepAliveConfig {
-                interval: Duration::from_secs(10),
-                timeout: Duration::from_secs(5),
-            },
+            Duration::from_secs(10),
+            Duration::from_secs(5),
         );
         test_keepalive_config_serialization_aux(
             serde_json::json!({
                 "interval": "3s",
                 "timeout": "1s",
             }),
-            quickwit_common::tower::KeepAliveConfig {
-                interval: Duration::from_secs(3),
-                timeout: Duration::from_secs(1),
-            },
+            Duration::from_secs(3),
+            Duration::from_secs(1),
         );
     }
 
@@ -931,15 +1979,65 @@ mod tests {
     fn test_grpc_config_validate() {
         let grpc_config = GrpcConfig {
             max_message_size: ByteSize::mb(1),
-            tls: None,
-            keep_alive: None,
+            ..Default::default()
         };
         assert!(grpc_config.validate().is_ok());
 
         let grpc_config = GrpcConfig {
             max_message_size: ByteSize::kb(1),
-            tls: None,
-            keep_alive: None,
+            ..Default::default()
+        };
+        assert!(grpc_config.validate().is_err());
+    }
+
+    #[test]
+    fn test_grpc_config_validate_rejects_connection_age_grace_without_age() {
+        let grpc_config = GrpcConfig {
+            max_connection_age_grace: Some(HumanDuration::try_from("10s".to_string()).unwrap()),
+            ..Default::default()
+        };
+        let error = grpc_config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("requires `grpc.max_connection_age`"),
+            "unexpected error: {error}"
+        );
+
+        let grpc_config = GrpcConfig {
+            max_connection_age: Some(HumanDuration::try_from("1h".to_string()).unwrap()),
+            max_connection_age_grace: Some(HumanDuration::try_from("10s".to_string()).unwrap()),
+            ..Default::default()
+        };
+        assert!(grpc_config.validate().is_ok());
+    }
+
+    fn tls_config(poll_interval: &str) -> TlsConfig {
+        TlsConfig {
+            cert_path: "/path/to/server.crt".to_string(),
+            key_path: "/path/to/server.key".to_string(),
+            ca_path: String::new(),
+            expected_name: None,
+            verify_client_cert: false,
+            cert_poll_interval: HumanDuration::try_from(poll_interval.to_string()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn test_tls_config_validate() {
+        assert!(tls_config("5m").validate().is_ok());
+
+        let error = tls_config("0s").validate().unwrap_err().to_string();
+        assert!(
+            error.contains("must be greater than zero"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_grpc_config_validate_rejects_zero_tls_poll_interval() {
+        let grpc_config = GrpcConfig {
+            max_message_size: ByteSize::mib(20),
+            tls_config: Some(tls_config("0s")),
+            ..Default::default()
         };
         assert!(grpc_config.validate().is_err());
     }

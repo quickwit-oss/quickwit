@@ -14,12 +14,12 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU8;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use time::error::{Format, TryFromParsed};
 use time::format_description::modifier::{
-    Day, Hour, Minute, Month as MonthModifier, Padding, Second, Subsecond, SubsecondDigits,
-    WeekNumber, WeekNumberRepr, Weekday, WeekdayRepr, Year, YearRepr,
+    CalendarYearFullExtendedRange, Day, Hour24, IsoYearFullExtendedRange, Minute, MonthNumerical,
+    Padding, Second, Subsecond, SubsecondDigits, WeekNumberIso, WeekdayMonday,
 };
 use time::format_description::{Component, OwnedFormatItem};
 use time::parsing::Parsed;
@@ -32,8 +32,9 @@ const JAVA_DATE_FORMAT_TOKENS: &[&str] = &[
     "yyyy",
     "xxxx",
     "SSSSSSSSS", // For nanoseconds
-    "SSSSSSS",   // For microseconds
-    "SSSSSS",    // For fractional seconds up to six digits
+    "SSSSSSSS",
+    "SSSSSSS", // For microseconds
+    "SSSSSS",  // For fractional seconds up to six digits
     "SSSSS",
     "SSSS",
     "SSS",
@@ -63,10 +64,8 @@ const JAVA_DATE_FORMAT_TOKENS: &[&str] = &[
     "e",
 ];
 
-fn literal(s: &[u8]) -> OwnedFormatItem {
-    // builds a boxed slice from a slice
-    let boxed_slice: Box<[u8]> = s.to_vec().into_boxed_slice();
-    OwnedFormatItem::Literal(boxed_slice)
+fn literal(s: &str) -> OwnedFormatItem {
+    OwnedFormatItem::StringLiteral(Box::from(s))
 }
 
 #[inline]
@@ -80,12 +79,12 @@ fn get_padding(ptn: &str) -> Padding {
 
 fn build_zone_offset(_: &str) -> Option<OwnedFormatItem> {
     // 'Z' literal to represent UTC offset
-    let z_literal = OwnedFormatItem::Literal(Box::from(b"Z".as_ref()));
+    let z_literal = OwnedFormatItem::StringLiteral(Box::from("Z"));
 
     // Offset in '+/-HH:MM' format
     let offset_with_delimiter_items: Box<[OwnedFormatItem]> = vec![
         OwnedFormatItem::Component(Component::OffsetHour(Default::default())),
-        OwnedFormatItem::Literal(Box::from(b":".as_ref())),
+        OwnedFormatItem::StringLiteral(Box::from(":")),
         OwnedFormatItem::Component(Component::OffsetMinute(Default::default())),
     ]
     .into_boxed_slice();
@@ -104,64 +103,62 @@ fn build_zone_offset(_: &str) -> Option<OwnedFormatItem> {
     ))
 }
 
-// There is a `YearRepr::LastTwo` representation in the time crate, but the parser is unreliable, so
-// we only support `YearRepr::Full` for now. See also https://github.com/time-rs/time/issues/649.
+// The time crate offers other year representations (e.g. last-two-digits), but their parser is
+// unreliable, so we only support the full calendar year for now. See also
+// https://github.com/time-rs/time/issues/649.
 const fn year_item() -> Option<OwnedFormatItem> {
-    let mut year_component = Year::default();
-    year_component.repr = YearRepr::Full;
-    Some(OwnedFormatItem::Component(Component::Year(year_component)))
+    Some(OwnedFormatItem::Component(
+        Component::CalendarYearFullExtendedRange(CalendarYearFullExtendedRange::default()),
+    ))
+}
+
+const fn week_based_year_item() -> Option<OwnedFormatItem> {
+    Some(OwnedFormatItem::Component(
+        Component::IsoYearFullExtendedRange(IsoYearFullExtendedRange::default()),
+    ))
 }
 
 fn build_month_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let mut month: MonthModifier = Default::default();
-    month.padding = get_padding(ptn);
-    Some(OwnedFormatItem::Component(Component::Month(month)))
+    let month = MonthNumerical::default().with_padding(get_padding(ptn));
+    Some(OwnedFormatItem::Component(Component::MonthNumerical(month)))
 }
 
 fn build_day_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let mut day = Day::default();
-    day.padding = get_padding(ptn);
+    let day = Day::default().with_padding(get_padding(ptn));
     Some(OwnedFormatItem::Component(Component::Day(day)))
 }
 
 fn build_day_of_week_item(_: &str) -> Option<OwnedFormatItem> {
-    let mut weekday = Weekday::default();
-    weekday.repr = WeekdayRepr::Monday;
-    weekday.one_indexed = false;
-    Some(OwnedFormatItem::Component(Component::Weekday(weekday)))
+    let weekday = WeekdayMonday::default().with_one_indexed(true);
+    Some(OwnedFormatItem::Component(Component::WeekdayMonday(
+        weekday,
+    )))
 }
 
 fn build_week_of_year_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let mut week_number = WeekNumber::default();
-    week_number.repr = WeekNumberRepr::Monday;
-    week_number.padding = get_padding(ptn);
-    Some(OwnedFormatItem::Component(Component::WeekNumber(
+    let week_number = WeekNumberIso::default().with_padding(get_padding(ptn));
+    Some(OwnedFormatItem::Component(Component::WeekNumberIso(
         week_number,
     )))
 }
 
 fn build_hour_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let mut hour = Hour::default();
-    hour.padding = get_padding(ptn);
-    hour.is_12_hour_clock = false;
-    Some(OwnedFormatItem::Component(Component::Hour(hour)))
+    let hour = Hour24::default().with_padding(get_padding(ptn));
+    Some(OwnedFormatItem::Component(Component::Hour24(hour)))
 }
 
 fn build_minute_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let mut minute: Minute = Default::default();
-    minute.padding = get_padding(ptn);
+    let minute = Minute::default().with_padding(get_padding(ptn));
     Some(OwnedFormatItem::Component(Component::Minute(minute)))
 }
 
 fn build_second_item(ptn: &str) -> Option<OwnedFormatItem> {
-    let mut second: Second = Default::default();
-    second.padding = get_padding(ptn);
+    let second = Second::default().with_padding(get_padding(ptn));
     Some(OwnedFormatItem::Component(Component::Second(second)))
 }
 
 fn build_fraction_of_second_item(_ptn: &str) -> Option<OwnedFormatItem> {
-    let mut subsecond: Subsecond = Default::default();
-    subsecond.digits = SubsecondDigits::OneOrMore;
+    let subsecond = Subsecond::default().with_digits(SubsecondDigits::OneOrMore);
     Some(OwnedFormatItem::Component(Component::Subsecond(subsecond)))
 }
 
@@ -195,14 +192,15 @@ fn parse_java_datetime_format_items_recursive(
                         chars.next();
                     }
                 }
-                items.push(literal(literal_str.as_bytes()));
+                items.push(OwnedFormatItem::StringLiteral(literal_str.into_boxed_str()));
             }
             _ => {
                 if let Some(format_item) = match_java_date_format_token(chars)? {
                     items.push(format_item);
                 } else {
                     // Treat as a literal character
-                    items.push(literal(c.to_string().as_bytes()));
+                    let mut char_buffer = [0u8; 4];
+                    items.push(literal(c.encode_utf8(&mut char_buffer)));
                     chars.next();
                 }
             }
@@ -210,6 +208,18 @@ fn parse_java_datetime_format_items_recursive(
     }
 
     Ok(items)
+}
+
+// Returns `true` if the upcoming characters in `chars` match `prefix`, without consuming any of
+// them.
+fn chars_start_with(chars: &std::iter::Peekable<std::str::Chars>, prefix: &str) -> bool {
+    let mut lookahead = chars.clone();
+    for expected_char in prefix.chars() {
+        if lookahead.next() != Some(expected_char) {
+            return false;
+        }
+    }
+    true
 }
 
 // Elasticsearch/OpenSearch uses a set of preconfigured formats, more information could be found
@@ -221,25 +231,23 @@ fn match_java_date_format_token(
         return Ok(None);
     }
 
-    let remaining: String = chars.clone().collect();
-
     // Try to match the longest possible token
     for token in JAVA_DATE_FORMAT_TOKENS {
-        if remaining.starts_with(token) {
+        if chars_start_with(chars, token) {
             for _ in 0..token.len() {
                 chars.next();
             }
 
             let format_item = match *token {
-                "yyyy" | "xxxx" => year_item(),
+                "yyyy" => year_item(),
+                "xxxx" => week_based_year_item(),
                 "MM" | "M" => build_month_item(token),
                 "dd" | "d" => build_day_item(token),
                 "HH" | "H" => build_hour_item(token),
                 "mm" | "m" => build_minute_item(token),
                 "ss" | "s" => build_second_item(token),
-                "SSSSSSSSS" | "SSSSSSS" | "SSSSSS" | "SSSSS" | "SSSS" | "SSS" | "SS" | "S" => {
-                    build_fraction_of_second_item(token)
-                }
+                "SSSSSSSSS" | "SSSSSSSS" | "SSSSSSS" | "SSSSSS" | "SSSSS" | "SSSS" | "SSS"
+                | "SS" | "S" => build_fraction_of_second_item(token),
                 "Z" => build_zone_offset(token),
                 "ww" | "w[w]" | "w" => build_week_of_year_item(token),
                 "e" => build_day_of_week_item(token),
@@ -257,41 +265,40 @@ fn match_java_date_format_token(
 // If the java_datetime_format is not an alias, it is expected to be a
 // java date time format and should be returned as is.
 fn resolve_java_datetime_format_alias(java_datetime_format: &str) -> &str {
-    static JAVA_DATE_FORMAT_ALIASES: OnceLock<HashMap<&'static str, &'static str>> =
-        OnceLock::new();
-    let java_datetime_format_map = JAVA_DATE_FORMAT_ALIASES.get_or_init(|| {
-        let mut m = HashMap::new();
-        m.insert(
-            "date_optional_time",
-            "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS][Z]]]]]]",
-        );
-        m.insert(
-            "strict_date_optional_time",
-            "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS][Z]]]]]]",
-        );
-        m.insert(
-            "strict_date_optional_time_nanos",
-            "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSSSSS][Z]]]]]]",
-        );
-        m.insert("basic_date", "yyyyMMdd");
+    static JAVA_DATE_FORMAT_ALIASES: LazyLock<HashMap<&'static str, &'static str>> =
+        LazyLock::new(|| {
+            let mut m = HashMap::new();
+            m.insert(
+                "date_optional_time",
+                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS][Z]]]]]]",
+            );
+            m.insert(
+                "strict_date_optional_time",
+                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS][Z]]]]]]",
+            );
+            m.insert(
+                "strict_date_optional_time_nanos",
+                "yyyy[-MM[-dd['T'HH[:mm[:ss[.SSSSSS][Z]]]]]]",
+            );
+            m.insert("basic_date", "yyyyMMdd");
 
-        m.insert("strict_basic_week_date", "xxxx'W'wwe");
-        m.insert("basic_week_date", "xxxx'W'wwe");
+            m.insert("strict_basic_week_date", "xxxx'W'wwe");
+            m.insert("basic_week_date", "xxxx'W'wwe");
 
-        m.insert("strict_basic_week_date_time", "xxxx'W'wwe'T'HHmmss.SSSZ");
-        m.insert("basic_week_date_time", "xxxx'W'wwe'T'HHmmss.SSSZ");
+            m.insert("strict_basic_week_date_time", "xxxx'W'wwe'T'HHmmss.SSSZ");
+            m.insert("basic_week_date_time", "xxxx'W'wwe'T'HHmmss.SSSZ");
 
-        m.insert(
-            "strict_basic_week_date_time_no_millis",
-            "xxxx'W'wwe'T'HHmmssZ",
-        );
-        m.insert("basic_week_date_time_no_millis", "xxxx'W'wwe'T'HHmmssZ");
+            m.insert(
+                "strict_basic_week_date_time_no_millis",
+                "xxxx'W'wwe'T'HHmmssZ",
+            );
+            m.insert("basic_week_date_time_no_millis", "xxxx'W'wwe'T'HHmmssZ");
 
-        m.insert("strict_week_date", "xxxx-'W'ww-e");
-        m.insert("week_date", "xxxx-'W'w[w]-e");
-        m
-    });
-    java_datetime_format_map
+            m.insert("strict_week_date", "xxxx-'W'ww-e");
+            m.insert("week_date", "xxxx-'W'w[w]-e");
+            m
+        });
+    JAVA_DATE_FORMAT_ALIASES
         .get(java_datetime_format)
         .copied()
         .unwrap_or(java_datetime_format)
@@ -348,17 +355,27 @@ impl StrptimeParser {
             parsed.set_second(0u8);
         }
 
-        if parsed.year().is_none() {
+        if parsed.year().is_none() && parsed.iso_year().is_none() {
             let now = OffsetDateTime::now_utc();
-            let year = date_time_format::infer_year(parsed.month(), now.month(), now.year());
-            parsed.set_year(year);
+            if parsed.iso_week_number().is_some() {
+                parsed.set_iso_year(now.to_iso_week_date().0);
+            } else {
+                let year = date_time_format::infer_year(parsed.month(), now.month(), now.year());
+                parsed.set_year(year);
+            }
         }
 
-        if parsed.day().is_none() && parsed.monday_week_number().is_none() {
+        if parsed.day().is_none()
+            && parsed.monday_week_number().is_none()
+            && parsed.iso_week_number().is_none()
+        {
             parsed.set_day(NonZeroU8::try_from(1u8).unwrap());
         }
 
-        if parsed.month().is_none() && parsed.monday_week_number().is_none() {
+        if parsed.month().is_none()
+            && parsed.monday_week_number().is_none()
+            && parsed.iso_week_number().is_none()
+        {
             parsed.set_month(Month::January);
         }
 
@@ -445,6 +462,7 @@ pub fn is_strftime_formatting(format_str: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
+    use time::{Date, Weekday};
 
     use super::*;
     use crate::java_date_time_format::parse_java_datetime_format_items;
@@ -486,6 +504,18 @@ mod tests {
         let parser = StrptimeParser::from_java_datetime_format(java_date_time_format).unwrap();
         let datetime = parser.parse_date_time(date_str).unwrap();
         assert_eq!(datetime, expected_datetime);
+    }
+
+    #[test]
+    fn test_parse_java_datetime_format_every_subsecond_width() {
+        for num_digits in 1..=9 {
+            let format = format!("yyyy-MM-dd HH:mm:ss.{}", "S".repeat(num_digits));
+            test_parse_java_datetime_aux(
+                &format,
+                "2021-01-01 11:00:03.123456789",
+                datetime!(2021-01-01 11:00:03.123456789 UTC),
+            );
+        }
     }
 
     #[test]
@@ -565,67 +595,83 @@ mod tests {
         test_parse_java_datetime_aux(
             "basic_week_date",
             "2024W313",
-            datetime!(2024-08-01 0:00:00.0 +00:00:00),
+            datetime!(2024-07-31 0:00:00.0 +00:00:00),
         );
         let parser = StrptimeParser::from_java_datetime_format("basic_week_date").unwrap();
         parser.parse_date_time("24W313").unwrap_err();
 
         let parser = StrptimeParser::from_java_datetime_format("basic_week_date").unwrap();
         parser.parse_date_time("1W313").unwrap_err();
+        parser.parse_date_time("2024W310").unwrap_err();
 
         test_parse_java_datetime_aux(
             "basic_week_date_time",
             "2018W313T121212.1Z",
-            datetime!(2018-08-02 12:12:12.1 +00:00:00),
+            datetime!(2018-08-01 12:12:12.1 +00:00:00),
         );
         test_parse_java_datetime_aux(
             "basic_week_date_time",
             "2018W313T121212.123Z",
-            datetime!(2018-08-02 12:12:12.123 +00:00:00),
+            datetime!(2018-08-01 12:12:12.123 +00:00:00),
         );
         test_parse_java_datetime_aux(
             "basic_week_date_time",
             "2018W313T121212.123456789Z",
-            datetime!(2018-08-02 12:12:12.123456789 +00:00:00),
+            datetime!(2018-08-01 12:12:12.123456789 +00:00:00),
         );
         test_parse_java_datetime_aux(
             "basic_week_date_time",
             "2018W313T121212.123+0100",
-            datetime!(2018-08-02 12:12:12.123 +01:00:00),
+            datetime!(2018-08-01 12:12:12.123 +01:00:00),
         );
         test_parse_java_datetime_aux(
             "basic_week_date_time_no_millis",
             "2018W313T121212Z",
-            datetime!(2018-08-02 12:12:12.0 +00:00:00),
+            datetime!(2018-08-01 12:12:12.0 +00:00:00),
         );
         test_parse_java_datetime_aux(
             "basic_week_date_time_no_millis",
             "2018W313T121212+0100",
-            datetime!(2018-08-02 12:12:12.0 +01:00:00),
+            datetime!(2018-08-01 12:12:12.0 +01:00:00),
         );
         test_parse_java_datetime_aux(
             "basic_week_date_time_no_millis",
             "2018W313T121212+01:00",
-            datetime!(2018-08-02 12:12:12.0 +01:00:00),
+            datetime!(2018-08-01 12:12:12.0 +01:00:00),
         );
 
         test_parse_java_datetime_aux(
             "week_date",
             "2012-W48-6",
-            datetime!(2012-12-02 0:00:00.0 +00:00:00),
+            datetime!(2012-12-01 0:00:00.0 +00:00:00),
         );
 
         test_parse_java_datetime_aux(
             "week_date",
             "2012-W01-6",
-            datetime!(2012-01-08 0:00:00.0 +00:00:00),
+            datetime!(2012-01-07 0:00:00.0 +00:00:00),
         );
 
         test_parse_java_datetime_aux(
             "week_date",
             "2012-W1-6",
-            datetime!(2012-01-08 0:00:00.0 +00:00:00),
+            datetime!(2012-01-07 0:00:00.0 +00:00:00),
         );
+
+        test_parse_java_datetime_aux(
+            "basic_week_date",
+            "2024W317",
+            datetime!(2024-08-04 0:00:00.0 +00:00:00),
+        );
+        test_parse_java_datetime_aux(
+            "basic_week_date",
+            "2019W011",
+            datetime!(2018-12-31 0:00:00.0 +00:00:00),
+        );
+
+        let iso_year = OffsetDateTime::now_utc().to_iso_week_date().0;
+        let expected_date = Date::from_iso_week_date(iso_year, 31, Weekday::Wednesday).unwrap();
+        test_parse_java_datetime_aux("ww-e", "31-3", expected_date.midnight().assume_utc());
     }
 
     #[test]
@@ -633,19 +679,19 @@ mod tests {
         test_parse_java_datetime_aux(
             "strict_basic_week_date",
             "2024W313",
-            datetime!(2024-08-01 0:00:00.0 +00:00:00),
+            datetime!(2024-07-31 0:00:00.0 +00:00:00),
         );
 
         test_parse_java_datetime_aux(
             "strict_week_date",
             "2012-W48-6",
-            datetime!(2012-12-02 0:00:00.0 +00:00:00),
+            datetime!(2012-12-01 0:00:00.0 +00:00:00),
         );
 
         test_parse_java_datetime_aux(
             "strict_week_date",
             "2012-W01-6",
-            datetime!(2012-01-08 0:00:00.0 +00:00:00),
+            datetime!(2012-01-07 0:00:00.0 +00:00:00),
         );
     }
 
@@ -732,21 +778,19 @@ mod tests {
 
         // Verify each token
         match &result[0] {
-            OwnedFormatItem::Component(Component::Year(year)) => {
-                assert_eq!(year.repr, YearRepr::Full);
-            }
-            unexpected => panic!("expected Year, but found: {unexpected:?}",),
+            OwnedFormatItem::Component(Component::IsoYearFullExtendedRange(_)) => {}
+            unexpected => panic!("expected IsoYear, but found: {unexpected:?}",),
         }
         match &result[1] {
-            OwnedFormatItem::Literal(lit) => assert_eq!(lit.as_ref(), b"W"),
+            OwnedFormatItem::StringLiteral(lit) => assert_eq!(lit.as_ref(), "W"),
             unexpected => panic!("expected literal 'W', but found: {unexpected:?}"),
         }
         match &result[2] {
-            OwnedFormatItem::Component(Component::WeekNumber(_)) => {}
+            OwnedFormatItem::Component(Component::WeekNumberIso(_)) => {}
             unexpected => panic!("expected WeekNumber component, but found: {unexpected:?}"),
         }
         match &result[3] {
-            OwnedFormatItem::Component(Component::Weekday(_)) => {}
+            OwnedFormatItem::Component(Component::WeekdayMonday(_)) => {}
             unexpected => panic!("expected Weekday component, but found: {unexpected:?}"),
         }
     }

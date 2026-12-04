@@ -42,7 +42,7 @@ impl Display for PipelineUid {
 impl PipelineUid {
     /// Creates a new random pipeline UID.
     pub fn random() -> Self {
-        Self(Ulid::new())
+        Self(Ulid::generate())
     }
 
     #[cfg(any(test, feature = "testsuite"))]
@@ -102,6 +102,7 @@ impl prost::Message for PipelineUid {
                 )?;
                 let ulid_bytes: [u8; ULID_SIZE] =
                     buffer.try_into().map_err(|buffer: Vec<u8>| {
+                        #[allow(deprecated)]
                         prost::DecodeError::new(format!(
                             "invalid length for field `pipeline_uid`, expected 16 bytes, got {}",
                             buffer.len()

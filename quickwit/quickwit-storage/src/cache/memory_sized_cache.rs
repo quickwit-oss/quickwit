@@ -34,7 +34,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> CacheState<K> {
     fn from_config(cache_config: &CacheConfig, cache_counters: &'static CacheMetrics) -> Self {
         let cache = AnyCache::from_policy_and_capacity(
             cache_config.policy(),
-            cache_config.capacity(),
+            cache_config.memory_capacity(),
             cache_counters.cache_metrics.clone(),
         );
         let virtual_caches = cache_config
@@ -44,7 +44,8 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> CacheState<K> {
             .map(|mut virtual_cache_config| {
                 AnyCache::from_policy_and_capacity(
                     virtual_cache_config.policy_for_virtual_cache(cache_config.policy()),
-                    virtual_cache_config.capacity_for_virtual_cache(cache_config.capacity()),
+                    virtual_cache_config
+                        .memory_capacity_for_virtual_cache(cache_config.memory_capacity()),
                     cache_counters.virtual_cache(&virtual_cache_config),
                 )
             })
@@ -76,7 +77,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> CacheState<K> {
         self.cache.get(cache_key)
     }
 
-    fn put(&mut self, key: K, bytes: OwnedBytes) {
+    fn put(&mut self, key: K, bytes: OwnedBytes) -> bool {
         for virtual_cache in &mut self.virtual_caches {
             // we simulate an access on all virtual caches
             virtual_cache.put(key.clone(), FakeCacheEntry(bytes.len()));
@@ -116,11 +117,9 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> MemorySizedCache<K> {
         self.inner.lock().unwrap().get(cache_key)
     }
 
-    /// Attempt to put the given amount of data in the cache.
-    /// This may fail silently if the owned_bytes slice is larger than the cache
-    /// capacity.
-    pub fn put(&self, val: K, bytes: OwnedBytes) {
-        self.inner.lock().unwrap().put(val, bytes);
+    /// Attempts to put the data in the cache and returns whether it was admitted.
+    pub fn put(&self, val: K, bytes: OwnedBytes) -> bool {
+        self.inner.lock().unwrap().put(val, bytes)
     }
 }
 
@@ -169,14 +168,14 @@ mod tests {
         }
         {
             let data = OwnedBytes::new(&b"fghij"[..]);
-            cache.put("5".to_string(), data);
+            assert!(!cache.put("5".to_string(), data));
             // Eviction should not happen, because all items in cache are too young.
             assert!(cache.get(&"5".to_string()).is_none());
         }
         tokio::time::advance(LRU_MIN_TIME_SINCE_LAST_ACCESS.mul_f32(1.1f32)).await;
         {
             let data = OwnedBytes::new(&b"fghij"[..]);
-            cache.put("5".to_string(), data);
+            assert!(cache.put("5".to_string(), data));
             assert_eq!(cache.get(&"5".to_string()).unwrap(), &b"fghij"[..]);
             // our two first entries should have be removed from the cache
             assert!(cache.get(&"2".to_string()).is_none());
@@ -185,7 +184,7 @@ mod tests {
         tokio::time::advance(LRU_MIN_TIME_SINCE_LAST_ACCESS.mul_f32(1.1f32)).await;
         {
             let data = OwnedBytes::new(&b"klmnop"[..]);
-            cache.put("6".to_string(), data);
+            assert!(!cache.put("6".to_string(), data));
             // The entry put should have been dismissed as it is too large for the cache
             assert!(cache.get(&"6".to_string()).is_none());
             // The previous entry should however be remaining.
@@ -217,5 +216,15 @@ mod tests {
         let data = OwnedBytes::new(&b"werwer"[..]);
         cache.put("hello.seg", data);
         assert_eq!(cache.get(&"hello.seg").unwrap(), &b"werwer"[..]);
+    }
+
+    #[test]
+    fn test_cache_no_cache() {
+        let cache =
+            MemorySizedCache::from_config(&CacheConfig::no_cache(), &CACHE_METRICS_FOR_TESTS);
+        assert!(cache.get(&"hello.seg").is_none());
+        let data = OwnedBytes::new(&b"werwer"[..]);
+        assert!(!cache.put("hello.seg", data));
+        assert!(cache.get(&"hello.seg").is_none());
     }
 }

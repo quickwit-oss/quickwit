@@ -28,8 +28,6 @@ use std::ops::Bound;
 
 pub use doc_mapper_builder::DocMapperBuilder;
 pub use doc_mapper_impl::DocMapper;
-#[cfg(all(test, feature = "multilang"))]
-pub(crate) use field_mapping_entry::TextIndexingOptions;
 pub use field_mapping_entry::{
     BinaryFormat, FastFieldOptions, FieldMappingEntry, QuickwitBytesOptions, QuickwitJsonOptions,
     QuickwitTextNormalizer,
@@ -84,6 +82,44 @@ pub enum Automaton {
     // we could add termset query here, instead of downloading the whole dictionary
 }
 
+/// Work to perform when warming an automaton.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AutomatonWarmup {
+    /// Load term dictionary and postings into the directory cache for synchronous execution.
+    /// Calculated-field prefilters match any indexed value in a multivalued column, while the
+    /// predicate evaluates only the first value, so prefilters warm postings without caching hits.
+    /// Scored queries also read postings synchronously during search.
+    pub warm_postings: bool,
+    /// Build a hitset by streaming term blocks and postings, and record it under these
+    /// serialized predicate cache keys.
+    pub cache_keys: HashSet<String>,
+}
+
+impl AutomatonWarmup {
+    /// Warm only postings in the directory cache without building a hitset.
+    pub fn postings_only() -> Self {
+        Self {
+            warm_postings: true,
+            cache_keys: HashSet::new(),
+        }
+    }
+
+    /// Build and cache a hitset under the given predicate cache keys without warming the
+    /// directory cache.
+    pub fn cache_hits(cache_keys: HashSet<String>) -> Self {
+        Self {
+            warm_postings: false,
+            cache_keys,
+        }
+    }
+
+    /// Combines two warmup requests for the same automaton.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.warm_postings |= other.warm_postings;
+        self.cache_keys.extend(other.cache_keys);
+    }
+}
+
 /// Description of how a fast field should be warmed up
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FastFieldWarmupInfo {
@@ -108,8 +144,16 @@ pub struct WarmupInfo {
     pub terms_grouped_by_field: HashMap<Field, HashMap<Term, bool>>,
     /// Term ranges to warmup, and whether their position is needed too.
     pub term_ranges_grouped_by_field: HashMap<Field, HashMap<TermRange, bool>>,
-    /// Automatons to warmup
-    pub automatons_grouped_by_field: HashMap<Field, HashSet<Automaton>>,
+    /// Automatons to warmup and the work to perform for each. Requests sharing an
+    /// automaton are merged so warmup runs only once and predicate cache keys accumulate.
+    pub automatons_grouped_by_field: HashMap<Field, HashMap<Automaton, AutomatonWarmup>>,
+    /// Terms that must all be present for the query to match any document.
+    ///
+    /// If any of these terms has an empty posting list in a split, the query
+    /// provably matches nothing there, so the leaf search can abort warmup
+    /// early. This is a conservative subset (see
+    /// `quickwit_query::query_ast::required_terms`).
+    pub required_terms: HashSet<Term>,
 }
 
 impl WarmupInfo {
@@ -145,10 +189,16 @@ impl WarmupInfo {
             }
         }
 
-        for (field, automatons) in other.automatons_grouped_by_field.into_iter() {
+        for (field, automatons) in other.automatons_grouped_by_field {
             let sub_map = self.automatons_grouped_by_field.entry(field).or_default();
-            sub_map.extend(automatons);
+            for (automaton, warmup) in automatons {
+                sub_map.entry(automaton).or_default().merge(warmup);
+            }
         }
+
+        // Required terms come from the query; a collector's `WarmupInfo` carries
+        // none, so this union simply preserves the query's set.
+        self.required_terms.extend(other.required_terms);
     }
 
     /// Simplify a WarmupInfo, removing some redundant tasks
@@ -290,7 +340,7 @@ mod tests {
         }
         .parse_user_query(&[])
         .unwrap();
-        let (query, _) = doc_mapper.query(schema, query_ast, true, None).unwrap();
+        let (query, _) = doc_mapper.query(schema, query_ast, true).unwrap();
         assert_eq!(
             format!("{query:?}"),
             r#"TermQuery(Term(field=2, type=Json, path=toto.titi, type=Str, "hello"))"#
@@ -304,7 +354,7 @@ mod tests {
         let query_ast = query_ast_from_user_text("toto.titi:hello", None)
             .parse_user_query(doc_mapper.default_search_fields())
             .unwrap();
-        let (query, _) = doc_mapper.query(schema, query_ast, true, None).unwrap();
+        let (query, _) = doc_mapper.query(schema, query_ast, true).unwrap();
         assert_eq!(
             format!("{query:?}"),
             r#"TermQuery(Term(field=1, type=Json, path=toto.titi, type=Str, "hello"))"#
@@ -318,7 +368,7 @@ mod tests {
         let query_ast = query_ast_from_user_text("toto:5", None)
             .parse_user_query(&[])
             .unwrap();
-        let (query, _) = doc_mapper.query(schema, query_ast, true, None).unwrap();
+        let (query, _) = doc_mapper.query(schema, query_ast, true).unwrap();
         assert_eq!(
             format!("{query:?}"),
             r#"BooleanQuery { subqueries: [(Should, TermQuery(Term(field=1, type=Json, path=toto, type=I64, 5))), (Should, TermQuery(Term(field=1, type=Json, path=toto, type=Str, "5")))], minimum_number_should_match: 1 }"#
@@ -617,10 +667,15 @@ mod tests {
             .collect()
     }
 
-    fn automaton_hashset(elements: &[&str]) -> HashSet<Automaton> {
+    fn automaton_map(elements: &[&str]) -> HashMap<Automaton, AutomatonWarmup> {
         elements
             .iter()
-            .map(|elem| Automaton::Regex(None, elem.to_string()))
+            .map(|regex| {
+                (
+                    Automaton::Regex(None, regex.to_string()),
+                    AutomatonWarmup::postings_only(),
+                )
+            })
             .collect()
     }
 
@@ -675,10 +730,11 @@ mod tests {
             ]),
             automatons_grouped_by_field: [(
                 Field::from_field_id(1),
-                automaton_hashset(&["my_reg.*ex"]),
+                automaton_map(&["my_reg.*ex"]),
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
 
         // merging with default has no impact
@@ -697,11 +753,12 @@ mod tests {
                 (2, "term2", true),
             ]),
             automatons_grouped_by_field: [
-                (Field::from_field_id(1), automaton_hashset(&["other-re.ex"])),
-                (Field::from_field_id(2), automaton_hashset(&["my_reg.*ex"])),
+                (Field::from_field_id(1), automaton_map(&["other-re.ex"])),
+                (Field::from_field_id(2), automaton_map(&["my_reg.*ex"])),
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
         wi_base.merge(wi_2.clone());
 
@@ -758,7 +815,7 @@ mod tests {
                     .automatons_grouped_by_field
                     .get(&field)
                     .unwrap()
-                    .contains(&automaton)
+                    .contains_key(&automaton)
             );
         }
 
@@ -766,6 +823,43 @@ mod tests {
         let mut wi_cloned = wi_base.clone();
         wi_cloned.merge(wi_2);
         assert_eq!(wi_cloned, wi_base);
+    }
+
+    #[test]
+    fn test_warmup_info_merge_automaton_cache_keys() {
+        let field = Field::from_field_id(1);
+        let automaton = Automaton::Regex(None, "api".to_string());
+        let mut warmup = WarmupInfo::default();
+        for request in [
+            AutomatonWarmup::postings_only(),
+            AutomatonWarmup::cache_hits(HashSet::from(["regex".to_string()])),
+            AutomatonWarmup::postings_only(),
+            AutomatonWarmup::cache_hits(HashSet::from([
+                "wildcard".to_string(),
+                "regex".to_string(),
+            ])),
+        ] {
+            warmup.merge(WarmupInfo {
+                automatons_grouped_by_field: HashMap::from([(
+                    field,
+                    HashMap::from([(automaton.clone(), request)]),
+                )]),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            warmup.automatons_grouped_by_field,
+            HashMap::from([(
+                field,
+                HashMap::from([(
+                    automaton,
+                    AutomatonWarmup {
+                        warm_postings: true,
+                        cache_keys: HashSet::from(["regex".to_string(), "wildcard".to_string(),]),
+                    },
+                )]),
+            )])
+        );
     }
 
     #[test]
@@ -785,12 +879,13 @@ mod tests {
                 (2, "term3", false),
             ]),
             automatons_grouped_by_field: [
-                (Field::from_field_id(1), automaton_hashset(&["other-re.ex"])),
-                (Field::from_field_id(1), automaton_hashset(&["other-re.ex"])),
-                (Field::from_field_id(2), automaton_hashset(&["my_reg.ex"])),
+                (Field::from_field_id(1), automaton_map(&["other-re.ex"])),
+                (Field::from_field_id(1), automaton_map(&["other-re.ex"])),
+                (Field::from_field_id(2), automaton_map(&["my_reg.ex"])),
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
         let expected = WarmupInfo {
             term_dict_fields: hashset_field(&[1]),
@@ -802,65 +897,15 @@ mod tests {
                 (2, "term3", false),
             ]),
             automatons_grouped_by_field: [
-                (Field::from_field_id(1), automaton_hashset(&["other-re.ex"])),
-                (Field::from_field_id(2), automaton_hashset(&["my_reg.ex"])),
+                (Field::from_field_id(1), automaton_map(&["other-re.ex"])),
+                (Field::from_field_id(2), automaton_map(&["my_reg.ex"])),
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
 
         warmup_info.simplify();
         assert_eq!(warmup_info, expected);
-    }
-
-    #[test]
-    #[cfg(feature = "multilang")]
-    fn test_doc_mapper_query_with_multilang_field() {
-        use quickwit_query::query_ast::TermQuery;
-        use tantivy::schema::IndexRecordOption;
-
-        use crate::doc_mapper::{
-            QuickwitTextOptions, QuickwitTextTokenizer, TextIndexingOptions, TokenizerType,
-        };
-        use crate::{TokenizerConfig, TokenizerEntry};
-        let mut doc_mapper_builder = DocMapperBuilder::default();
-        doc_mapper_builder
-            .doc_mapping
-            .field_mappings
-            .push(FieldMappingEntry {
-                name: "multilang".to_string(),
-                mapping_type: FieldMappingType::Text(
-                    QuickwitTextOptions {
-                        indexing_options: Some(TextIndexingOptions {
-                            tokenizer: QuickwitTextTokenizer::from_static("multilang"),
-                            record: IndexRecordOption::Basic,
-                            fieldnorms: false,
-                        }),
-                        ..Default::default()
-                    },
-                    Cardinality::SingleValued,
-                ),
-            });
-        doc_mapper_builder
-            .doc_mapping
-            .tokenizers
-            .push(TokenizerEntry {
-                name: "multilang".to_string(),
-                config: TokenizerConfig {
-                    tokenizer_type: TokenizerType::Multilang,
-                    filters: Vec::new(),
-                },
-            });
-        let doc_mapper = doc_mapper_builder.try_build().unwrap();
-        let schema = doc_mapper.schema();
-        let query_ast = quickwit_query::query_ast::QueryAst::Term(TermQuery {
-            field: "multilang".to_string(),
-            value: "JPN:す".to_string(),
-        });
-        let (query, _) = doc_mapper.query(schema, query_ast, false, None).unwrap();
-        assert_eq!(
-            format!("{query:?}"),
-            r#"TermQuery(Term(field=2, type=Str, "JPN:す"))"#
-        );
     }
 }

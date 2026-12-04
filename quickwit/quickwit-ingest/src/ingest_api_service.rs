@@ -22,11 +22,12 @@ use quickwit_actors::{
 };
 use quickwit_common::runtimes::RuntimeType;
 use quickwit_common::tower::Cost;
+use quickwit_metrics::{counter, label_values};
 use quickwit_proto::ingest::RateLimitingCause;
 use tracing::{error, info};
 use ulid::Ulid;
 
-use crate::metrics::INGEST_METRICS;
+use crate::metrics::{DOCS_BYTES_TOTAL, DOCS_TOTAL, VALIDITY};
 use crate::notifications::Notifications;
 use crate::{
     CommitType, CreateQueueIfNotExistsRequest, CreateQueueIfNotExistsResponse, CreateQueueRequest,
@@ -83,7 +84,7 @@ async fn get_or_initialize_partition_id(dir_path: &Path) -> crate::Result<String
         return Ok(partition_id.to_string());
     }
     // We add a prefix here to make sure we don't mistake it for a split id when reading logs.
-    let partition_id = format!("ingest_partition_{}", Ulid::new());
+    let partition_id = format!("ingest_partition_{}", Ulid::generate());
     tokio::fs::write(partition_id_path, partition_id.as_bytes()).await?;
     Ok(partition_id)
 }
@@ -201,12 +202,9 @@ impl IngestApiService {
             }
 
             num_docs += batch_num_docs;
-            INGEST_METRICS
-                .ingested_docs_bytes_valid
-                .inc_by(batch_num_bytes as u64);
-            INGEST_METRICS
-                .ingested_docs_valid
-                .inc_by(batch_num_docs as u64);
+            let labels = label_values!(VALIDITY => "valid");
+            counter!(parent: DOCS_BYTES_TOTAL, labels: [labels]).inc_by(batch_num_bytes as u64);
+            counter!(parent: DOCS_TOTAL, labels: [labels]).inc_by(batch_num_docs as u64);
         }
         // TODO we could fsync here and disable autosync to have better i/o perfs.
         Ok((

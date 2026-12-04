@@ -597,7 +597,7 @@ impl<
             .map(|el| el.into_segment_partial_hit())
             .map(|segment_partial_hit: SegmentPartialHit| {
                 segment_partial_hit.into_partial_hit(
-                    self.split_id.clone(),
+                    &self.split_id,
                     self.segment_ord,
                     &self.hit_fetcher.first,
                     &self.hit_fetcher.second,
@@ -634,7 +634,7 @@ impl GenericQuickwitSegmentTopKCollector {
         let sort_key_mapper = HitSortingMapper { order1, order2 };
         let precomp_search_after_order = match &search_after_option {
             Some(search_after) if !search_after.split_id.is_empty() => order1
-                .compare(&split_id, &search_after.split_id)
+                .compare(split_id.as_str(), search_after.split_id.as_str())
                 .then_with(|| order1.compare(&segment_ord, &search_after.segment_ord)),
             // This value isn't actually used.
             _ => Ordering::Equal,
@@ -807,7 +807,7 @@ impl QuickwitSegmentTopKCollector for GenericQuickwitSegmentTopKCollector {
             .into_iter()
             .map(|segment_partial_hit: SegmentPartialHit| {
                 segment_partial_hit.into_partial_hit(
-                    self.split_id.clone(),
+                    &self.split_id,
                     self.segment_ord,
                     &self.score_extractor.first,
                     &self.score_extractor.second,
@@ -837,16 +837,11 @@ impl SearchAfterSegment {
             .sort_value
             .and_then(|sort_value| sort_value.sort_value)
         {
-            if let Some(new_value) = score_extractor
+            // Out of bounds value: disable the whole search_after.
+            let new_value = score_extractor
                 .first
-                .convert_to_u64_ff_val(search_after_sort_value, sort_order1)
-            {
-                sort_value = Some(new_value);
-            } else {
-                // Value is out of bounds, we ignore sort_value2 and disable the whole
-                // search_after
-                return None;
-            }
+                .convert_to_u64_ff_val(search_after_sort_value, sort_order1)?;
+            sort_value = Some(new_value);
         }
         let mut sort_value2 = None;
         if let Some(search_after_sort_value) = search_after

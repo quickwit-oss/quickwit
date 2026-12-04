@@ -24,7 +24,7 @@ use serde::Serialize;
 use crate::observation::ObservationType;
 use crate::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, ActorState, Command, Handler, Health,
-    Mailbox, Observation, Supervisable, Universe,
+    KillSwitch, Mailbox, Observation, Supervisable, Universe,
 };
 
 // An actor that receives ping messages.
@@ -127,6 +127,38 @@ impl Handler<AddPeer> for PingerSenderActor {
 }
 
 #[tokio::test]
+async fn test_actor_metrics_ignore_instance_names() {
+    struct NamedActor(&'static str);
+
+    impl Actor for NamedActor {
+        type ObservableState = ();
+
+        fn name(&self) -> String {
+            self.0.to_string()
+        }
+
+        fn observable_state(&self) {}
+    }
+
+    let first = NamedActor("first-instance");
+    let second = NamedActor("second-instance");
+    assert_ne!(first.name(), second.name());
+    assert_eq!(first.task_metrics_label(), "named_actor");
+    assert_eq!(first.task_metrics_label(), second.task_metrics_label());
+    let runtime = tokio::runtime::Handle::current();
+    let monitor =
+        quickwit_common::runtimes::metrics::task_monitor(first.task_metrics_label(), &runtime);
+    let universe = Universe::with_accelerated_time();
+    for actor in [first, second] {
+        let (mailbox, handle) = universe.spawn_builder().spawn(actor);
+        drop(mailbox);
+        assert!(handle.join().await.0.is_success());
+    }
+    assert_eq!(monitor.cumulative().instrumented_count, 2);
+    assert!(monitor.cumulative().total_poll_count >= 2);
+}
+
+#[tokio::test]
 async fn test_actor_stops_when_last_mailbox_is_dropped() {
     quickwit_common::setup_logging_for_tests();
     let universe = Universe::with_accelerated_time();
@@ -220,6 +252,9 @@ struct DoNothing;
 #[derive(Clone, Debug)]
 struct Block;
 
+#[derive(Clone, Debug)]
+struct Fail;
+
 impl Actor for BuggyActor {
     type ObservableState = ();
 
@@ -257,6 +292,49 @@ impl Handler<Block> for BuggyActor {
         }
         Ok(())
     }
+}
+
+#[async_trait]
+impl Handler<Fail> for BuggyActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _message: Fail,
+        _ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        Err(ActorExitStatus::from(anyhow::anyhow!("handler blew up")))
+    }
+}
+
+#[tokio::test]
+async fn test_failing_actor_records_root_cause_fault() {
+    let universe = Universe::with_accelerated_time();
+    let kill_switch = KillSwitch::default();
+    let (failing_mailbox, failing_handle) = universe
+        .spawn_builder()
+        .set_kill_switch(kill_switch.clone())
+        .spawn(BuggyActor);
+    let (sibling_mailbox, sibling_handle) = universe
+        .spawn_builder()
+        .set_kill_switch(kill_switch.clone())
+        .spawn(BuggyActor);
+    sibling_mailbox.send_message(Block).await.unwrap();
+    failing_mailbox.send_message(Fail).await.unwrap();
+
+    let (exit_status, _) = failing_handle.join().await;
+    assert!(matches!(exit_status, ActorExitStatus::Failure(_)));
+
+    // The sibling is taken down by the shared kill switch. Being a casualty rather than the
+    // root cause, it must not overwrite the fault.
+    let (sibling_exit_status, _) = sibling_handle.join().await;
+    assert!(matches!(sibling_exit_status, ActorExitStatus::Killed));
+
+    let fault = kill_switch.fault().expect("fault should be recorded");
+    let cause = format!("{fault:#}");
+    assert!(cause.contains("BuggyActor"), "{cause}");
+    assert!(cause.contains("handling"), "{cause}");
+    assert!(cause.contains("handler blew up"), "{cause}");
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 name: "Build Quickwit binary with cargo cross"
-description: "Build React app and Rust binary with cargo cross."
+description: "Build Rust binary with cargo cross (expects pre-built quickwit-ui/build)."
 inputs:
   target:
     description: "Target"
@@ -15,26 +15,23 @@ runs:
   steps:
     - run: echo "ASSET_FULL_NAME=quickwit-${{ inputs.version }}-${{ inputs.target }}" >> $GITHUB_ENV
       shell: bash
-    - uses: actions/setup-node@v3
-      with:
-        node-version: 24
-        cache: "yarn"
-        cache-dependency-path: quickwit/quickwit-ui/yarn.lock
-    - run: yarn global add node-gyp
-      shell: bash
-    - run: make build-ui
-      shell: bash
     - name: Install rustup
       shell: bash
       run: curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain none -y
     - name: Install cross
-      run: cargo install cross
-      shell: bash
+      uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+      with:
+        tool: cross
     - name: Retrieve and export commit date, hash, and tags
       run: |
         echo "QW_COMMIT_DATE=$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
         echo "QW_COMMIT_HASH=$(git rev-parse HEAD)" >> $GITHUB_ENV
         echo "QW_COMMIT_TAGS=$(git tag --points-at HEAD | tr '\n' ',')" >> $GITHUB_ENV
+      shell: bash
+    - name: Configure ARM64 Linux Rust flags
+      if: inputs.target == 'aarch64-unknown-linux-gnu'
+      run: |
+        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=neoverse-n1 -C link-arg=-lresolv --cfg tokio_unstable" >> "$GITHUB_ENV"
       shell: bash
     - name: Build Quickwit
       run: cross build --release --features release-feature-vendored-set --target ${{ inputs.target }} --bin quickwit
@@ -56,7 +53,7 @@ runs:
         path: ./${{ env.ASSET_FULL_NAME }}.tar.gz
         retention-days: 3
     - name: Upload archive
-      uses: quickwit-inc/upload-to-github-release@v1
+      uses: quickwit-inc/upload-to-github-release@9b2c40fba23bf8dea05b7d2eece24cbc95d4a190
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
       with:

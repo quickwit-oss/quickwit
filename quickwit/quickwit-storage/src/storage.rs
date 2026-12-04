@@ -16,15 +16,33 @@ use std::fmt;
 use std::io::{self};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
+use bytesize::ByteSize;
+use futures::StreamExt;
+use futures::stream::{self, BoxStream};
 use quickwit_common::uri::Uri;
 use tempfile::TempPath;
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tracing::error;
 
 use crate::{BulkDeleteError, OwnedBytes, PutPayload, StorageErrorKind, StorageResult};
+
+/// Metadata for an object listed from storage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectMetadata {
+    /// Object path relative to this storage root.
+    pub path: PathBuf,
+    /// Object size.
+    pub size: ByteSize,
+    /// Last modification time.
+    pub last_modified: SystemTime,
+}
+
+/// Stream of object metadata batches returned by [`Storage::list`].
+pub type ListObjectsStream = BoxStream<'static, StorageResult<Vec<ObjectMetadata>>>;
 
 /// This trait is only used to make it build trait object with `AsyncWrite + Send + Unpin`.
 pub trait SendableAsync: AsyncWrite + Send + Unpin {}
@@ -98,7 +116,25 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
     /// Downloads a slice of a file from the storage, and returns an in memory buffer
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes>;
 
-    /// Opens a stream handle on the file from the storage.
+    /// Reads exactly `range` into caller-owned memory.
+    /// `buffer.len()` must equal `range.len()`. On failure its contents are unspecified.
+    /// Empty ranges succeed without accessing storage.
+    ///
+    /// Backends can use [`default_get_slice_into`] to stream directly into the buffer without
+    /// collecting a separate payload. Wrappers must preserve their caching, retry, and accounting
+    /// behavior by forwarding this method or copying from their cached reads.
+    async fn get_slice_into(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        buffer: &mut [u8],
+    ) -> StorageResult<()>;
+
+    /// Opens a reader for a file byte range. Dropping it releases this reader, and shared
+    /// storage reads stop when their last reader is dropped.
+    ///
+    /// Cache wrappers serve hits from cache and forward misses without inserting into the cache.
+    /// Buffered reads (`get_slice`, `get_slice_into`, `get_all`) retain their caching behavior.
     ///
     /// Might panic, return an error or an empty stream if the range is empty.
     async fn get_slice_stream(
@@ -123,6 +159,18 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
     /// successfully deleted while others are not.
     async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError>;
 
+    /// Lists object metadata for objects whose paths start with `prefix`.
+    ///
+    /// Returned paths are relative to this storage root, like every other [`Storage`] operation.
+    fn list(&self, _prefix: &Path) -> ListObjectsStream {
+        let err = anyhow::anyhow!(
+            "listing objects is not supported for storage `{}`",
+            self.uri(),
+        );
+        let storage_error = StorageErrorKind::Internal.with_error(err);
+        stream::once(async move { Err(storage_error) }).boxed()
+    }
+
     /// Returns whether a file exists or not.
     async fn exists(&self, path: &Path) -> StorageResult<bool> {
         match self.file_num_bytes(path).await {
@@ -137,6 +185,31 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
 
     /// Returns an URI identifying the storage
     fn uri(&self) -> &Uri;
+}
+
+/// Implements [`Storage::get_slice_into`] by reading [`Storage::get_slice_stream`] directly into
+/// the supplied buffer. Use this only when streaming reads preserve the storage's behavior.
+///
+/// Returns an error if the stream contains fewer or more bytes than requested.
+/// Empty ranges succeed without opening a stream.
+pub async fn default_get_slice_into<S: Storage + ?Sized>(
+    storage: &S,
+    path: &Path,
+    range: Range<usize>,
+    buffer: &mut [u8],
+) -> StorageResult<()> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let mut stream = storage.get_slice_stream(path, range).await?;
+    stream.read_exact(buffer).await?;
+    if stream.read(&mut [0]).await? != 0 {
+        return Err(StorageErrorKind::Internal.with_error(anyhow::anyhow!(
+            "range download returned more than {} bytes",
+            buffer.len()
+        )));
+    }
+    Ok(())
 }
 
 async fn default_copy_to_file<S: Storage + ?Sized>(
@@ -181,7 +254,7 @@ impl DownloadTempFile {
     }
 
     pub async fn persist(mut self) -> io::Result<u64> {
-        TempPath::from_path(&self.temp_filepath).persist(&self.target_filepath)?;
+        TempPath::try_from_path(&self.temp_filepath)?.persist(&self.target_filepath)?;
         self.has_attempted_deletion = true;
         let num_bytes = std::fs::metadata(&self.target_filepath)?.len();
         Ok(num_bytes)
@@ -217,6 +290,34 @@ mod tests {
     use crate::{RamStorage, StorageError};
 
     const CONTENT: &[u8] = b"hello world";
+
+    #[tokio::test]
+    async fn test_get_slice_into_requires_the_exact_stream_length() {
+        for payload in [b"abc".as_slice(), b"abcd", b"abcde"] {
+            let mut storage = MockStorage::new();
+            storage.expect_get_slice().never();
+            storage
+                .expect_get_slice_stream()
+                .times(1)
+                .returning(move |_, range| {
+                    assert_eq!(range, 10..14);
+                    Ok(Box::new(std::io::Cursor::new(payload)))
+                });
+            let mut buffer = [99; 4];
+            let result =
+                default_get_slice_into(&storage, Path::new("object"), 10..14, &mut buffer).await;
+            if payload.len() == 4 {
+                result.unwrap();
+                assert_eq!(&buffer, payload);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        let storage = MockStorage::new();
+        default_get_slice_into(&storage, Path::new("object"), 4..4, &mut [])
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn test_copy_to_file() {

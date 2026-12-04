@@ -42,7 +42,7 @@ impl fmt::Display for IndexUid {
 impl IndexUid {
     /// Creates a new index UID from an index ID using a random ULID as incarnation ID.
     pub fn new_with_random_ulid(index_id: &str) -> Self {
-        Self::new(index_id, Ulid::new())
+        Self::new(index_id, Ulid::generate())
     }
 
     fn new(index_id: &str, incarnation_id: impl Into<Ulid>) -> Self {
@@ -137,6 +137,7 @@ impl prost::Message for IndexUid {
                 )?;
                 let ulid_bytes: [u8; ULID_SIZE] =
                     buffer.try_into().map_err(|buffer: Vec<u8>| {
+                        #[allow(deprecated)]
                         prost::DecodeError::new(format!(
                             "invalid length for field `incarnation_id`, expected 16 bytes, got {}",
                             buffer.len()

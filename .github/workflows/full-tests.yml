@@ -1,0 +1,266 @@
+name: Full test suite
+
+on:
+  workflow_run:
+    workflows: [Full test suite trigger]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.conclusion }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Set pending status
+    if: >-
+      ${{ github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATUS_SHA: ${{ github.event.workflow_run.head_sha }}
+        with:
+          retries: 3
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.STATUS_SHA,
+              state: 'pending',
+              context: 'full-test-suite',
+              description: 'Running full tests on merge group...',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.STATUS_SHA,
+              state: 'pending',
+              context: 'code-coverage',
+              description: 'Running code coverage on merge group...',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+
+  full-tests:
+    name: make test-all
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/swift &
+          sudo rm -rf /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Install Ubuntu packages
+        run: |
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install libsasl2-dev libcurl4-openssl-dev mold
+
+      - name: Install protoc
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        with:
+          tool: protoc
+
+      - name: Setup stable Rust Toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Setup cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "./quickwit -> target"
+          shared-key: "full-tests"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        with:
+          tool: cargo-nextest
+
+      - name: Run full test suite
+        run: make test-all
+
+  ui-e2e:
+    name: UI e2e
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: -Dwarnings --cfg tokio_unstable -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Setup stable Rust Toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - name: Setup cache (read-only)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "./quickwit -> target"
+          shared-key: "quickwit-cargo"
+          save-if: "false"
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: quickwit/quickwit-ui/node_modules
+          key: ${{ runner.os }}-ui-node-modules-${{ hashFiles('quickwit/quickwit-ui/yarn.lock') }}
+      - name: Install JS dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        run: yarn --cwd quickwit-ui install --frozen-lockfile
+        working-directory: ./quickwit
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('quickwit/quickwit-ui/yarn.lock') }}
+      - name: Install Playwright browsers
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install chromium --with-deps --only-shell
+          fi
+        working-directory: ./quickwit/quickwit-ui
+      - name: Build UI
+        run: CI=false yarn --cwd quickwit-ui build
+        working-directory: ./quickwit
+      - name: Build Quickwit
+        run: |
+          sudo apt-get update && sudo apt-get -y --no-install-recommends install protobuf-compiler mold
+          cargo build --features=postgres --bin quickwit
+        working-directory: ./quickwit
+      - name: Run e2e tests
+        run: |
+          mkdir -p qwdata
+          ./target/debug/quickwit run --config ../config/quickwit.yaml &
+          curl --retry 60 --retry-delay 1 --retry-connrefused --fail --silent --show-error http://127.0.0.1:7280/health/readyz
+          yarn --cwd quickwit-ui e2e-test
+        working-directory: ./quickwit
+
+  coverage:
+    name: Code coverage
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/coverage.yml
+    with:
+      sha: ${{ github.event.workflow_run.head_sha }}
+
+  report-full-tests:
+    name: Report full test status
+    needs: [prepare, full-tests, ui-e2e]
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATUS_SHA: ${{ github.event.workflow_run.head_sha }}
+          TEST_RESULT: ${{ needs.full-tests.result }}
+          UI_E2E_RESULT: ${{ needs.ui-e2e.result }}
+        with:
+          retries: 3
+          script: |
+            const passed = process.env.TEST_RESULT === 'success' && process.env.UI_E2E_RESULT === 'success';
+            const state = passed ? 'success' : 'failure';
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.STATUS_SHA,
+              state,
+              context: 'full-test-suite',
+              description: passed ? 'Full test suite passed' : 'Full test suite failed',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+
+  report-coverage:
+    name: Report code coverage status
+    needs: [prepare, coverage]
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATUS_SHA: ${{ github.event.workflow_run.head_sha }}
+          COVERAGE_RESULT: ${{ needs.coverage.result }}
+        with:
+          retries: 3
+          script: |
+            const passed = process.env.COVERAGE_RESULT === 'success';
+            const state = passed ? 'success' : 'failure';
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.STATUS_SHA,
+              state,
+              context: 'code-coverage',
+              description: passed ? 'Code coverage passed' : 'Code coverage failed',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+
+  on-failure:
+    name: Send failure notification
+    needs: [prepare, full-tests, ui-e2e, coverage]
+    if: >-
+      ${{ always() && github.repository_owner == 'quickwit-oss' &&
+      needs.prepare.result == 'success' &&
+      (needs.full-tests.result == 'failure' || needs.ui-e2e.result == 'failure' || needs.coverage.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    env:
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+    steps:
+      - name: Send message
+        if: env.DISCORD_WEBHOOK != ''
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        with:
+          webhook: ${{ env.DISCORD_WEBHOOK }}
+          nodetail: true
+          color: "#FF0000"
+          title: ""
+          description: |
+            ### ❌ Merge queue
+
+            The full test suite (`make test-all`), UI e2e tests or code coverage failed.
+
+            **[View logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})**

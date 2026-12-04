@@ -96,16 +96,16 @@
         "type": "stable_log"
       },
       "resources": {
-        "heap_size": "50.0 MB"
+        "heap_size": 50000000
       },
       "split_num_docs_target": 10000001
+    },
+    "ingest_settings": {
+      "min_shards": 12
     },
     "retention": {
       "period": "90 days",
       "schedule": "daily"
-    },
-    "ingest_settings": {
-      "min_shards": 12
     },
     "search_settings": {
       "default_search_fields": [

@@ -29,21 +29,18 @@ use serde_json::{Number as JsonNumber, Value as JsonValue};
 
 mod logs;
 mod metrics;
-mod span_id;
 #[cfg(any(test, feature = "testsuite"))]
 mod test_utils;
-mod trace_id;
 mod traces;
 
 pub use logs::{
     JsonLogIterator, OTEL_LOGS_INDEX_ID, OtlpGrpcLogsService, OtlpLogsError, parse_otlp_logs_json,
     parse_otlp_logs_protobuf,
 };
-pub use span_id::{SpanId, TryFromSpanIdError};
+pub use quickwit_proto::search::{SpanId, TraceId, TryFromSpanIdError, TryFromTraceIdError};
 #[cfg(any(test, feature = "testsuite"))]
 pub use test_utils::make_resource_spans_for_test;
 use tonic::Status;
-pub use trace_id::{TraceId, TryFromTraceIdError};
 pub use traces::{
     Event, JsonSpanIterator, Link, OTEL_TRACES_INDEX_ID, OTEL_TRACES_INDEX_ID_PATTERN,
     OtlpGrpcTracesService, OtlpTracesError, Span, SpanFingerprint, SpanKind, SpanStatus,
@@ -80,18 +77,6 @@ impl From<OtlpLogsError> for tonic::Status {
 
 impl From<OtlpTracesError> for tonic::Status {
     fn from(error: OtlpTracesError) -> Self {
-        tonic::Status::invalid_argument(error.to_string())
-    }
-}
-
-impl From<TryFromSpanIdError> for tonic::Status {
-    fn from(error: TryFromSpanIdError) -> Self {
-        tonic::Status::invalid_argument(error.to_string())
-    }
-}
-
-impl From<TryFromTraceIdError> for tonic::Status {
-    fn from(error: TryFromTraceIdError) -> Self {
         tonic::Status::invalid_argument(error.to_string())
     }
 }
@@ -177,7 +162,6 @@ fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
-#[allow(clippy::result_large_err)]
 pub fn extract_otel_traces_index_id_patterns_from_metadata(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<Vec<String>, Status> {
@@ -206,7 +190,6 @@ pub fn extract_otel_traces_index_id_patterns_from_metadata(
     Ok(index_id_patterns)
 }
 
-#[allow(clippy::result_large_err)]
 pub(crate) fn extract_otel_index_id_from_metadata(
     metadata: &tonic::metadata::MetadataMap,
     otel_signal: OtelSignal,
@@ -229,7 +212,7 @@ pub(crate) fn extract_otel_index_id_from_metadata(
     Ok(index_id.to_string())
 }
 
-async fn ingest_doc_batch_v2(
+pub async fn ingest_doc_batch_v2(
     ingest_router: IngestRouterServiceClient,
     index_id: String,
     doc_batch: DocBatchV2,

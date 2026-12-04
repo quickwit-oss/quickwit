@@ -13,14 +13,13 @@
 // limitations under the License.
 
 use std::borrow::Borrow;
-use std::convert::Infallible;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
-use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::error;
 pub use ulid::Ulid;
 
 mod doc_mapping_uid;
@@ -29,6 +28,7 @@ mod index_uid;
 mod pipeline_uid;
 mod position;
 mod shard_id;
+mod split_id;
 
 pub use doc_mapping_uid::DocMappingUid;
 pub use doc_uid::{DocUid, DocUidGenerator};
@@ -36,6 +36,7 @@ pub use index_uid::IndexUid;
 pub use pipeline_uid::PipelineUid;
 pub use position::Position;
 pub use shard_id::ShardId;
+pub use split_id::SplitId;
 
 /// The size of an ULID in bytes. Use `ULID_LEN` for the length of Base32 encoded ULID strings.
 pub(crate) const ULID_SIZE: usize = 16;
@@ -44,12 +45,11 @@ pub type IndexId = String;
 
 pub type SourceId = String;
 
-pub type SplitId = String;
-
 pub type SubrequestId = u32;
 
-/// See the file `ingest.proto` for more details.
-pub type PublishToken = String;
+pub type IndexingPlanId = String;
+
+pub type AvailabilityZone = Arc<str>;
 
 /// Uniquely identifies a shard and its underlying mrecordlog queue.
 pub type QueueId = String; // <index_uid>/<source_id>/<shard_id>
@@ -62,7 +62,7 @@ pub fn split_queue_id(queue_id: &str) -> Option<(IndexUid, SourceId, ShardId)> {
     let parts_opt = split_queue_id_inner(queue_id);
 
     if parts_opt.is_none() {
-        warn!("failed to parse queue ID `{queue_id}`: this should never happen, please report");
+        error!("failed to parse queue ID `{queue_id}`: this should never happen, please report");
     }
     parts_opt
 }
@@ -77,6 +77,37 @@ fn split_queue_id_inner(queue_id: &str) -> Option<(IndexUid, SourceId, ShardId)>
         source_id.to_string(),
         ShardId::from(shard_id),
     ))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishToken(String);
+
+impl Deref for PublishToken {
+    type Target = String;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PublishToken {
+    pub fn resolve(node_id: &str, indexing_plan_id: &str) -> Self {
+        if indexing_plan_id.is_empty() {
+            let ulid = if cfg!(test) {
+                Ulid::nil()
+            } else {
+                Ulid::generate()
+            };
+            PublishToken(format!("{node_id}/{ulid}"))
+        } else {
+            PublishToken(format!("{indexing_plan_id}-{node_id}"))
+        }
+    }
+}
+
+impl From<String> for PublishToken {
+    fn from(token: String) -> Self {
+        PublishToken(token)
+    }
 }
 
 /// It can however appear only once in a given index.
@@ -94,17 +125,16 @@ impl Display for SourceUid {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct NodeId(String);
+pub struct NodeId(Arc<str>);
 
 impl NodeId {
-    /// Constructs a new [`NodeId`].
-    pub const fn new(node_id: String) -> Self {
-        Self(node_id)
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(node_id: &str) -> Self {
+        Self(Arc::from(node_id))
     }
 
-    /// Takes ownership of the underlying [`String`], consuming `self`.
-    pub fn take(self) -> String {
-        self.0
+    pub fn from_arc_str(node_id: Arc<str>) -> Self {
+        Self(node_id)
     }
 }
 
@@ -116,12 +146,6 @@ impl AsRef<NodeIdRef> for NodeId {
 
 impl Borrow<str> for NodeId {
     fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Borrow<String> for NodeId {
-    fn borrow(&self) -> &String {
         &self.0
     }
 }
@@ -141,51 +165,19 @@ impl Deref for NodeId {
 }
 
 impl Display for NodeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
 }
 
-impl From<&'_ str> for NodeId {
-    fn from(node_id: &str) -> Self {
-        Self::new(node_id.to_string())
-    }
-}
-
-impl From<String> for NodeId {
-    fn from(node_id: String) -> Self {
-        Self::new(node_id)
-    }
-}
-
-impl From<NodeId> for String {
+impl From<NodeId> for Arc<str> {
     fn from(node_id: NodeId) -> Self {
         node_id.0
     }
 }
 
-impl From<&'_ NodeIdRef> for NodeId {
-    fn from(node_id: &NodeIdRef) -> Self {
-        node_id.to_owned()
-    }
-}
-
-impl FromStr for NodeId {
-    type Err = Infallible;
-
-    fn from_str(node_id: &str) -> Result<Self, Self::Err> {
-        Ok(NodeId::new(node_id.to_string()))
-    }
-}
-
 impl PartialEq<&str> for NodeId {
     fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl PartialEq<String> for NodeId {
-    fn eq(&self, other: &String) -> bool {
         self.as_str() == *other
     }
 }
@@ -232,12 +224,6 @@ impl Display for NodeIdRef {
     }
 }
 
-impl<'a> From<&'a str> for &'a NodeIdRef {
-    fn from(node_id: &'a str) -> &'a NodeIdRef {
-        NodeIdRef::from_str(node_id)
-    }
-}
-
 impl PartialEq<NodeIdRef> for NodeId {
     fn eq(&self, other: &NodeIdRef) -> bool {
         self.as_str() == other.as_str()
@@ -272,7 +258,7 @@ impl ToOwned for NodeIdRef {
     type Owned = NodeId;
 
     fn to_owned(&self) -> Self::Owned {
-        NodeId(self.0.to_string())
+        NodeId(Arc::from(&self.0))
     }
 }
 
@@ -321,7 +307,7 @@ mod tests {
 
     #[test]
     fn test_node_id() {
-        let node_id = NodeId::new("test-node".to_string());
+        let node_id = NodeId::from_str("test-node");
         assert_eq!(node_id.as_str(), "test-node");
         assert_eq!(node_id, NodeIdRef::from_str("test-node"));
     }
@@ -333,7 +319,7 @@ mod tests {
             node_id: NodeId,
         }
         let node = Node {
-            node_id: NodeId::from("test-node"),
+            node_id: NodeId::from_str("test-node"),
         };
         let serialized = serde_json::to_string(&node).unwrap();
         assert_eq!(serialized, r#"{"node_id":"test-node"}"#);

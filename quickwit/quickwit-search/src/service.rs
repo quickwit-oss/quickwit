@@ -25,18 +25,18 @@ use quickwit_proto::search::{
     FetchDocsRequest, FetchDocsResponse, GetKvRequest, Hit, LeafListFieldsRequest,
     LeafListTermsRequest, LeafListTermsResponse, LeafSearchRequest, LeafSearchResponse,
     ListFieldsRequest, ListFieldsResponse, ListTermsRequest, ListTermsResponse, PutKvRequest,
-    ReportSplitsRequest, ReportSplitsResponse, ScrollRequest, SearchPlanResponse, SearchRequest,
-    SearchResponse, SnippetRequest,
+    ReportSplitsRequest, ReportSplitsResponse, RootResourceStats, ScrollRequest,
+    SearchPlanResponse, SearchRequest, SearchResponse, SnippetRequest,
 };
 use quickwit_storage::{
-    MemorySizedCache, QuickwitCache, SplitCache, StorageCache, StorageResolver,
+    SearchSplitCache, StorageResolver, attach_storage_cache_access_trace, open_storage_cache,
 };
 use tantivy::aggregation::AggregationLimitsGuard;
 
+use crate::invoker::LambdaLeafSearchInvoker;
 use crate::leaf::multi_index_leaf_search;
 use crate::leaf_cache::{LeafSearchCache, PredicateCacheImpl};
-use crate::list_fields::{leaf_list_fields, root_list_fields};
-use crate::list_fields_cache::ListFieldsCache;
+use crate::list_fields::{ListFieldsCache, leaf_list_fields, root_list_fields};
 use crate::list_terms::{leaf_list_terms, root_list_terms};
 use crate::metrics_trackers::LeafSearchMetricsFuture;
 use crate::root::fetch_docs_phase;
@@ -132,6 +132,10 @@ pub trait SearchService: 'static + Send + Sync {
 
     /// Describe how a search would be processed.
     async fn search_plan(&self, request: SearchRequest) -> crate::Result<SearchPlanResponse>;
+
+    /// Returns the current load of this searcher node, expressed as the sum of job costs
+    /// across all queued and active tasks in the SearchPermitProvider.
+    async fn get_load(&self) -> usize;
 }
 
 impl SearchServiceImpl {
@@ -152,7 +156,8 @@ impl SearchServiceImpl {
     }
 }
 
-pub fn deserialize_doc_mapper(doc_mapper_str: &str) -> crate::Result<Arc<DocMapper>> {
+/// Deserializes a JSON-encoded doc mapper string into an `Arc<DocMapper>`.
+pub(crate) fn deserialize_doc_mapper(doc_mapper_str: &str) -> crate::Result<Arc<DocMapper>> {
     let doc_mapper = serde_json::from_str::<Arc<DocMapper>>(doc_mapper_str).map_err(|err| {
         SearchError::Internal(format!("failed to deserialize doc mapper: `{err}`"))
     })?;
@@ -165,7 +170,7 @@ impl SearchService for SearchServiceImpl {
         let search_result = root_search(
             &self.searcher_context,
             search_request,
-            self.metastore.clone(),
+            &self.metastore,
             &self.cluster_client,
         )
         .await?;
@@ -186,17 +191,18 @@ impl SearchService for SearchServiceImpl {
             .map(|req| req.split_offsets.len())
             .sum::<usize>();
 
-        LeafSearchMetricsFuture {
+        let tracked_future = LeafSearchMetricsFuture {
             tracked: multi_index_leaf_search(
                 self.searcher_context.clone(),
                 leaf_search_request,
-                &self.storage_resolver,
+                self.storage_resolver.clone(),
             ),
             start: Instant::now(),
             targeted_splits: num_splits,
             status: None,
-        }
-        .await
+        };
+        let timeout = self.searcher_context.searcher_config.leaf_request_timeout();
+        tokio::time::timeout(timeout, tracked_future).await?
     }
 
     async fn fetch_docs(
@@ -225,12 +231,8 @@ impl SearchService for SearchServiceImpl {
         &self,
         list_terms_request: ListTermsRequest,
     ) -> crate::Result<ListTermsResponse> {
-        let search_result = root_list_terms(
-            &list_terms_request,
-            self.metastore.clone(),
-            &self.cluster_client,
-        )
-        .await?;
+        let search_result =
+            root_list_terms(&list_terms_request, &self.metastore, &self.cluster_client).await?;
 
         Ok(search_result)
     }
@@ -249,7 +251,7 @@ impl SearchService for SearchServiceImpl {
         let leaf_search_response = leaf_list_terms(
             self.searcher_context.clone(),
             &search_request,
-            storage.clone(),
+            storage,
             &split_ids[..],
         )
         .await?;
@@ -284,12 +286,7 @@ impl SearchService for SearchServiceImpl {
         &self,
         list_fields_req: ListFieldsRequest,
     ) -> crate::Result<ListFieldsResponse> {
-        root_list_fields(
-            list_fields_req,
-            &self.cluster_client,
-            self.metastore.clone(),
-        )
-        .await
+        root_list_fields(list_fields_req, &self.cluster_client, &self.metastore).await
     }
 
     async fn leaf_list_fields(
@@ -302,10 +299,11 @@ impl SearchService for SearchServiceImpl {
         let split_ids = list_fields_req.split_offsets;
         leaf_list_fields(
             index_id,
+            &list_fields_req.field_patterns,
+            split_ids,
+            list_fields_req.limit,
+            self.searcher_context.clone(),
             storage,
-            &self.searcher_context,
-            &split_ids[..],
-            &list_fields_req.fields,
         )
         .await
     }
@@ -314,8 +312,12 @@ impl SearchService for SearchServiceImpl {
         &self,
         search_request: SearchRequest,
     ) -> crate::Result<SearchPlanResponse> {
-        let search_plan = search_plan(search_request, self.metastore.clone()).await?;
+        let search_plan = search_plan(search_request, &self.metastore).await?;
         Ok(search_plan)
+    }
+
+    async fn get_load(&self) -> usize {
+        self.searcher_context.search_permit_provider.get_load()
     }
 }
 
@@ -340,6 +342,7 @@ pub(crate) async fn scroll(
 
     let mut partial_hits = Vec::new();
     let mut scroll_context_modified = false;
+    let mut resource_stats: Option<RootResourceStats> = None;
 
     let cached_results = scroll_context.get_cached_partial_hits(start_doc..end_doc);
     partial_hits.extend_from_slice(cached_results);
@@ -349,7 +352,7 @@ pub(crate) async fn scroll(
             .cloned()
             .unwrap_or_else(|| current_scroll.search_after.clone());
         let cursor = start_doc + partial_hits.len() as u64;
-        scroll_context
+        resource_stats = scroll_context
             .load_batch_starting_at(cursor, search_after, cluster_client, searcher_context)
             .await?;
         partial_hits.extend_from_slice(scroll_context.get_cached_partial_hits(cursor..end_doc));
@@ -391,6 +394,10 @@ pub(crate) async fn scroll(
         aggregation_postcard: None,
         failed_splits: scroll_context.failed_splits,
         num_successful_splits: scroll_context.num_successful_splits,
+        // Populated only when this scroll page triggered an inner
+        // `search_partial_hits_phase`. Pure cache hits (served entirely from
+        // the scroll context) carry `None` because no leaf search ran.
+        resource_stats,
     })
 }
 /// [`SearcherContext`] provides a common set of variables
@@ -399,22 +406,23 @@ pub(crate) async fn scroll(
 pub struct SearcherContext {
     /// Searcher config.
     pub searcher_config: SearcherConfig,
-    /// Fast fields cache.
-    pub fast_fields_cache: Arc<dyn StorageCache>,
     /// Counting semaphore to limit concurrent leaf search split requests.
     pub search_permit_provider: SearchPermitProvider,
-    /// Split footer cache.
-    pub split_footer_cache: MemorySizedCache<String>,
     /// Per-split and per-query cache.
     pub leaf_search_cache: LeafSearchCache,
     /// Per-split and per-predicate cache.
     pub predicate_cache: Arc<PredicateCacheImpl>,
     /// Search split cache. `None` if no split cache is configured.
-    pub split_cache_opt: Option<Arc<SplitCache>>,
-    /// List fields cache. Caches the list fields response for a given split.
+    pub split_cache_opt: Option<Arc<SearchSplitCache>>,
+    /// Cache for split byte ranges, with optional disk storage.
+    pub storage_cache_opt: Option<feuer::Cache>,
+    /// List fields cache. Caches the raw fields-metadata blob for a given split.
     pub list_fields_cache: ListFieldsCache,
     /// The aggregation limits are passed to limit the memory usage.
+    /// This object is shared across all request.
     pub aggregation_limit: AggregationLimitsGuard,
+    /// Optional Lambda invoker for offloading leaf search to serverless functions.
+    pub lambda_invoker: Option<Arc<dyn LambdaLeafSearchInvoker>>,
 }
 
 impl std::fmt::Debug for SearcherContext {
@@ -430,21 +438,41 @@ impl SearcherContext {
     #[cfg(test)]
     pub fn for_test() -> SearcherContext {
         let searcher_config = SearcherConfig::default();
-        SearcherContext::new(searcher_config, None)
+        SearcherContext::new_without_invoker(searcher_config, None)
+    }
+
+    /// Creates a new searcher context without a lambda invoker.
+    pub fn new_without_invoker(
+        searcher_config: SearcherConfig,
+        split_cache_opt: Option<Arc<SearchSplitCache>>,
+    ) -> Self {
+        Self::new(
+            searcher_config,
+            split_cache_opt,
+            None::<Box<dyn LambdaLeafSearchInvoker>>,
+        )
     }
 
     /// Creates a new searcher context, given a searcher config, and an optional `SplitCache`.
-    pub fn new(searcher_config: SearcherConfig, split_cache_opt: Option<Arc<SplitCache>>) -> Self {
-        let global_split_footer_cache = MemorySizedCache::from_config(
-            &searcher_config.split_footer_cache,
-            &quickwit_storage::STORAGE_METRICS.split_footer_cache,
-        );
-        let leaf_search_split_semaphore = SearchPermitProvider::new(
+    pub fn new(
+        searcher_config: SearcherConfig,
+        split_cache_opt: Option<Arc<SearchSplitCache>>,
+        lambda_invoker: Option<impl LambdaLeafSearchInvoker + 'static>,
+    ) -> Self {
+        let leaf_search_split_semaphore = SearchPermitProvider::with_split_max_allocation(
             searcher_config.max_num_concurrent_split_searches,
             searcher_config.warmup_memory_budget,
+            searcher_config.effective_warmup_single_split_max_allocation(),
         );
-        let storage_long_term_cache =
-            Arc::new(QuickwitCache::new(&searcher_config.fast_field_cache));
+        let storage_cache_opt = searcher_config
+            .resolved_storage_cache()
+            .expect("invalid storage_cache config")
+            .filter(|config| config.disk_capacity.as_u64() == 0)
+            .map(|config| {
+                // Standalone and Lambda searchers do not run storage-cache initialization.
+                open_storage_cache(&config, &quickwit_storage::FeuerIoQueues::default())
+                    .expect("failed to initialize memory-only storage_cache")
+            });
         let leaf_search_cache = LeafSearchCache::new(&searcher_config.partial_request_cache);
         let predicate_cache = PredicateCacheImpl::new(&searcher_config.predicate_cache);
         let list_fields_cache = ListFieldsCache::new(&searcher_config.partial_request_cache);
@@ -453,21 +481,157 @@ impl SearcherContext {
             Some(searcher_config.aggregation_bucket_limit),
         );
 
+        let lambda_invoker =
+            lambda_invoker.map(|invoker| Arc::new(invoker) as Arc<dyn LambdaLeafSearchInvoker>);
+
         Self {
             searcher_config,
-            fast_fields_cache: storage_long_term_cache,
             predicate_cache: predicate_cache.into(),
             search_permit_provider: leaf_search_split_semaphore,
-            split_footer_cache: global_split_footer_cache,
             leaf_search_cache,
             list_fields_cache,
             split_cache_opt,
+            storage_cache_opt,
             aggregation_limit,
+            lambda_invoker,
         }
+    }
+
+    /// Open separate storage, partial-response, and predicate caches with shared disk I/O
+    /// queues. Must complete before publishing this context to search tasks. Disk initialization
+    /// failures fall back to memory only. Configuration and access-trace errors remain fatal.
+    pub async fn initialize_storage_caches(
+        &mut self,
+        resolver: &StorageResolver,
+    ) -> anyhow::Result<()> {
+        let config = &self.searcher_config;
+        let directory = config.storage_cache_directory.as_deref();
+        let storage_cache_config = config.resolved_storage_cache()?;
+        let partial_request_cache_config = config.partial_request_cache.storage_cache(directory)?;
+        let predicate_cache_config = config.predicate_cache.storage_cache(directory)?;
+        // Keep synchronous disk initialization off the async executor.
+        let (storage_cache, partial_request_cache, predicate_cache) =
+            tokio::task::spawn_blocking(move || {
+                let queues = quickwit_storage::FeuerIoQueues::default();
+                let storage_cache = match storage_cache_config {
+                    Some(config) => Some((open_storage_cache(&config, &queues)?, config)),
+                    None => None,
+                };
+                let partial_request_cache = match partial_request_cache_config {
+                    Some(config) => Some(quickwit_storage::FeuerCache::open(
+                        &config,
+                        &queues,
+                        "partial_response_cache",
+                        "partial_request",
+                        None,
+                        1,
+                        2 * 1024,
+                    )?),
+                    None => None,
+                };
+                let predicate_cache = match predicate_cache_config {
+                    Some(config) => Some(PredicateCacheImpl::open(&config, &queues)?),
+                    None => None,
+                };
+                anyhow::Ok((storage_cache, partial_request_cache, predicate_cache))
+            })
+            .await??;
+        if let Some((cache, config)) = storage_cache {
+            self.storage_cache_opt =
+                Some(attach_storage_cache_access_trace(cache, &config, resolver).await?);
+        }
+        if let Some(cache) = partial_request_cache {
+            self.leaf_search_cache = LeafSearchCache::with_feuer_cache(cache);
+        }
+        if let Some(cache) = predicate_cache {
+            self.predicate_cache = Arc::new(cache);
+        }
+        Ok(())
     }
 
     /// Returns the shared instance to track the aggregation memory usage.
     pub fn get_aggregation_limits(&self) -> AggregationLimitsGuard {
         self.aggregation_limit.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quickwit_config::SearcherConfig;
+    use quickwit_storage::StorageResolver;
+
+    use super::SearcherContext;
+
+    #[tokio::test]
+    async fn test_memory_caches_need_no_directory() {
+        let explicit: SearcherConfig = serde_json::from_value(serde_json::json!({
+            "storage_cache": {"disk_capacity": 0, "memory_capacity": "1MiB"},
+            "partial_request_cache": {"disk_capacity": 0, "memory_capacity": "1MiB"},
+            "predicate_cache": {"disk_capacity": 0, "memory_capacity": "1MiB"},
+        }))
+        .unwrap();
+        let disabled: SearcherConfig = serde_json::from_value(serde_json::json!({
+            "storage_cache": {"disk_capacity": 0, "memory_capacity": 0},
+            "partial_request_cache": {"disk_capacity": 0, "memory_capacity": 0},
+            "predicate_cache": {"disk_capacity": 0, "memory_capacity": 0},
+        }))
+        .unwrap();
+        for (config, enabled) in [
+            (SearcherConfig::default(), true),
+            (explicit, true),
+            (disabled, false),
+        ] {
+            let mut context = SearcherContext::new_without_invoker(config, None);
+            assert_eq!(context.storage_cache_opt.is_some(), enabled);
+            context
+                .initialize_storage_caches(&StorageResolver::unconfigured())
+                .await
+                .unwrap();
+            assert_eq!(context.storage_cache_opt.is_some(), enabled);
+            assert_eq!(context.predicate_cache.is_enabled(), enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_disk_cache_failures_allow_searcher_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join("file");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let config: SearcherConfig = serde_json::from_value(serde_json::json!({
+            "storage_cache_directory": blocked,
+            "storage_cache": {"disk_capacity": "8MiB", "memory_capacity": "1MiB"},
+            "partial_request_cache": {"disk_capacity": "8MiB", "memory_capacity": "2MiB"},
+            "predicate_cache": {"disk_capacity": "8MiB", "memory_capacity": "3MiB"},
+        }))
+        .unwrap();
+        let mut context = SearcherContext::new_without_invoker(config, None);
+        context
+            .initialize_storage_caches(&StorageResolver::unconfigured())
+            .await
+            .unwrap();
+        let storage_cache = context.storage_cache_opt.as_ref().unwrap();
+        assert_eq!(storage_cache.config().disk_capacity(), 0);
+        assert_eq!(storage_cache.config().memory_capacity(), 1024 * 1024);
+        assert!(context.predicate_cache.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn test_disk_predicate_cache_requires_a_directory() {
+        let mut config = SearcherConfig::default();
+        config.predicate_cache = serde_json::from_value(serde_json::json!({
+            "memory_capacity": "1MiB",
+            "disk_capacity": "8MiB",
+        }))
+        .unwrap();
+        let mut context = SearcherContext::new_without_invoker(config, None);
+        let error = context
+            .initialize_storage_caches(&StorageResolver::unconfigured())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("storage_cache_directory must be set")
+        );
     }
 }
