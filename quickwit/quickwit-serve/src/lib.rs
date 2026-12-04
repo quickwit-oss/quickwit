@@ -63,7 +63,8 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use quickwit_actors::{ActorExitStatus, ActorHandle, Mailbox, SpawnContext, Universe};
 use quickwit_cluster::{
-    Cluster, ClusterChange, ClusterChangeStream, ClusterNode, ListenerHandle, start_cluster_service,
+    Cluster, ClusterChange, ClusterChangeStream, ClusterNode, GossipTransport, ListenerHandle,
+    default_gossip_transport, start_cluster_service_with_env,
 };
 use quickwit_common::pubsub::{EventBroker, EventSubscriptionHandle};
 use quickwit_common::rate_limiter::RateLimiterSettings;
@@ -74,7 +75,7 @@ use quickwit_common::tower::{
     SmaRateEstimator, TimeoutLayer,
 };
 use quickwit_common::uri::Uri;
-use quickwit_common::{get_bool_from_env, spawn_named_task};
+use quickwit_common::{RuntimeEnv, get_bool_from_env, spawn_named_task};
 use quickwit_compaction::planner::CompactionPlanner;
 use quickwit_compaction::{
     CompactorService, notify_compactor_decommission, start_compactor_service,
@@ -121,8 +122,8 @@ use quickwit_search::{
 };
 use quickwit_storage::{SearchSplitCache, StorageResolver};
 pub use quickwit_telemetry_exporters::{EnvFilterReloadFn, do_nothing_env_filter_reload_fn};
-pub use quickwit_transport::reload_tls_cert;
-use tcp_listener::TcpListenerResolver;
+pub use quickwit_transport::{ChannelFactory, NetListenerResolver, reload_tls_cert};
+use tcp_listener::{TcpListenerResolver, TcpToNetListenerResolver};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tonic::codec::CompressionEncoding;
@@ -568,6 +569,28 @@ async fn shutdown_signal_handler(
     actor_exit_statuses
 }
 
+/// Pluggable network transport dependencies injected into [`ServeEnv`].
+pub struct ServeTransport {
+    /// Resolves bind addresses for the gRPC, REST, and health-check servers.
+    pub listener_resolver: Arc<dyn NetListenerResolver>,
+    /// Builds outbound gRPC channels to peer nodes in the cluster.
+    pub channel_factory: ChannelFactory,
+    /// Chitchat gossip transport (UDP in production, simulated in DST).
+    pub chitchat_transport: Box<dyn GossipTransport>,
+}
+
+/// Pluggable runtime environment (network transport, actor runtime handle, wall clock, and RNG)
+/// injected into [`serve_quickwit_with_env`].
+pub struct ServeEnv {
+    /// Network transport dependencies (listeners, peer gRPC connector, Chitchat gossip).
+    pub transport: ServeTransport,
+    /// Optional explicit Tokio runtime handle for the node's actor [`Universe`].
+    /// When `None` (production default), actors use the process-global runtime pool.
+    pub actor_runtime_handle_opt: Option<tokio::runtime::Handle>,
+    /// Injectable wall clock and RNG provider threaded into the node's cluster and actors.
+    pub runtime_env: RuntimeEnv,
+}
+
 pub async fn serve_quickwit(
     node_config: NodeConfig,
     runtimes_config: RuntimesConfig,
@@ -577,14 +600,59 @@ pub async fn serve_quickwit(
     shutdown_signal: BoxFutureInfaillible<()>,
     env_filter_reload_fn: EnvFilterReloadFn,
 ) -> anyhow::Result<HashMap<String, ActorExitStatus>> {
-    let cluster = start_cluster_service(&node_config)
-        .await
-        .context("failed to start cluster service")?;
+    let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
+    let serve_env = ServeEnv {
+        transport: ServeTransport {
+            listener_resolver: Arc::new(TcpToNetListenerResolver::new(tcp_listener_resolver)),
+            channel_factory,
+            chitchat_transport: default_gossip_transport(),
+        },
+        actor_runtime_handle_opt: None,
+        runtime_env: RuntimeEnv::default(),
+    };
+    serve_quickwit_with_env(
+        node_config,
+        runtimes_config,
+        metastore_resolver,
+        storage_resolver,
+        serve_env,
+        shutdown_signal,
+        env_filter_reload_fn,
+    )
+    .await
+}
+
+/// Starts a Quickwit node with an injected [`ServeEnv`] (for example `turmoil` + `VirtualClock`
+/// + seeded `RngProvider` in DST).
+pub async fn serve_quickwit_with_env(
+    node_config: NodeConfig,
+    runtimes_config: RuntimesConfig,
+    metastore_resolver: MetastoreResolver,
+    storage_resolver: StorageResolver,
+    serve_env: ServeEnv,
+    shutdown_signal: BoxFutureInfaillible<()>,
+    env_filter_reload_fn: EnvFilterReloadFn,
+) -> anyhow::Result<HashMap<String, ActorExitStatus>> {
+    let tcp_listener_resolver = serve_env.transport.listener_resolver;
+    let cluster = start_cluster_service_with_env(
+        &node_config,
+        serve_env.transport.chitchat_transport.as_ref(),
+        serve_env.transport.channel_factory,
+        serve_env.runtime_env.derive("cluster"),
+    )
+    .await
+    .context("failed to start cluster service")?;
 
     let event_broker = EventBroker::default();
     let indexer_pool = IndexerPool::default();
     let ingester_pool = IngesterPool::default();
-    let universe = Universe::new();
+    let universe = match serve_env.actor_runtime_handle_opt {
+        Some(runtime_handle) => Universe::with_runtime_handle_and_env(
+            runtime_handle,
+            serve_env.runtime_env.derive("actors"),
+        ),
+        None => Universe::with_runtime_env(serve_env.runtime_env.derive("actors")),
+    };
     let grpc_config = node_config.grpc_config.clone();
 
     // Instantiate the local metastore gRPC server for this node (the primary metastore, a

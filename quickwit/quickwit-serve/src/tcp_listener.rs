@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt;
 use std::net::SocketAddr;
 
 use quickwit_proto::tonic;
+use quickwit_transport::{NetListener, NetListenerResolver};
 use tokio::net::TcpListener;
 use tonic::async_trait;
 
@@ -23,8 +25,34 @@ use tonic::async_trait;
 /// This trait can be used to inject existing [`TcpListener`] instances to the
 /// Quickwit REST and gRPC servers when running them in tests.
 #[async_trait]
-pub trait TcpListenerResolver: Clone + Send + 'static {
+pub trait TcpListenerResolver: Clone + Send + Sync + 'static {
     async fn resolve(&self, addr: SocketAddr) -> anyhow::Result<TcpListener>;
+}
+
+/// Adapts any [`TcpListenerResolver`] to the generalized [`NetListenerResolver`] trait.
+pub struct TcpToNetListenerResolver<T> {
+    inner: T,
+}
+
+impl<T> TcpToNetListenerResolver<T> {
+    /// Wraps `inner` as a [`NetListenerResolver`].
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+}
+
+impl<T> fmt::Debug for TcpToNetListenerResolver<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("TcpToNetListenerResolver").finish()
+    }
+}
+
+#[async_trait]
+impl<T: TcpListenerResolver> NetListenerResolver for TcpToNetListenerResolver<T> {
+    async fn resolve(&self, bind_addr: SocketAddr) -> anyhow::Result<Box<dyn NetListener>> {
+        let tcp_listener = self.inner.resolve(bind_addr).await?;
+        Ok(Box::new(tcp_listener))
+    }
 }
 
 #[derive(Clone)]

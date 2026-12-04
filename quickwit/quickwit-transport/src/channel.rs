@@ -26,6 +26,8 @@ use tokio_rustls::TlsConnector;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
+use crate::net::TcpConnector;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How a [`ChannelFactory`] reaches peers.
@@ -51,6 +53,7 @@ enum TransportMode {
 pub struct ChannelFactory {
     keep_alive_opt: Option<KeepAliveConfig>,
     mode: TransportMode,
+    connector_opt: Option<Arc<dyn TcpConnector>>,
 }
 
 impl ChannelFactory {
@@ -58,11 +61,28 @@ impl ChannelFactory {
     /// config. Under mTLS (`verify_client_cert`) the client also presents a hot-reloadable identity
     /// toward peers (see [`crate::make_tls_client_config`]).
     pub fn for_grpc(grpc_config: &GrpcConfig) -> anyhow::Result<Self> {
+        Self::build(grpc_config, None)
+    }
+
+    /// Builds a [`ChannelFactory`] that dials peers through a custom [`TcpConnector`]
+    /// (for example a `turmoil`-backed simulated TCP connector).
+    pub fn with_connector(
+        grpc_config: &GrpcConfig,
+        connector: Arc<dyn TcpConnector>,
+    ) -> anyhow::Result<Self> {
+        Self::build(grpc_config, Some(connector))
+    }
+
+    fn build(
+        grpc_config: &GrpcConfig,
+        connector_opt: Option<Arc<dyn TcpConnector>>,
+    ) -> anyhow::Result<Self> {
         let keep_alive_opt = grpc_config.keep_alive.clone();
         let Some(tls_config) = &grpc_config.tls_config else {
             return Ok(Self {
                 keep_alive_opt,
                 mode: TransportMode::Plaintext,
+                connector_opt,
             });
         };
         let client_config = crate::tls::make_tls_client_config(tls_config)?;
@@ -79,6 +99,7 @@ impl ChannelFactory {
                 client_config,
                 expected_server_name,
             },
+            connector_opt,
         })
     }
 
@@ -105,30 +126,56 @@ impl ChannelFactory {
                 .http2_keep_alive_interval(*keep_alive.interval)
                 .keep_alive_timeout(*keep_alive.timeout);
         }
-        match &self.mode {
-            TransportMode::Plaintext => endpoint.connect_lazy(),
-            TransportMode::Tls {
-                client_config,
-                expected_server_name,
-            } => {
+        match (&self.mode, &self.connector_opt) {
+            (TransportMode::Plaintext, None) => endpoint.connect_lazy(),
+            (TransportMode::Plaintext, Some(connector)) => {
+                let connector = Arc::clone(connector);
+                endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
+                    let connector = Arc::clone(&connector);
+                    async move {
+                        let stream = connector.connect(socket_addr).await?;
+                        std::io::Result::Ok(TokioIo::new(stream))
+                    }
+                }))
+            }
+            (
+                TransportMode::Tls {
+                    client_config,
+                    expected_server_name,
+                },
+                connector_opt,
+            ) => {
+                let connector_opt = connector_opt.clone();
                 let tls_connector = TlsConnector::from(client_config.clone());
                 let server_name = match expected_server_name {
                     Some(server_name) => server_name.clone(),
                     None => ServerName::IpAddress(socket_addr.ip().into()),
                 };
                 endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
+                    let connector_opt = connector_opt.clone();
                     let tls_connector = tls_connector.clone();
                     let server_name = server_name.clone();
                     async move {
-                        let tcp_stream = TcpStream::connect(socket_addr).await?;
-                        // Set `TCP_NODELAY` to match tonic's built-in connector (default on); a
-                        // custom connector doesn't inherit it.
-                        tcp_stream.set_nodelay(true)?;
-                        let tls_stream = tls_connector.connect(server_name, tcp_stream).await?;
+                        let stream = dial_stream(connector_opt.as_deref(), socket_addr).await?;
+                        let tls_stream = tls_connector.connect(server_name, stream).await?;
                         std::io::Result::Ok(TokioIo::new(tls_stream))
                     }
                 }))
             }
         }
     }
+}
+
+async fn dial_stream(
+    connector_opt: Option<&dyn TcpConnector>,
+    socket_addr: SocketAddr,
+) -> std::io::Result<crate::net::BoxedNetStream> {
+    if let Some(connector) = connector_opt {
+        return connector.connect(socket_addr).await;
+    }
+    let tcp_stream = TcpStream::connect(socket_addr).await?;
+    // Set `TCP_NODELAY` to match tonic's built-in connector (default on); a custom connector
+    // doesn't inherit it.
+    tcp_stream.set_nodelay(true)?;
+    Ok(crate::net::BoxedNetStream::new(tcp_stream))
 }

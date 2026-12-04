@@ -8326,6 +8326,7 @@ version = "0.9.3"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "async-trait",
  "futures-util",
  "hyper-util",
  "quickwit-config",
