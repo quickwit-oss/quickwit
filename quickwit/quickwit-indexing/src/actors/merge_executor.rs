@@ -99,6 +99,7 @@ impl Handler<MergeScratch> for MergeExecutor {
             merge_scratch_directory,
             ..
         } = merge_scratch;
+        let is_standalone_compaction = matches!(merge_source, MergeSource::Operation(_));
         let merge_operation = merge_source.as_operation();
         // On nodes running the split compaction architecture, merge pipelines are ephemeral, and we
         // need to make sure there aren't too many CPU-bound operations occurring concurrently.
@@ -124,18 +125,14 @@ impl Handler<MergeScratch> for MergeExecutor {
                 match merge_res {
                     Ok(indexed_split) => Some(indexed_split),
                     Err(err) => {
-                        // A failure in a merge is a bit special.
-                        //
-                        // Instead of failing the pipeline, we just log it.
-                        // The idea is to limit the risk associated with a potential split of death.
-                        //
-                        // Such a split is now not tracked by the merge planner and won't undergo a
-                        // merge until the merge pipeline is restarted.
-                        //
-                        // With a merge policy that marks splits as mature after a day or so, this
-                        // limits the noise associated to those failed
-                        // merges.
                         error!(task=?merge_operation, err=?err, "failed to merge splits");
+                        if is_standalone_compaction {
+                            // Standalone compaction pipelines run a single merge task; fail the
+                            // pipeline so the planner records a failure instead of a false success.
+                            return Err(ActorExitStatus::Failure(err.into()));
+                        }
+                        // Legacy indexing-side merge pipelines swallow the error to isolate a
+                        // split of death until pipeline restart.
                         return Ok(());
                     }
                 }
@@ -191,6 +188,12 @@ impl Handler<MergeScratch> for MergeExecutor {
 fn combine_index_meta(mut index_metas: Vec<IndexMeta>) -> anyhow::Result<IndexMeta> {
     let mut union_index_meta = index_metas.pop().with_context(|| "only one IndexMeta")?;
     for index_meta in index_metas {
+        anyhow::ensure!(
+            index_meta.schema == union_index_meta.schema,
+            "attempted to merge splits with different Tantivy schemas (expected {} fields, got {})",
+            union_index_meta.schema.num_fields(),
+            index_meta.schema.num_fields(),
+        );
         union_index_meta.segments.extend(index_meta.segments);
     }
     Ok(union_index_meta)
@@ -627,6 +630,67 @@ mod tests {
         let range = merge_time_range(&[split]).unwrap();
         assert_eq!(range.start().into_timestamp_nanos(), i64::MIN);
         assert_eq!(range.end().into_timestamp_nanos(), i64::MAX);
+    }
+
+    #[test]
+    fn test_combine_index_meta_rejects_mismatched_schemas() {
+        let mut schema_a = tantivy::schema::Schema::builder();
+        schema_a.add_text_field("body", tantivy::schema::TEXT);
+        let meta_a = Index::create_in_ram(schema_a.build()).load_metas().unwrap();
+
+        let mut schema_b = tantivy::schema::Schema::builder();
+        schema_b.add_text_field("body", tantivy::schema::TEXT);
+        schema_b.add_text_field("extra_tag", tantivy::schema::STRING);
+        let meta_b = Index::create_in_ram(schema_b.build()).load_metas().unwrap();
+
+        let err = combine_index_meta(vec![meta_a, meta_b]).unwrap_err();
+        assert!(
+            err.to_string().contains("different Tantivy schemas"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_executor_standalone_compaction_fails_on_merge_error() -> anyhow::Result<()>
+    {
+        let universe = Universe::new();
+        let (merge_packager_mailbox, _merge_packager_inbox) = universe.create_test_mailbox();
+        let pipeline_id = MergePipelineId {
+            node_id: NodeId::from_str("test-node"),
+            index_uid: quickwit_proto::types::IndexUid::for_test("test-index", 0),
+            source_id: "test-source".to_string(),
+        };
+        let metastore = MetastoreServiceClient::from_mock(
+            quickwit_proto::metastore::MockMetastoreService::new(),
+        );
+        let doc_mapper = Arc::new(quickwit_doc_mapper::default_doc_mapper_for_test());
+        let merge_executor = MergeExecutor::new(
+            pipeline_id,
+            metastore,
+            doc_mapper,
+            IoControls::default(),
+            merge_packager_mailbox,
+            Some(Arc::new(Semaphore::new(1))),
+        );
+        let (merge_executor_mailbox, merge_executor_handle) =
+            universe.spawn_builder().spawn(merge_executor);
+        let merge_scratch_directory = TempDirectory::for_test();
+        let downloaded_splits_directory =
+            merge_scratch_directory.named_temp_child("downloaded-splits-")?;
+        let merge_scratch = MergeScratch {
+            merge_source: MergeSource::Operation(MergeOperation::new_merge_operation(Vec::new())),
+            tantivy_dirs: Vec::new(),
+            merge_scratch_directory,
+            downloaded_splits_directory,
+        };
+        merge_executor_mailbox.send_message(merge_scratch).await?;
+        let (exit_status, _) = merge_executor_handle.join().await;
+        assert!(
+            matches!(exit_status, ActorExitStatus::Failure(_)),
+            "expected Failure exit status, got {exit_status:?}"
+        );
+        universe.assert_quit().await;
+        Ok(())
     }
 
     #[tokio::test]

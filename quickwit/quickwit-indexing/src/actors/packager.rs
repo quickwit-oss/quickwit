@@ -284,13 +284,29 @@ fn create_packaged_split(
 
     let fields_metadata = split.index.fields_metadata()?;
 
+    let searcher = index_reader.searcher();
+    let split_schema = searcher.schema();
     let mut tags = BTreeSet::default();
     for named_field in tag_fields {
-        let inverted_indexes = index_reader
-            .searcher()
+        let Ok(field) = split_schema.get_field(&named_field.name) else {
+            continue;
+        };
+        if split_schema
+            .get_field_entry(field)
+            .field_type()
+            .value_type()
+            != named_field.field_type.value_type()
+        {
+            warn!(
+                field_name = %named_field.name,
+                "skipping tag extraction because split field type differs from doc mapper"
+            );
+            continue;
+        }
+        let inverted_indexes = searcher
             .segment_readers()
             .iter()
-            .map(|segment| segment.inverted_index(named_field.field))
+            .map(|segment| segment.inverted_index(field))
             .collect::<Result<Vec<_>, _>>()?;
 
         match try_extract_terms(named_field, &inverted_indexes, MAX_VALUES_PER_TAG_FIELD) {
@@ -611,6 +627,62 @@ mod tests {
                     ..=DateTime::from_timestamp_secs(1628203640)
             )
         );
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_packager_skips_missing_and_resolves_reordered_tag_fields() -> anyhow::Result<()> {
+        quickwit_common::setup_logging_for_tests();
+        let universe = Universe::with_accelerated_time();
+        let (mailbox, inbox) = universe.create_test_mailbox();
+        let indexed_split =
+            make_indexed_split_for_test(&[DateTime::from_timestamp_secs(1628203589)])?;
+
+        // Simulate a newer DocMapper whose schema has an extra field ahead of `tag_str`
+        // (shifting its Field ID) and a new tag field whose Field ID is out of bounds
+        // for the older split's schema.
+        let mut newer_schema_builder = Schema::builder();
+        newer_schema_builder.add_text_field("added_earlier", TEXT);
+        let shifted_tag_str = newer_schema_builder.add_text_field("tag_str", STRING);
+        for idx in 0..8 {
+            newer_schema_builder.add_text_field(&format!("pad_{idx}"), STRING);
+        }
+        let missing_tag = newer_schema_builder.add_text_field("newly_added_tag", STRING);
+        let newer_schema = newer_schema_builder.build();
+        assert!(missing_tag.field_id() >= indexed_split.index.schema().num_fields() as u32);
+        assert_ne!(
+            shifted_tag_str,
+            indexed_split.index.schema().get_field("tag_str")?
+        );
+
+        let tag_fields = get_tag_fields(newer_schema, &["tag_str", "newly_added_tag"]);
+        let packager = Packager::new("MergePackager", tag_fields, mailbox);
+        let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
+        packager_mailbox
+            .send_message(IndexedSplitBatch {
+                splits: vec![indexed_split],
+                checkpoint_delta_opt: None,
+                publish_lock: PublishLock::default(),
+                merge_task_opt: None,
+                batch_parent_span: Span::none(),
+            })
+            .await?;
+        assert_eq!(
+            packager_handle.process_pending_and_observe().await.obs_type,
+            ObservationType::Alive
+        );
+        let packaged_splits = inbox.drain_for_test();
+        assert_eq!(packaged_splits.len(), 1);
+        let packaged_split = packaged_splits[0]
+            .downcast_ref::<PackagedSplitBatch>()
+            .unwrap();
+        let tags: Vec<&str> = packaged_split.splits[0]
+            .tags
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tags, &["tag_str!", "tag_str:value"]);
         universe.assert_quit().await;
         Ok(())
     }
