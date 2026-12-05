@@ -64,6 +64,7 @@ struct InFlightCompaction {
 struct FailedSplitState {
     attempts: u32,
     retry_after: Option<Instant>,
+    seq: u64,
 }
 
 /// Tracks all split-level state for the compaction planner:
@@ -77,6 +78,9 @@ pub struct CompactionState {
     in_flight_split_ids: HashSet<SplitId>,
     pending_operations: PendingOperations,
     failed_splits: HashMap<SplitId, FailedSplitState>,
+    failed_splits_order: VecDeque<(SplitId, u64)>,
+    released_failed_splits: VecDeque<(SplitId, u64)>,
+    next_failed_seq: u64,
     quarantined_split_ids: HashSet<SplitId>,
     quarantined_order: VecDeque<SplitId>,
 }
@@ -129,11 +133,42 @@ impl CompactionState {
     }
 
     pub(crate) fn release_expired_backoffs_at(&mut self, now: Instant) {
-        for state in self.failed_splits.values_mut() {
+        for (split_id, state) in &mut self.failed_splits {
             if let Some(retry_after) = state.retry_after
                 && now >= retry_after
             {
                 state.retry_after = None;
+                self.released_failed_splits
+                    .push_back((split_id.clone(), state.seq));
+            }
+        }
+        if self.released_failed_splits.len() > MAX_FAILED_SPLITS * 2 {
+            self.released_failed_splits.retain(|(id, seq)| {
+                matches!(
+                    self.failed_splits.get(id),
+                    Some(state) if state.seq == *seq && state.retry_after.is_none()
+                )
+            });
+        }
+    }
+
+    fn evict_one_failed_split(&mut self) {
+        while let Some((evict_id, seq)) = self.released_failed_splits.pop_front() {
+            if matches!(
+                self.failed_splits.get(&evict_id),
+                Some(state) if state.seq == seq && state.retry_after.is_none()
+            ) {
+                self.failed_splits.remove(&evict_id);
+                return;
+            }
+        }
+        while let Some((evict_id, seq)) = self.failed_splits_order.pop_front() {
+            if matches!(
+                self.failed_splits.get(&evict_id),
+                Some(state) if state.seq == seq
+            ) {
+                self.failed_splits.remove(&evict_id);
+                return;
             }
         }
     }
@@ -157,23 +192,35 @@ impl CompactionState {
             self.quarantine_split(split_id);
             return;
         }
-        if !self.failed_splits.contains_key(&split_id)
-            && self.failed_splits.len() >= MAX_FAILED_SPLITS
-            && let Some(evict_id) = self
-                .failed_splits
-                .iter()
-                .find_map(|(id, state)| state.retry_after.is_none().then(|| id.clone()))
-        {
-            self.failed_splits.remove(&evict_id);
+        if !self.failed_splits.contains_key(&split_id) {
+            while self.failed_splits.len() >= MAX_FAILED_SPLITS {
+                let before = self.failed_splits.len();
+                self.evict_one_failed_split();
+                if self.failed_splits.len() >= before {
+                    break;
+                }
+            }
         }
+        let seq = self.next_failed_seq;
+        self.next_failed_seq += 1;
         let backoff = INITIAL_FAILURE_BACKOFF.saturating_mul(2u32.saturating_pow(attempts - 1));
         self.failed_splits.insert(
-            split_id,
+            split_id.clone(),
             FailedSplitState {
                 attempts,
                 retry_after: Some(now + backoff),
+                seq,
             },
         );
+        self.failed_splits_order.push_back((split_id, seq));
+        if self.failed_splits_order.len() > MAX_FAILED_SPLITS * 2 {
+            self.failed_splits_order.retain(|(id, seq)| {
+                matches!(
+                    self.failed_splits.get(id),
+                    Some(state) if state.seq == *seq
+                )
+            });
+        }
     }
 
     fn quarantine_split(&mut self, split_id: SplitId) {
@@ -676,5 +723,42 @@ mod tests {
         let rest = state.pop_pending(100);
         assert_eq!(rest.len(), total_pending - 1);
         assert!(state.pending_operations.is_empty());
+    }
+
+    #[test]
+    fn test_failed_splits_evicts_released_before_active_when_at_capacity() {
+        let mut state = CompactionState::default();
+        let start = Instant::now();
+
+        state.record_split_failure(SplitId::from("released-0"), start);
+        state.release_expired_backoffs_at(start + INITIAL_FAILURE_BACKOFF);
+        assert!(!state.is_split_tracked("released-0"));
+
+        let later = start + INITIAL_FAILURE_BACKOFF + Duration::from_secs(1);
+        for idx in 1..MAX_FAILED_SPLITS {
+            state.record_split_failure(SplitId::from(format!("active-{idx}")), later);
+        }
+        assert_eq!(state.failed_splits.len(), MAX_FAILED_SPLITS);
+
+        state.record_split_failure(SplitId::from("new-failure"), later);
+        assert_eq!(state.failed_splits.len(), MAX_FAILED_SPLITS);
+        assert!(!state.failed_splits.contains_key("released-0"));
+        assert!(state.failed_splits.contains_key("active-1"));
+        assert!(state.is_split_tracked("new-failure"));
+    }
+
+    #[test]
+    fn test_failed_splits_stays_bounded_when_all_entries_active() {
+        let mut state = CompactionState::default();
+        let now = Instant::now();
+
+        for idx in 0..(MAX_FAILED_SPLITS + 256) {
+            state.record_split_failure(SplitId::from(format!("split-{idx}")), now);
+        }
+
+        assert_eq!(state.failed_splits.len(), MAX_FAILED_SPLITS);
+        assert!(!state.failed_splits.contains_key("split-0"));
+        assert!(!state.failed_splits.contains_key("split-255"));
+        assert!(state.is_split_tracked(&format!("split-{}", MAX_FAILED_SPLITS + 255)));
     }
 }
