@@ -223,6 +223,7 @@ impl CompactionPlanner {
     }
 
     async fn scan_and_plan(&mut self) -> Result<()> {
+        self.state.release_expired_backoffs();
         let new_splits = self.scan_metastore().await?;
         self.ingest_splits(new_splits).await;
         self.run_merge_policies();
@@ -310,7 +311,7 @@ fn build_task_assignment(
 mod tests {
     use std::collections::HashSet;
     use std::ops::Bound;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test};
     use quickwit_common::ServiceStream;
@@ -578,11 +579,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_failed_task_is_retracked_on_next_scan() {
-        // After a worker reports failure (or times out), planner-local
-        // tracking is cleared. Because there is no cursor, the next scan
-        // rediscovers the still-Published, still-immature splits and
-        // re-tracks them.
+    async fn test_failed_task_is_retracked_after_backoff_and_quarantined() {
+        // After a worker reports failure (or times out), the splits enter
+        // exponential backoff so they are not re-planned immediately. Once the
+        // backoff expires, the next scan rediscovers them until they reach
+        // MAX_COMPACTION_FAILURES and are quarantined.
         let index_metadata = test_index_metadata_with_merge_factor_2();
         let index_metadata_response = test_index_metadata_response(&index_metadata);
         let index_uid = index_metadata.index_uid.clone();
@@ -594,8 +595,18 @@ mod tests {
         let splits_clone = splits.clone();
 
         let mut mock = MockMetastoreService::new();
-        mock.expect_list_splits().returning(move |_| {
-            let response = ListSplitsResponse::try_from_splits(splits_clone.clone()).unwrap();
+        mock.expect_list_splits().returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            let remaining: Vec<Split> = splits_clone
+                .iter()
+                .filter(|s| {
+                    !query
+                        .excluded_split_ids
+                        .contains(&s.split_metadata.split_id)
+                })
+                .cloned()
+                .collect();
+            let response = ListSplitsResponse::try_from_splits(remaining).unwrap();
             Ok(ServiceStream::from(vec![Ok(response)]))
         });
         mock.expect_index_metadata()
@@ -607,27 +618,37 @@ mod tests {
         );
         let node_id = NodeId::from_str("worker-1");
 
-        planner.scan_and_plan().await.unwrap();
-        let assignments = planner.assign_tasks(&node_id, 10);
-        assert_eq!(assignments.len(), 1);
-        let task_id = assignments[0].task_id.clone();
-        assert!(planner.state.is_split_tracked("s1"));
-        assert!(planner.state.is_split_tracked("s2"));
+        for attempt in 1..=crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+            planner.scan_and_plan().await.unwrap();
+            let assignments = planner.assign_tasks(&node_id, 10);
+            assert_eq!(assignments.len(), 1);
+            let task_id = assignments[0].task_id.clone();
 
-        // Worker reports failure; planner forgets the splits.
+            planner
+                .state
+                .process_failures(&[quickwit_proto::compaction::CompactionFailure {
+                    task_id,
+                    error_message: "boom".to_string(),
+                }]);
+            // Immediately after failure, splits are backed off and excluded from scans.
+            planner.scan_and_plan().await.unwrap();
+            assert!(planner.assign_tasks(&node_id, 10).is_empty());
+
+            if attempt < crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+                let backoff = crate::planner::compaction_state::INITIAL_FAILURE_BACKOFF
+                    .saturating_mul(2u32.saturating_pow(attempt - 1));
+                planner
+                    .state
+                    .release_expired_backoffs_at(Instant::now() + backoff);
+            }
+        }
+
+        // Even after a long wait, quarantined splits are not re-assigned.
         planner
             .state
-            .process_failures(&[quickwit_proto::compaction::CompactionFailure {
-                task_id,
-                error_message: "boom".to_string(),
-            }]);
-        assert!(!planner.state.is_split_tracked("s1"));
-        assert!(!planner.state.is_split_tracked("s2"));
-
-        // Next scan rediscovers them and re-tracks them.
+            .release_expired_backoffs_at(Instant::now() + Duration::from_hours(24));
         planner.scan_and_plan().await.unwrap();
-        assert!(planner.state.is_split_tracked("s1"));
-        assert!(planner.state.is_split_tracked("s2"));
+        assert!(planner.assign_tasks(&node_id, 10).is_empty());
     }
 
     /// Helper: creates a planner with merge_factor=2, ingests the given splits,
