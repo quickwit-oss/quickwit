@@ -116,8 +116,8 @@ use quickwit_proto::metastore::{
 use quickwit_proto::search::ReportSplitsRequest;
 use quickwit_proto::types::NodeId;
 use quickwit_search::{
-    SearchJobPlacer, SearchService, SearchServiceClient, SearcherContext, SearcherNode,
-    SearcherPool, create_search_client_from_channel, start_searcher_service,
+    DisabledSearchService, SearchJobPlacer, SearchService, SearchServiceClient, SearcherContext,
+    SearcherNode, SearcherPool, create_search_client_from_channel, start_searcher_service,
 };
 use quickwit_storage::{SearchSplitCache, StorageResolver};
 pub use quickwit_telemetry_exporters::{EnvFilterReloadFn, do_nothing_env_filter_reload_fn};
@@ -199,9 +199,7 @@ struct QuickwitServices {
     pub otlp_logs_service_opt: Option<OtlpGrpcLogsService>,
 
     pub otlp_traces_service_opt: Option<OtlpGrpcTracesService>,
-    /// We do have a search service even on nodes that are not running `search`.
-    /// It is only used to serve the rest API calls and will only execute
-    /// the root requests.
+    /// Uses [`DisabledSearchService`] when `QuickwitService::Searcher` is disabled on this node.
     pub search_service: Arc<dyn SearchService>,
 
     pub env_filter_reload_fn: EnvFilterReloadFn,
@@ -728,22 +726,23 @@ pub async fn serve_quickwit(
         }
     }
 
-    let search_split_cache_opt: Option<Arc<SearchSplitCache>> =
-        if let Some(split_cache_limits) = node_config.searcher_config.split_cache {
-            let search_split_cache = SearchSplitCache::with_root_path(
-                node_config.data_dir_path.join("searcher-split-cache"),
-                storage_resolver.clone(),
-                split_cache_limits,
-            )
-            .context("failed to load searcher split cache")?;
-            Some(search_split_cache)
-        } else {
-            None
-        };
+    let searcher_context_opt = if node_config.is_service_enabled(QuickwitService::Searcher) {
+        let search_split_cache_opt: Option<Arc<SearchSplitCache>> =
+            if let Some(split_cache_limits) = node_config.searcher_config.split_cache {
+                let search_split_cache = SearchSplitCache::with_root_path(
+                    node_config.data_dir_path.join("searcher-split-cache"),
+                    storage_resolver.clone(),
+                    split_cache_limits,
+                )
+                .context("failed to load searcher split cache")?;
+                Some(search_split_cache)
+            } else {
+                None
+            };
 
-    // Initialize Lambda invoker if enabled and searcher service is running
-    let mut searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
-        if let Some(lambda_config) = &node_config.searcher_config.lambda {
+        // Initialize Lambda invoker if enabled and searcher service is running
+        let mut searcher_context = if let Some(lambda_config) = &node_config.searcher_config.lambda
+        {
             #[cfg(feature = "lambda")]
             {
                 info!("initializing AWS Lambda invoker for search");
@@ -766,22 +765,16 @@ pub async fn serve_quickwit(
                 node_config.searcher_config.clone(),
                 search_split_cache_opt,
             )
-        }
-    } else {
-        SearcherContext::new_without_invoker(
-            node_config.searcher_config.clone(),
-            search_split_cache_opt,
-        )
-    };
+        };
 
-    if node_config.is_service_enabled(QuickwitService::Searcher) {
         searcher_context
             .initialize_storage_caches(&storage_resolver)
             .await
             .context("failed to open searcher storage caches")?;
-    }
-
-    let searcher_context = Arc::new(searcher_context);
+        Some(Arc::new(searcher_context))
+    } else {
+        None
+    };
 
     let read_replica_metastore_client_opt = local_metastore_server
         .resolve_read_only_client(&cluster, &node_config)
@@ -808,7 +801,7 @@ pub async fn serve_quickwit(
         // metastore RPCs are proxied
         search_metastore_client.clone(),
         storage_resolver.clone(),
-        searcher_context,
+        searcher_context_opt,
     )
     .await
     .context("failed to start searcher service")?;
@@ -1324,18 +1317,23 @@ async fn setup_searcher(
     cluster_change_stream: ClusterChangeStream,
     metastore: MetastoreServiceClient,
     storage_resolver: StorageResolver,
-    searcher_context: Arc<SearcherContext>,
+    searcher_context_opt: Option<Arc<SearcherContext>>,
 ) -> anyhow::Result<(SearchJobPlacer, Arc<dyn SearchService>)> {
     let searcher_pool = SearcherPool::default();
     let search_job_placer = SearchJobPlacer::new(searcher_pool.clone());
 
-    let search_service = start_searcher_service(
-        metastore,
-        storage_resolver,
-        search_job_placer.clone(),
-        searcher_context,
-    )
-    .await?;
+    let search_service: Arc<dyn SearchService> =
+        if let Some(searcher_context) = searcher_context_opt {
+            start_searcher_service(
+                metastore,
+                storage_resolver,
+                search_job_placer.clone(),
+                searcher_context,
+            )
+            .await?
+        } else {
+            Arc::new(DisabledSearchService)
+        };
     let search_service_clone = search_service.clone();
     let max_message_size = node_config.grpc_config.max_message_size;
     let request_timeout = node_config.searcher_config.request_timeout();
@@ -1927,7 +1925,7 @@ mod tests {
             change_stream,
             metastore,
             storage_resolver,
-            searcher_context,
+            Some(searcher_context),
         )
         .await
         .unwrap();
@@ -1984,6 +1982,42 @@ mod tests {
         change_stream_tx.send(ClusterChange::Add(node)).unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
 
+        let searcher_client = search_job_placer
+            .assign_job(DummyJob("job-1".to_string()), &HashSet::new())
+            .await
+            .unwrap();
+        assert!(!searcher_client.is_local());
+
+        // Without a searcher context, search requests fail as unavailable while remote searchers
+        // are still tracked in the pool.
+        let (change_stream, change_stream_tx) = ClusterChangeStream::new_unbounded();
+        let (search_job_placer, disabled_search_service) = setup_searcher(
+            &node_config,
+            change_stream,
+            metastore_for_test(),
+            StorageResolver::unconfigured(),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = disabled_search_service
+            .root_search(Default::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, quickwit_search::SearchError::Unavailable(_)));
+        let remote_node = ClusterNode::for_test(
+            "node-2",
+            1338,
+            false,
+            &["searcher"],
+            &[],
+            IngesterStatus::Ready,
+        )
+        .await;
+        change_stream_tx
+            .send(ClusterChange::Add(remote_node))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
         let searcher_client = search_job_placer
             .assign_job(DummyJob("job-1".to_string()), &HashSet::new())
             .await
