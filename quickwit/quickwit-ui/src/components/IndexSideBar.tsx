@@ -80,6 +80,12 @@ function IndexAutocomplete(props: IndexMetadataProps) {
     setValue(props.indexMetadata);
   }, [props.indexMetadata]);
 
+  useEffect(() => {
+    if (props.indexLoadFailed) {
+      setValue(props.indexMetadata);
+    }
+  }, [props.indexLoadFailed, props.indexMetadata]);
+
   return (
     <Autocomplete
       size="small"
@@ -135,6 +141,7 @@ function IndexAutocomplete(props: IndexMetadataProps) {
 
 export interface IndexMetadataProps {
   indexMetadata: null | IndexMetadata;
+  indexLoadFailed?: boolean;
   onIndexMetadataUpdate(indexMetadata: IndexMetadata | null): void;
 }
 

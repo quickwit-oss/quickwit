@@ -510,13 +510,13 @@ test("cancels a pending history restore when another index is selected", async (
     return Promise.reject(new Error(`Unexpected index ${id}`));
   });
 
-  const router = createMemoryRouter([{ path: "/search", element: <SearchView /> }], {
-    initialEntries: [
-      "/search?index_id=index-b",
-      "/search?index_id=index-a",
-    ],
-    initialIndex: 1,
-  });
+  const router = createMemoryRouter(
+    [{ path: "/search", element: <SearchView /> }],
+    {
+      initialEntries: ["/search?index_id=index-b", "/search?index_id=index-a"],
+      initialIndex: 1,
+    },
+  );
   render(
     <LocalStorageProvider>
       <RouterProvider router={router} />
@@ -545,4 +545,127 @@ test("cancels a pending history restore when another index is selected", async (
   );
   expect(screen.getByRole("combobox", { name: "Max hits" })).toBeEnabled();
   expect(resolveB).toBeDefined();
+});
+
+test("retries a failed initial index metadata load and preserves pending edits", async () => {
+  const index = {
+    metadata: {
+      index_config: {
+        index_id: "my-new-fresh-index-id",
+        index_uri: "my-new-fresh-index-uri",
+        indexing_settings: {},
+        doc_mapping: { field_mappings: [] },
+      },
+    },
+    splits: [],
+  };
+  Client.prototype.getIndex
+    .mockRejectedValueOnce({ status: 503, message: "Service unavailable" })
+    .mockResolvedValueOnce(index);
+
+  const { router } = renderSearch(`${searchUrl}&ui_max_hits=50`);
+
+  expect(await screen.findByText(/Service unavailable/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
+  expect(screen.getByRole("combobox", { name: "Max hits" })).toBeDisabled();
+
+  expect(mockEditorOnChange).not.toBeNull();
+  await act(async () => {
+    mockEditorOnChange("level:ERROR");
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+  expect(await screen.findByText(/This is an info log/)).toBeInTheDocument();
+  expect(Client.prototype.getIndex).toHaveBeenCalledTimes(2);
+  expect(Client.prototype.search).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      indexId: "my-new-fresh-index-id",
+      query: "level:ERROR",
+      maxHits: 50,
+    }),
+    null,
+  );
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
+  expect(screen.getByRole("combobox", { name: "Max hits" })).toBeEnabled();
+  expect(
+    screen.queryByRole("button", { name: "Retry" }),
+  ).not.toBeInTheDocument();
+  expect(new URLSearchParams(router.state.location.search).get("query")).toBe(
+    "level:ERROR",
+  );
+  expect(
+    new URLSearchParams(router.state.location.search).get("ui_max_hits"),
+  ).toBe("50");
+});
+
+test("recovers by re-selecting the same index after a transient metadata failure", async () => {
+  const makeIndex = (id) => ({
+    metadata: {
+      index_config: {
+        index_id: id,
+        index_uri: `${id}-uri`,
+        indexing_settings: {},
+        doc_mapping: { field_mappings: [] },
+      },
+    },
+    splits: [],
+  });
+  const indexA = makeIndex("index-a");
+  const indexB = makeIndex("index-b");
+  let indexBAttempts = 0;
+
+  Client.prototype.listIndexes.mockImplementation(() =>
+    Promise.resolve([indexA.metadata, indexB.metadata]),
+  );
+  Client.prototype.getIndex.mockImplementation((id) => {
+    if (id === "index-a") {
+      return Promise.resolve(indexA);
+    }
+    if (id === "index-b") {
+      indexBAttempts += 1;
+      if (indexBAttempts === 1) {
+        return Promise.reject({ status: 503, message: "Transient failure" });
+      }
+      return Promise.resolve(indexB);
+    }
+    return Promise.reject(new Error(`Unexpected index ${id}`));
+  });
+  Client.prototype.search.mockImplementation(async ({ indexId }) => ({
+    num_hits: 1,
+    hits: [{ body: `Result from ${indexId}` }],
+    elapsed_time_micros: 10,
+    errors: [],
+  }));
+
+  renderSearch("/search?index_id=index-a");
+  expect(await screen.findByText(/Result from index-a/)).toBeInTheDocument();
+
+  // Select index-b; metadata load fails transiently.
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("option", { name: "index-b" }));
+  expect(await screen.findByText(/Transient failure/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
+  expect(screen.getByRole("combobox", { name: "Max hits" })).toBeDisabled();
+
+  // Re-selecting the same index retries getIndex without switching or reloading.
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("option", { name: "index-b" }));
+
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Run" })).toBeEnabled(),
+  );
+  expect(indexBAttempts).toBe(2);
+  expect(screen.getByRole("combobox", { name: "Max hits" })).toBeEnabled();
+  expect(screen.queryByText(/Transient failure/)).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Retry" }),
+  ).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Run" }));
+  expect(await screen.findByText(/Result from index-b/)).toBeInTheDocument();
+  expect(Client.prototype.search).toHaveBeenLastCalledWith(
+    expect.objectContaining({ indexId: "index-b" }),
+    null,
+  );
 });

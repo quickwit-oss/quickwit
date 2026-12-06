@@ -72,6 +72,8 @@ function SearchView() {
   );
   const [searchError, setSearchError] = useState<null | ResponseError>(null);
   const [queryRunning, setQueryRunning] = useState(false);
+  const [indexLoadAttempt, setIndexLoadAttempt] = useState(0);
+  const [indexLoadFailed, setIndexLoadFailed] = useState(false);
   const [searchRequest, setSearchRequest] = useState<SearchRequest>(
     hasSearchParams(location.search)
       ? parseSearchUrl(location.search)
@@ -141,15 +143,48 @@ function SearchView() {
       },
     );
   };
+  const retryIndexLoad = () => {
+    if (
+      !requestedIndexId ||
+      index?.metadata.index_config.index_id === requestedIndexId
+    ) {
+      return;
+    }
+    setIndexLoadFailed(false);
+    setSearchError(null);
+    setQueryRunning(Boolean(pendingUrlSearch.current));
+    setIndexLoadAttempt((attempt) => attempt + 1);
+  };
   const onIndexMetadataUpdate = (indexMetadata: IndexMetadata | null) => {
-    pendingUrlSearch.current = null;
-    setQueryRunning(false);
+    const nextIndexId =
+      indexMetadata === null ? null : indexMetadata.index_config.index_id;
+    const loadedIndexId = index?.metadata.index_config.index_id ?? null;
+    if (nextIndexId === loadedIndexId && nextIndexId === requestedIndexId) {
+      return;
+    }
+    const retryingPendingUrlSearch =
+      nextIndexId !== null && pendingUrlSearch.current?.indexId === nextIndexId;
+    if (!retryingPendingUrlSearch) {
+      pendingUrlSearch.current = null;
+    }
+    searchSequence.current += 1;
+    setQueryRunning(retryingPendingUrlSearch);
+    setSearchError(null);
+    setIndexLoadFailed(false);
+    if (nextIndexId === null) {
+      setIndex(null);
+    } else if (nextIndexId === requestedIndexId) {
+      setIndexLoadAttempt((attempt) => attempt + 1);
+    }
     setSearchRequest((previousRequest) => {
-      updateSearchRequestWithIndex(index, previousRequest);
+      if (retryingPendingUrlSearch) {
+        return previousRequest;
+      }
+      const updatedRequest = { ...previousRequest };
+      updateSearchRequestWithIndex(index, updatedRequest);
       return {
-        ...previousRequest,
-        indexId:
-          indexMetadata === null ? null : indexMetadata.index_config.index_id,
+        ...updatedRequest,
+        indexId: nextIndexId,
       };
     });
   };
@@ -169,6 +204,7 @@ function SearchView() {
 
     const request = parseSearchUrl(location.search);
     pendingUrlSearch.current = null;
+    setIndexLoadFailed(false);
     if (
       request.indexId &&
       request.indexId === index?.metadata.index_config.index_id
@@ -185,6 +221,9 @@ function SearchView() {
     setQueryRunning(Boolean(request.indexId));
     if (request.indexId) {
       pendingUrlSearch.current = request;
+      if (request.indexId === requestedIndexId) {
+        setIndexLoadAttempt((attempt) => attempt + 1);
+      }
     } else {
       setIndex(null);
     }
@@ -214,6 +253,7 @@ function SearchView() {
   }, [index]);
   useEffect(() => {
     if (!requestedIndexId) {
+      setIndexLoadFailed(false);
       return;
     }
 
@@ -221,6 +261,7 @@ function SearchView() {
       index !== null &&
       index.metadata.index_config.index_id === requestedIndexId
     ) {
+      setIndexLoadFailed(false);
       return;
     }
     // If index id is changing, it's better to reset timestamps as the time unit may be different
@@ -234,15 +275,19 @@ function SearchView() {
       searchRequest.endTimestamp = null;
     }
     let active = true;
+    setIndexLoadFailed(false);
+    setSearchError(null);
     quickwitClient.getIndex(requestedIndexId).then(
       (fetchedIndex) => {
         if (active) {
+          setIndexLoadFailed(false);
           setIndex(fetchedIndex);
         }
       },
       (error) => {
         if (active) {
           setQueryRunning(false);
+          setIndexLoadFailed(true);
           setSearchError(error);
         }
       },
@@ -250,13 +295,14 @@ function SearchView() {
     return () => {
       active = false;
     };
-  }, [requestedIndexId, quickwitClient, index]);
+  }, [requestedIndexId, quickwitClient, index, indexLoadAttempt]);
 
   const searchParams = toUrlSearchRequestParams(searchRequest, "api");
   return (
     <ViewUnderAppBarBox sx={{ flexDirection: "row" }}>
       <IndexSideBar
         indexMetadata={index === null ? null : index.metadata}
+        indexLoadFailed={indexLoadFailed}
         onIndexMetadataUpdate={onIndexMetadataUpdate}
       />
       <FullBoxContainer sx={{ padding: 0 }}>
@@ -287,6 +333,13 @@ function SearchView() {
             searchError={searchError}
             searchResponse={searchResponse}
             index={index}
+            onRetry={
+              indexLoadFailed &&
+              requestedIndexId &&
+              index?.metadata.index_config.index_id !== requestedIndexId
+                ? retryIndexLoad
+                : undefined
+            }
           />
         </FullBoxContainer>
         {index !== null &&

@@ -146,10 +146,7 @@ export function AggregationKind(props: SearchComponentProps) {
   useEffect(() => {
     // do the initial filling of parameters
     const aggregationConfig = props.searchRequest.aggregationConfig;
-    if (
-      aggregationConfig.histogram == null &&
-      aggregationConfig.term == null
-    ) {
+    if (aggregationConfig.histogram == null && aggregationConfig.term == null) {
       const initialSearchRequest = {
         ...props.searchRequest,
         aggregationConfig: {
