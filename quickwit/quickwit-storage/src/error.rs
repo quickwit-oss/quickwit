@@ -71,7 +71,7 @@ impl StorageErrorKind {
     pub fn with_error(self, source: impl Into<anyhow::Error>) -> StorageError {
         StorageError {
             kind: self,
-            source: Arc::new(source.into()),
+            cause: Arc::new(source.into()),
             retry_after: None,
         }
     }
@@ -89,12 +89,11 @@ impl From<StorageError> for io::Error {
 
 /// Generic StorageError.
 #[derive(Debug, Clone, Error)]
-#[error("storage error(kind={kind:?}, source={source})")]
+#[error("storage error(kind={kind:?}, source={cause:#})")]
 #[allow(missing_docs)]
 pub struct StorageError {
     pub kind: StorageErrorKind,
-    #[source]
-    source: Arc<anyhow::Error>,
+    cause: Arc<anyhow::Error>,
     /// Server-suggested delay before the next retry, if provided (e.g. from `x-amz-retry-after`).
     pub(crate) retry_after: Option<Duration>,
 }
@@ -108,7 +107,7 @@ impl StorageError {
     where C: fmt::Display + Send + Sync + 'static {
         StorageError {
             kind: self.kind,
-            source: Arc::new(anyhow::anyhow!("{ctx}").context(self.source)),
+            cause: Arc::new(anyhow::anyhow!("{ctx}").context(self.cause)),
             retry_after: self.retry_after,
         }
     }
@@ -211,5 +210,25 @@ impl fmt::Display for BulkDeleteError {
             self.unattempted.len()
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_storage_error_chain_reports_source_once() {
+        let storage_error = StorageErrorKind::NotFound
+            .with_error(anyhow::anyhow!("the specified bucket does not exist"));
+        let rendered_chain = format!("{:?}", anyhow::Error::from(storage_error));
+        assert_eq!(
+            rendered_chain
+                .matches("the specified bucket does not exist")
+                .count(),
+            1,
+            "the source message should appear exactly once in the rendered chain, got: \
+             {rendered_chain}"
+        );
     }
 }
