@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -186,12 +187,13 @@ fn split_id_from_split_folder(dir_path: &Path) -> Option<SplitId> {
 /// limit, we simply remove split one by one starting by the oldest first, until the split
 /// can be added.
 pub struct IndexingSplitCache {
-    inner: Mutex<InnerSplitCache>,
+    inner: Arc<Mutex<InnerSplitCache>>,
 }
 
 struct InnerSplitCache {
     split_registry: SplitFolderRegistry,
     pending_inserts: HashSet<SplitId>,
+    pending_move_outs: HashSet<SplitId>,
     split_store_folder: PathBuf,
 }
 
@@ -209,6 +211,10 @@ struct SplitFolderRegistry {
     key_by_split_id: HashMap<SplitId, SplitFolderOrderKey>,
     /// Monotonically increasing counter used as the tiebreaker component of `SplitFolderOrderKey`.
     next_insertion_seq: u64,
+    /// Number of splits currently reserved for in-flight inserts or move-outs.
+    reserved_num_splits: usize,
+    /// Total bytes currently reserved for in-flight inserts or move-outs.
+    reserved_num_bytes: ByteSize,
     /// The split store quota shared among all indexing split stores.
     split_store_quota: SplitStoreQuota,
 }
@@ -219,6 +225,8 @@ impl SplitFolderRegistry {
             split_folders: BTreeMap::default(),
             key_by_split_id: HashMap::default(),
             next_insertion_seq: 0,
+            reserved_num_splits: 0,
+            reserved_num_bytes: ByteSize::default(),
             split_store_quota,
         }
     }
@@ -233,17 +241,39 @@ impl SplitFolderRegistry {
         self.key_by_split_id.contains_key(split_id)
     }
 
-    /// Reserves space in `split_store_quota` before the split is moved into the cache directory.
+    fn can_fit_after_evicting_committed(&self, incoming_num_bytes: ByteSize) -> bool {
+        if self.reserved_num_splits >= self.split_store_quota.max_num_splits() {
+            return false;
+        }
+        match self
+            .reserved_num_bytes
+            .as_u64()
+            .checked_add(incoming_num_bytes.as_u64())
+        {
+            Some(total) => total <= self.split_store_quota.max_num_bytes().as_u64(),
+            None => false,
+        }
+    }
+
+    /// Reserves space in `split_store_quota` before the split is moved into the cache directory
+    /// or while an outgoing split could still be restored on failure.
     fn reserve(&mut self, num_bytes: ByteSize) {
+        self.reserved_num_splits += 1;
+        self.reserved_num_bytes = ByteSize(self.reserved_num_bytes.as_u64() + num_bytes.as_u64());
         self.split_store_quota.add_split(num_bytes);
     }
 
     fn release_reservation(&mut self, num_bytes: ByteSize) {
+        self.reserved_num_splits -= 1;
+        self.reserved_num_bytes = ByteSize(self.reserved_num_bytes.as_u64() - num_bytes.as_u64());
         self.split_store_quota.remove_split(num_bytes);
     }
 
     /// Publishes a previously reserved `SplitFolder` into `split_folders` and `key_by_split_id`.
     fn commit_reserved(&mut self, split_folder: SplitFolder) {
+        self.reserved_num_splits -= 1;
+        self.reserved_num_bytes =
+            ByteSize(self.reserved_num_bytes.as_u64() - split_folder.num_bytes.as_u64());
         let split_folder_key = SplitFolderOrderKey {
             created_at: split_folder.created_at,
             insertion_seq: self.next_insertion_seq,
@@ -252,16 +282,6 @@ impl SplitFolderRegistry {
         self.key_by_split_id
             .insert(split_folder.split_id.clone(), split_folder_key.clone());
         self.split_folders.insert(split_folder_key, split_folder);
-    }
-
-    /// Returns whether the element was inserted or was already present
-    fn insert(&mut self, split_folder: SplitFolder) -> bool {
-        if self.contains(&split_folder.split_id) {
-            return false;
-        }
-        self.reserve(split_folder.num_bytes);
-        self.commit_reserved(split_folder);
-        true
     }
 
     /// Returns the split folder if it was indeed present in the registry.
@@ -309,6 +329,7 @@ enum MoveOutOutcome {
 }
 
 fn delete_evicted_dirs_sync(evicted: &[(SplitId, PathBuf)]) -> io::Result<()> {
+    let mut first_error = None;
     for (evicted_id, evicted_path) in evicted {
         if let Err(io_err) = std::fs::remove_dir_all(evicted_path) {
             if io_err.kind() == io::ErrorKind::NotFound {
@@ -316,11 +337,15 @@ fn delete_evicted_dirs_sync(evicted: &[(SplitId, PathBuf)]) -> io::Result<()> {
                 // from the FS for instance.
                 warn!(split_id=%evicted_id, "cached split missing from local split directory");
             } else {
-                return Err(io_err);
+                first_error.get_or_insert(io_err);
             }
         }
     }
-    Ok(())
+    if let Some(err) = first_error {
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 fn move_out_blocking(from_path: &Path, to_full_path: &Path) -> StorageResult<MoveOutOutcome> {
@@ -357,14 +382,40 @@ fn move_out_blocking(from_path: &Path, to_full_path: &Path) -> StorageResult<Mov
     Ok(MoveOutOutcome::Moved(to_full_path.to_path_buf()))
 }
 
-struct InsertReservationGuard<'a> {
-    inner: &'a Mutex<InnerSplitCache>,
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct InsertReservationGuard {
+    inner: Arc<Mutex<InnerSplitCache>>,
     split_id: Option<SplitId>,
     num_bytes: ByteSize,
 }
 
-impl<'a> InsertReservationGuard<'a> {
-    fn new(inner: &'a Mutex<InnerSplitCache>, split_id: SplitId, num_bytes: ByteSize) -> Self {
+impl InsertReservationGuard {
+    fn new(inner: Arc<Mutex<InnerSplitCache>>, split_id: SplitId, num_bytes: ByteSize) -> Self {
         Self {
             inner,
             split_id: Some(split_id),
@@ -377,13 +428,16 @@ impl<'a> InsertReservationGuard<'a> {
             .split_id
             .take()
             .expect("reservation must still be active on commit");
-        let mut inner = self.inner.lock().expect("split cache mutex poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.pending_inserts.remove(&split_id);
         inner.split_registry.commit_reserved(split_folder);
     }
 }
 
-impl Drop for InsertReservationGuard<'_> {
+impl Drop for InsertReservationGuard {
     fn drop(&mut self) {
         if let Some(split_id) = self.split_id.take() {
             let mut inner = self
@@ -396,14 +450,77 @@ impl Drop for InsertReservationGuard<'_> {
     }
 }
 
+struct MoveOutReservationGuard {
+    inner: Arc<Mutex<InnerSplitCache>>,
+    split_folder: Option<SplitFolder>,
+}
+
+impl MoveOutReservationGuard {
+    fn new(inner: Arc<Mutex<InnerSplitCache>>, split_folder: SplitFolder) -> Self {
+        Self {
+            inner,
+            split_folder: Some(split_folder),
+        }
+    }
+
+    fn restore(mut self) {
+        let split_folder = self
+            .split_folder
+            .take()
+            .expect("move-out reservation must still be active on restore");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pending_move_outs.remove(&split_folder.split_id);
+        inner.split_registry.commit_reserved(split_folder);
+    }
+
+    fn release(mut self) {
+        let split_folder = self
+            .split_folder
+            .take()
+            .expect("move-out reservation must still be active on release");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pending_move_outs.remove(&split_folder.split_id);
+        inner
+            .split_registry
+            .release_reservation(split_folder.num_bytes);
+    }
+}
+
+impl Drop for MoveOutReservationGuard {
+    fn drop(&mut self) {
+        if let Some(split_folder) = self.split_folder.take() {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.pending_move_outs.remove(&split_folder.split_id);
+            inner
+                .split_registry
+                .release_reservation(split_folder.num_bytes);
+        }
+    }
+}
+
 impl InnerSplitCache {
-    /// Pops a split from the registry and prepares the paths for moving it out.
+    /// Pops a split from the registry, reserves its quota until the move finishes, and prepares
+    /// the paths for moving it out.
     fn prepare_move_out(
         &mut self,
         split_id: &SplitId,
         to_folder: &Path,
     ) -> Option<(SplitFolder, PathBuf, PathBuf)> {
+        if self.pending_move_outs.contains(split_id) {
+            return None;
+        }
         let split_folder = self.split_registry.remove(split_id)?;
+        self.split_registry.reserve(split_folder.num_bytes);
+        self.pending_move_outs.insert(split_folder.split_id.clone());
         let from_path = self.split_path(split_id);
         let to_full_path = to_folder.join(from_path.file_name().unwrap());
         Some((split_folder, from_path, to_full_path))
@@ -453,6 +570,10 @@ impl InnerSplitCache {
         if split_folder.num_bytes > self.split_registry.quota().max_num_bytes()
             || self.split_registry.contains(&split_folder.split_id)
             || self.pending_inserts.contains(&split_folder.split_id)
+            || self.pending_move_outs.contains(&split_folder.split_id)
+            || !self
+                .split_registry
+                .can_fit_after_evicting_committed(split_folder.num_bytes)
         {
             return None;
         }
@@ -470,11 +591,12 @@ impl InnerSplitCache {
 impl IndexingSplitCache {
     pub fn no_caching() -> IndexingSplitCache {
         let split_store_space_quota = SplitStoreQuota::no_caching();
-        let inner = Mutex::new(InnerSplitCache {
+        let inner = Arc::new(Mutex::new(InnerSplitCache {
             split_registry: SplitFolderRegistry::with_quota(split_store_space_quota),
             pending_inserts: HashSet::default(),
+            pending_move_outs: HashSet::default(),
             split_store_folder: PathBuf::from("no_caching"),
-        });
+        }));
         IndexingSplitCache { inner }
     }
 
@@ -543,6 +665,7 @@ impl IndexingSplitCache {
         let mut inner_local_split_store = InnerSplitCache {
             split_store_folder: split_store_folder.clone(),
             pending_inserts: HashSet::default(),
+            pending_move_outs: HashSet::default(),
             split_registry: SplitFolderRegistry::with_quota(space_quota),
         };
 
@@ -567,7 +690,7 @@ impl IndexingSplitCache {
         }
 
         Ok(IndexingSplitCache {
-            inner: Mutex::new(inner_local_split_store),
+            inner: Arc::new(Mutex::new(inner_local_split_store)),
         })
     }
 
@@ -592,6 +715,12 @@ impl IndexingSplitCache {
             .clone()
     }
 
+    #[cfg(test)]
+    fn has_pending_operations(&self) -> bool {
+        let inner = self.inner.lock().expect("split cache mutex poisoned");
+        !inner.pending_inserts.is_empty() || !inner.pending_move_outs.is_empty()
+    }
+
     /// Returns a cached split to performs a merge operation.
     ///
     /// For simplicity, this method optimistically assumes that the merge operation will be
@@ -605,6 +734,19 @@ impl IndexingSplitCache {
         split_id: &SplitId,
         output_dir_path: &Path,
     ) -> StorageResult<Option<PathBuf>> {
+        self.get_cached_split_with_move_hook(split_id, output_dir_path, || {})
+            .await
+    }
+
+    async fn get_cached_split_with_move_hook<F>(
+        &self,
+        split_id: &SplitId,
+        output_dir_path: &Path,
+        on_before_move_out: F,
+    ) -> StorageResult<Option<PathBuf>>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let prepared = {
             let mut inner = self.inner.lock().expect("split cache mutex poisoned");
             inner.prepare_move_out(split_id, output_dir_path)
@@ -614,20 +756,42 @@ impl IndexingSplitCache {
             return Ok(None);
         };
 
-        let outcome =
-            tokio::task::spawn_blocking(move || move_out_blocking(&from_path, &to_full_path))
-                .await
-                .map_err(io::Error::other)??;
+        let reservation = MoveOutReservationGuard::new(self.inner.clone(), split_folder);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CancelOnDrop::new(cancelled.clone());
+        let cancelled_worker = cancelled.clone();
 
-        match outcome {
-            MoveOutOutcome::Moved(path) => Ok(Some(path)),
-            MoveOutOutcome::Missing => Ok(None),
-            MoveOutOutcome::Stuck => {
-                let mut inner = self.inner.lock().expect("split cache mutex poisoned");
-                inner.split_registry.insert(split_folder);
-                Ok(None)
-            }
-        }
+        let moved_path_opt =
+            tokio::task::spawn_blocking(move || -> StorageResult<Option<PathBuf>> {
+                if cancelled_worker.load(Ordering::Acquire) {
+                    reservation.restore();
+                    return Ok(None);
+                }
+                on_before_move_out();
+                if cancelled_worker.load(Ordering::Acquire) {
+                    reservation.restore();
+                    return Ok(None);
+                }
+                match move_out_blocking(&from_path, &to_full_path)? {
+                    MoveOutOutcome::Moved(path) => {
+                        reservation.release();
+                        Ok(Some(path))
+                    }
+                    MoveOutOutcome::Missing => {
+                        reservation.release();
+                        Ok(None)
+                    }
+                    MoveOutOutcome::Stuck => {
+                        reservation.restore();
+                        Ok(None)
+                    }
+                }
+            })
+            .await
+            .map_err(io::Error::other)??;
+
+        cancel_guard.disarm();
+        Ok(moved_path_opt)
     }
 
     /// Tries to move a `split_folder` file into the cache.
@@ -643,18 +807,20 @@ impl IndexingSplitCache {
         split_id: SplitId,
         split_path: &Path,
     ) -> io::Result<bool> {
-        self.move_into_cache_with_evict_hook(split_id, split_path, || {})
+        self.move_into_cache_with_hooks(split_id, split_path, || {}, || {})
             .await
     }
 
-    async fn move_into_cache_with_evict_hook<F>(
+    async fn move_into_cache_with_hooks<F1, F2>(
         &self,
         split_id: SplitId,
         split_path: &Path,
-        on_before_evict_delete: F,
+        on_before_evict_delete: F1,
+        on_after_rename: F2,
     ) -> io::Result<bool>
     where
-        F: FnOnce() + Send + 'static,
+        F1: FnOnce() + Send + 'static,
+        F2: FnOnce() + Send + 'static,
     {
         assert!(split_path.is_dir());
         // When scratch fsync is disabled, split files may not be durable yet. The cache is
@@ -673,24 +839,36 @@ impl IndexingSplitCache {
         };
 
         let reservation = InsertReservationGuard::new(
-            &self.inner,
+            self.inner.clone(),
             split_folder.split_id.clone(),
             split_folder.num_bytes,
         );
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CancelOnDrop::new(cancelled.clone());
+        let cancelled_worker = cancelled.clone();
         let from_path = split_path.to_path_buf();
-        tokio::task::spawn_blocking(move || -> io::Result<()> {
+
+        let inserted = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            if cancelled_worker.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             if !plan.evicted.is_empty() {
                 on_before_evict_delete();
                 delete_evicted_dirs_sync(&plan.evicted)?;
             }
+            if cancelled_worker.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             std::fs::rename(&from_path, &plan.to_full_path)?;
-            Ok(())
+            on_after_rename();
+            reservation.commit(split_folder);
+            Ok(true)
         })
         .await
         .map_err(io::Error::other)??;
 
-        reservation.commit(split_folder);
-        Ok(true)
+        cancel_guard.disarm();
+        Ok(inserted)
     }
 }
 
@@ -1131,6 +1309,16 @@ mod tests {
         assert!(split_path.try_exists().unwrap());
     }
 
+    async fn wait_for_pending_operations(cache: &IndexingSplitCache) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cache.has_pending_operations() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pending split cache operations did not finish in time");
+    }
+
     #[tokio::test]
     async fn test_get_cached_split_does_not_wait_for_eviction_deletions() {
         let cache_dir = tempdir().unwrap();
@@ -1166,10 +1354,15 @@ mod tests {
         let s2_clone = s2.clone();
         let insert_handle = tokio::spawn(async move {
             cache_clone
-                .move_into_cache_with_evict_hook(s2_clone, &incoming_dir, move || {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.recv();
-                })
+                .move_into_cache_with_hooks(
+                    s2_clone,
+                    &incoming_dir,
+                    move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                    || {},
+                )
                 .await
         });
 
@@ -1247,23 +1440,36 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         {
-            let insert_fut =
-                cache.move_into_cache_with_evict_hook(s1.clone(), &s1_dir, move || {
+            let insert_fut = cache.move_into_cache_with_hooks(
+                s1.clone(),
+                &s1_dir,
+                move || {
                     let _ = started_tx.send(());
                     let _ = release_rx.recv();
-                });
+                },
+                || {},
+            );
             tokio::pin!(insert_fut);
             let mut started_rx = started_rx;
             tokio::select! {
                 _ = &mut insert_fut => panic!("insert should not finish before hook release"),
                 _ = &mut started_rx => {}
             }
-            // Drop `insert_fut` here before `spawn_blocking` finishes.
+            // Drop `insert_fut` here before `spawn_blocking` reaches `rename`.
         }
         release_tx.send(()).unwrap();
+        wait_for_pending_operations(&cache).await;
 
         assert!(cache.inspect_registry().await.is_empty());
         assert_eq!(cache.inspect_quota().await.used_num_bytes(), ByteSize(0));
+        assert!(
+            !cache_dir
+                .path()
+                .join(format!("{s1}.split"))
+                .try_exists()
+                .unwrap(),
+            "cancelled insert must not leave an unregistered directory in the cache"
+        );
 
         // Ensure quota is genuinely free for another split.
         let s2_dir = src_dir.path().join("s2");
@@ -1272,6 +1478,191 @@ mod tests {
             .await
             .unwrap();
         assert!(cache.move_into_cache(s2.clone(), &s2_dir).await.unwrap());
+        assert_eq!(cache.inspect_quota().await.used_num_bytes(), ByteSize(100));
+    }
+
+    #[tokio::test]
+    async fn test_move_into_cache_commits_if_cancelled_after_rename() {
+        let cache_dir = tempdir().unwrap();
+        let src_dir = tempdir().unwrap();
+
+        let s1 = SplitId::from("01GF5215TMV48JT7GZ543BV193");
+        let quota = SplitStoreQuota::try_new(1, ByteSize::b(100)).unwrap();
+        let cache = IndexingSplitCache::open(cache_dir.path().to_path_buf(), quota)
+            .await
+            .unwrap();
+
+        let s1_dir = src_dir.path().join("s1");
+        fs::create_dir(&s1_dir).await.unwrap();
+        fs::write(s1_dir.join("splitdata"), vec![0u8; 100])
+            .await
+            .unwrap();
+
+        let (renamed_tx, renamed_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let insert_fut = cache.move_into_cache_with_hooks(
+                s1.clone(),
+                &s1_dir,
+                || {},
+                move || {
+                    let _ = renamed_tx.send(());
+                    let _ = release_rx.recv();
+                },
+            );
+            tokio::pin!(insert_fut);
+            let mut renamed_rx = renamed_rx;
+            tokio::select! {
+                _ = &mut insert_fut => panic!("insert should not finish before hook release"),
+                _ = &mut renamed_rx => {}
+            }
+            // Drop `insert_fut` after `rename` has already moved `s1` into the cache directory.
+        }
+        release_tx.send(()).unwrap();
+        wait_for_pending_operations(&cache).await;
+
+        let registry = cache.inspect_registry().await;
+        assert_eq!(registry.get(&s1).cloned(), Some(ByteSize(100)));
+        assert_eq!(cache.inspect_quota().await.used_num_bytes(), ByteSize(100));
+        assert!(cache_dir.path().join(format!("{s1}.split")).is_dir());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_insert_declines_when_pending_inserts_exhaust_quota() {
+        let cache_dir = tempdir().unwrap();
+        let src_dir = tempdir().unwrap();
+
+        let s0 = SplitId::from("01GF520MTTRNCCTQZE264BBYWM");
+        let s1 = SplitId::from("01GF5215TMV48JT7GZ543BV193");
+        let s2 = SplitId::from("01GF521CZC1260V8QPA81T46X7");
+        create_fake_split(cache_dir.path(), s0.as_str(), 100)
+            .await
+            .unwrap();
+
+        let quota = SplitStoreQuota::try_new(1, ByteSize::b(100)).unwrap();
+        let cache = std::sync::Arc::new(
+            IndexingSplitCache::open(cache_dir.path().to_path_buf(), quota)
+                .await
+                .unwrap(),
+        );
+
+        let s1_dir = src_dir.path().join("s1");
+        fs::create_dir(&s1_dir).await.unwrap();
+        fs::write(s1_dir.join("splitdata"), vec![0u8; 100])
+            .await
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cache_clone = cache.clone();
+        let s1_clone = s1.clone();
+        let insert_handle = tokio::spawn(async move {
+            cache_clone
+                .move_into_cache_with_hooks(
+                    s1_clone,
+                    &s1_dir,
+                    move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                    || {},
+                )
+                .await
+        });
+
+        started_rx.await.unwrap();
+
+        // `s1` holds the sole reserved slot; `s2` must be declined cleanly instead of panicking.
+        let s2_dir = src_dir.path().join("s2");
+        fs::create_dir(&s2_dir).await.unwrap();
+        fs::write(s2_dir.join("splitdata"), vec![0u8; 100])
+            .await
+            .unwrap();
+        assert!(!cache.move_into_cache(s2.clone(), &s2_dir).await.unwrap());
+
+        release_tx.send(()).unwrap();
+        assert!(insert_handle.await.unwrap().unwrap());
+        assert_eq!(cache.inspect_registry().await.len(), 1);
+        assert!(cache.inspect_registry().await.contains_key(&s1));
+    }
+
+    #[test]
+    fn test_delete_evicted_dirs_sync_attempts_all_entries_on_error() {
+        let dir = tempdir().unwrap();
+        let bad_file = dir.path().join("not_a_dir.split");
+        std::fs::write(&bad_file, b"x").unwrap();
+        let good_dir = dir.path().join("good_dir.split");
+        std::fs::create_dir(&good_dir).unwrap();
+        std::fs::write(good_dir.join("splitdata"), b"y").unwrap();
+
+        let evicted = vec![
+            (SplitId::from("01GF520MTTRNCCTQZE264BBYWM"), bad_file),
+            (
+                SplitId::from("01GF5215TMV48JT7GZ543BV193"),
+                good_dir.clone(),
+            ),
+        ];
+        let err = super::delete_evicted_dirs_sync(&evicted).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !good_dir.try_exists().unwrap(),
+            "later eviction victims must still be deleted after an earlier error"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_cached_split_preserves_quota_and_restores_on_stuck_rename_and_cancellation() {
+        let cache_dir = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+        let src_dir = tempdir().unwrap();
+
+        let s0 = SplitId::from("01GF520MTTRNCCTQZE264BBYWM");
+        let s1 = SplitId::from("01GF5215TMV48JT7GZ543BV193");
+        create_fake_split(cache_dir.path(), s0.as_str(), 100)
+            .await
+            .unwrap();
+
+        let quota = SplitStoreQuota::try_new(1, ByteSize::b(100)).unwrap();
+        let cache = IndexingSplitCache::open(cache_dir.path().to_path_buf(), quota)
+            .await
+            .unwrap();
+
+        let s1_dir = src_dir.path().join("s1");
+        fs::create_dir(&s1_dir).await.unwrap();
+        fs::write(s1_dir.join("splitdata"), vec![0u8; 100])
+            .await
+            .unwrap();
+
+        // Hold `get_cached_split` in flight before `rename`; meanwhile remove `out_dir` so
+        // `move_out_blocking` would hit `Stuck` and cancel the future.
+        let doomed_out_dir = out_dir.path().join("doomed");
+        fs::create_dir(&doomed_out_dir).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let fetch_fut =
+                cache.get_cached_split_with_move_hook(&s0, &doomed_out_dir, move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                });
+            tokio::pin!(fetch_fut);
+            let mut started_rx = started_rx;
+            tokio::select! {
+                _ = &mut fetch_fut => panic!("fetch should not finish before hook release"),
+                _ = &mut started_rx => {}
+            }
+
+            // Concurrent insert must not consume s0's reserved quota while s0 can still restore.
+            assert!(!cache.move_into_cache(s1.clone(), &s1_dir).await.unwrap());
+            fs::remove_dir_all(&doomed_out_dir).await.unwrap();
+            // Drop `fetch_fut` while `spawn_blocking` is in flight.
+        }
+        release_tx.send(()).unwrap();
+        wait_for_pending_operations(&cache).await;
+
+        let registry = cache.inspect_registry().await;
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.get(&s0).cloned(), Some(ByteSize(100)));
         assert_eq!(cache.inspect_quota().await.used_num_bytes(), ByteSize(100));
     }
 }
