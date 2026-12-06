@@ -26,19 +26,56 @@ use super::model::{
 use crate::Body;
 use crate::decompression::get_body_bytes;
 use crate::elasticsearch_api::model::{
-    ElasticBulkOptions, ScrollQueryParams, SearchBody, SearchQueryParams,
+    ElasticBulkOptions, ElasticRefresh, ScrollQueryParams, SearchBody, SearchQueryParams,
 };
 use crate::search_api::{extract_index_id_patterns, extract_index_id_patterns_default};
 
 const BODY_LENGTH_LIMIT: ByteSize = ByteSize::mib(1);
 
-// TODO: Make all elastic endpoint models `utoipa` compatible
-// and register them here.
+/// OpenAPI description of the Elasticsearch-compatible API, served under `/api/v1`.
+///
+/// Every route built in this module must be listed in `paths`. The request and response models
+/// of these endpoints do not implement `utoipa::ToSchema`, so their bodies are documented as
+/// free-form JSON objects.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(elastic_cluster_info_filter,))]
+#[openapi(
+    paths(
+        elastic_cluster_info_filter,
+        elastic_cluster_health_filter,
+        elastic_nodes_filter,
+        elastic_stats_filter,
+        elastic_index_stats_filter,
+        elastic_cat_indices_filter,
+        elastic_index_cat_indices_filter,
+        elastic_resolve_index_filter,
+        elastic_aliases_filter,
+        elastic_index_mapping_filter,
+        elastic_field_capabilities_filter,
+        elastic_index_field_capabilities_filter,
+        elasticsearch_filter,
+        elastic_index_search_filter,
+        elastic_index_count_filter,
+        elastic_multi_search_filter,
+        elastic_scroll_filter,
+        elastic_delete_scroll_filter,
+        elastic_search_shards_filter,
+        elastic_bulk_filter,
+        elastic_index_bulk_filter,
+        elastic_delete_index_filter,
+    ),
+    components(schemas(ElasticRefresh))
+)]
 pub struct ElasticCompatibleApi;
 
-#[utoipa::path(get, tag = "Cluster Info", path = "/_elastic")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic",
+    responses(
+        (status = 200, description = "Cluster information, including the Elasticsearch version Quickwit reports for compatibility.", body = Object),
+    ),
+)]
+/// Returns information about the cluster. Also accepts HEAD.
 pub(crate) fn elastic_cluster_info_filter() -> impl Filter<Extract = (), Error = Rejection> + Clone
 {
     warp::path!("_elastic")
@@ -46,7 +83,15 @@ pub(crate) fn elastic_cluster_info_filter() -> impl Filter<Extract = (), Error =
         .and(warp::path::end())
 }
 
-#[utoipa::path(get, tag = "Search", path = "/_search")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_search",
+    responses(
+        (status = 200, description = "Elasticsearch search response.", body = Object),
+    ),
+)]
+/// Searches all indexes. Also accepts POST.
 pub(crate) fn elasticsearch_filter()
 -> impl Filter<Extract = (SearchQueryParams,), Error = Rejection> + Clone {
     warp::path!("_elastic" / "_search")
@@ -56,16 +101,17 @@ pub(crate) fn elasticsearch_filter()
 
 #[utoipa::path(
     post,
-    tag = "Ingest",
-    path = "/_bulk",
-    request_body(content = String, description = "Elasticsearch compatible bulk request body limited to 10MB", content_type = "application/json"),
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_bulk",
+    request_body(content = String, description = "Elasticsearch bulk request body, in NDJSON.", content_type = "application/x-ndjson"),
     responses(
-        (status = 200, description = "Successfully ingested documents.", body = IngestResponse)
+        (status = 200, description = "Elasticsearch bulk response, with one item per action.", body = Object),
     ),
     params(
         ("refresh" = Option<ElasticRefresh>, Query, description = "Force or wait for commit at the end of the indexing operation."),
     )
 )]
+/// Ingests documents in bulk. Also accepts PUT.
 pub(crate) fn elastic_bulk_filter(
     max_body_size: ByteSize,
     max_decompressed_body_size: ByteSize,
@@ -83,16 +129,18 @@ pub(crate) fn elastic_bulk_filter(
 
 #[utoipa::path(
     post,
-    tag = "Ingest",
-    path = "/{index}/_bulk",
-    request_body(content = String, description = "Elasticsearch compatible bulk request body limited to 10MB", content_type = "application/json"),
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_bulk",
+    request_body(content = String, description = "Elasticsearch bulk request body, in NDJSON.", content_type = "application/x-ndjson"),
     responses(
-        (status = 200, description = "Successfully ingested documents.", body = IngestResponse)
+        (status = 200, description = "Elasticsearch bulk response, with one item per action.", body = Object),
     ),
     params(
+        ("index" = String, Path, description = "The index used by the actions that do not name one."),
         ("refresh" = Option<ElasticRefresh>, Query, description = "Force or wait for commit at the end of the indexing operation."),
     )
 )]
+/// Ingests documents in bulk into a default index. Also accepts PUT.
 pub(crate) fn elastic_index_bulk_filter(
     max_body_size: ByteSize,
     max_decompressed_body_size: ByteSize,
@@ -135,7 +183,18 @@ fn json_or_empty<T: DeserializeOwned + Send + Default + 'static>() -> BoxedFilte
         .boxed()
 }
 
-#[utoipa::path(get, tag = "Metadata", path = "/{index}/_field_caps")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_field_caps",
+    responses(
+        (status = 200, description = "Elasticsearch field capabilities response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Returns the capabilities of the fields of the indexes. Also accepts POST.
 pub(crate) fn elastic_index_field_capabilities_filter() -> BoxedFilter<(
     Vec<String>,
     FieldCapabilityQueryParams,
@@ -149,7 +208,15 @@ pub(crate) fn elastic_index_field_capabilities_filter() -> BoxedFilter<(
         .boxed()
 }
 
-#[utoipa::path(get, tag = "Metadata", path = "/_field_caps")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_field_caps",
+    responses(
+        (status = 200, description = "Elasticsearch field capabilities response.", body = Object),
+    ),
+)]
+/// Returns the capabilities of the fields of all indexes. Also accepts POST.
 pub(crate) fn elastic_field_capabilities_filter() -> BoxedFilter<(
     Vec<String>,
     FieldCapabilityQueryParams,
@@ -163,7 +230,18 @@ pub(crate) fn elastic_field_capabilities_filter() -> BoxedFilter<(
         .boxed()
 }
 
-#[utoipa::path(get, tag = "Metadata", path = "/_resolve/index/{index}")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_resolve/index/{index}",
+    responses(
+        (status = 200, description = "Elasticsearch resolve index response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Resolves index names and patterns into the matching indexes.
 pub(crate) fn elastic_resolve_index_filter()
 -> impl Filter<Extract = (Vec<String>,), Error = Rejection> + Clone {
     warp::path!("_elastic" / "_resolve" / "index" / String)
@@ -171,7 +249,18 @@ pub(crate) fn elastic_resolve_index_filter()
         .and(warp::get())
 }
 
-#[utoipa::path(get, tag = "Count", path = "/{index}/_count")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_count",
+    responses(
+        (status = 200, description = "Elasticsearch count response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Counts the documents matching a query. Also accepts POST.
 pub(crate) fn elastic_index_count_filter()
 -> BoxedFilter<(Vec<String>, SearchQueryParamsCount, SearchBody)> {
     warp::path!("_elastic" / String / "_count")
@@ -182,7 +271,18 @@ pub(crate) fn elastic_index_count_filter()
         .boxed()
 }
 
-#[utoipa::path(delete, tag = "Indexes", path = "/{index}")]
+#[utoipa::path(
+    delete,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}",
+    responses(
+        (status = 200, description = "The indexes were deleted.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Deletes indexes.
 pub(crate) fn elastic_delete_index_filter() -> BoxedFilter<(Vec<String>, DeleteQueryParams)> {
     warp::path!("_elastic" / String)
         .and(warp::delete())
@@ -192,7 +292,18 @@ pub(crate) fn elastic_delete_index_filter() -> BoxedFilter<(Vec<String>, DeleteQ
 }
 
 // No support for any query parameters for now.
-#[utoipa::path(get, tag = "Search", path = "/{index}/_stats")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_stats",
+    responses(
+        (status = 200, description = "Elasticsearch index stats response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Returns statistics about the indexes.
 pub(crate) fn elastic_index_stats_filter()
 -> impl Filter<Extract = (Vec<String>,), Error = Rejection> + Clone {
     warp::path!("_elastic" / String / "_stats")
@@ -200,18 +311,47 @@ pub(crate) fn elastic_index_stats_filter()
         .and(warp::get())
 }
 
-#[utoipa::path(get, tag = "Search", path = "/_stats")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_stats",
+    responses(
+        (status = 200, description = "Elasticsearch index stats response.", body = Object),
+    ),
+)]
+/// Returns statistics about all indexes.
 pub(crate) fn elastic_stats_filter() -> impl Filter<Extract = (), Error = Rejection> + Clone {
     warp::path!("_elastic" / "_stats").and(warp::get())
 }
 
-#[utoipa::path(get, tag = "Search", path = "/_cluster/health")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_cluster/health",
+    responses(
+        (status = 200, description = "The node is ready: the status is `green`.", body = Object),
+        (status = 400, description = "The request has a query parameter that is not supported.", body = Object),
+        (status = 503, description = "The node is not ready: the status is `red`.", body = Object),
+    ),
+)]
+/// Returns the health of the cluster.
 pub(crate) fn elastic_cluster_health_filter() -> impl Filter<Extract = (), Error = Rejection> + Clone
 {
     warp::path!("_elastic" / "_cluster" / "health").and(warp::get())
 }
 
-#[utoipa::path(get, tag = "Search", path = "/_cat/indices/{index}")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_cat/indices/{index}",
+    responses(
+        (status = 200, description = "Elasticsearch cat indices response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Lists the indexes matching the patterns, in the `_cat` format.
 pub(crate) fn elastic_index_cat_indices_filter() -> BoxedFilter<(Vec<String>, CatIndexQueryParams)>
 {
     warp::path!("_elastic" / "_cat" / "indices" / String)
@@ -221,7 +361,15 @@ pub(crate) fn elastic_index_cat_indices_filter() -> BoxedFilter<(Vec<String>, Ca
         .boxed()
 }
 
-#[utoipa::path(get, tag = "Search", path = "/_cat/indices")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_cat/indices",
+    responses(
+        (status = 200, description = "Elasticsearch cat indices response.", body = Object),
+    ),
+)]
+/// Lists all indexes, in the `_cat` format.
 pub(crate) fn elastic_cat_indices_filter() -> BoxedFilter<(CatIndexQueryParams,)> {
     warp::path!("_elastic" / "_cat" / "indices")
         .and(warp::get())
@@ -229,7 +377,18 @@ pub(crate) fn elastic_cat_indices_filter() -> BoxedFilter<(CatIndexQueryParams,)
         .boxed()
 }
 
-#[utoipa::path(get, tag = "Search", path = "/{index}/_search")]
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_search",
+    responses(
+        (status = 200, description = "Elasticsearch search response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Searches the indexes. Also accepts POST.
 pub(crate) fn elastic_index_search_filter()
 -> BoxedFilter<(Vec<String>, SearchQueryParams, SearchBody)> {
     warp::path!("_elastic" / String / "_search")
@@ -240,7 +399,16 @@ pub(crate) fn elastic_index_search_filter()
         .boxed()
 }
 
-#[utoipa::path(post, tag = "Search", path = "/_msearch")]
+#[utoipa::path(
+    post,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_msearch",
+    request_body(content = String, description = "Pairs of header and search body lines, in NDJSON.", content_type = "application/x-ndjson"),
+    responses(
+        (status = 200, description = "Elasticsearch multi search response, with one response per search.", body = Object),
+    ),
+)]
+/// Runs several searches in one request.
 pub(crate) fn elastic_multi_search_filter() -> BoxedFilter<(Bytes, MultiSearchQueryParams)> {
     warp::path!("_elastic" / "_msearch")
         .and(warp::body::content_length_limit(BODY_LENGTH_LIMIT.as_u64()))
@@ -260,16 +428,45 @@ fn merge_scroll_body_params(
     }
 }
 
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_nodes/http",
+    responses(
+        (status = 200, description = "Elasticsearch nodes info response.", body = Object),
+    ),
+)]
+/// Returns the HTTP address of this node, for clients that discover the nodes of the cluster.
 pub(crate) fn elastic_nodes_filter() -> impl Filter<Extract = (), Error = Rejection> + Clone {
     warp::path!("_elastic" / "_nodes" / "http").and(warp::get())
 }
 
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_search_shards",
+    responses(
+        (status = 200, description = "Elasticsearch search shards response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID."),
+    ),
+)]
+/// Returns a single shard on this node for the index, for clients that read the shard routing.
 pub(crate) fn elastic_search_shards_filter()
 -> impl Filter<Extract = (String,), Error = Rejection> + Clone {
     warp::path!("_elastic" / String / "_search_shards").and(warp::get())
 }
 
-#[utoipa::path(post, tag = "Search", path = "/_search/scroll")]
+#[utoipa::path(
+    post,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_search/scroll",
+    responses(
+        (status = 200, description = "Elasticsearch search response.", body = Object),
+    ),
+)]
+/// Returns the next page of a scroll search. Also accepts GET.
 pub(crate) fn elastic_scroll_filter() -> BoxedFilter<(ScrollQueryParams,)> {
     warp::path!("_elastic" / "_search" / "scroll")
         .and(warp::body::content_length_limit(BODY_LENGTH_LIMIT.as_u64()))
@@ -284,15 +481,45 @@ pub(crate) fn elastic_scroll_filter() -> BoxedFilter<(ScrollQueryParams,)> {
         .boxed()
 }
 
+#[utoipa::path(
+    delete,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_search/scroll",
+    responses(
+        (status = 200, description = "Elasticsearch clear scroll response.", body = Object),
+    ),
+)]
+/// Clears a scroll context. Scroll contexts expire on their own, so this always succeeds.
 pub(crate) fn elastic_delete_scroll_filter() -> impl Filter<Extract = (), Error = Rejection> + Clone
 {
     warp::path!("_elastic" / "_search" / "scroll").and(warp::delete())
 }
 
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/_aliases",
+    responses(
+        (status = 200, description = "An empty object.", body = Object),
+    ),
+)]
+/// Returns the index aliases. Quickwit has none, so the response is always empty.
 pub(crate) fn elastic_aliases_filter() -> impl Filter<Extract = (), Error = Rejection> + Clone {
     warp::path!("_elastic" / "_aliases").and(warp::get())
 }
 
+#[utoipa::path(
+    get,
+    tag = "Elasticsearch Compatible API",
+    path = "/_elastic/{index}/_mapping",
+    responses(
+        (status = 200, description = "Elasticsearch mappings response.", body = Object),
+    ),
+    params(
+        ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+    ),
+)]
+/// Returns the mappings of the indexes. Also served at `/_elastic/{index}/_mappings`.
 pub(crate) fn elastic_index_mapping_filter() -> BoxedFilter<(String, IndexMappingQueryParams)> {
     warp::path!("_elastic" / String / "_mapping")
         .or(warp::path!("_elastic" / String / "_mappings"))

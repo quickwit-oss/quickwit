@@ -75,6 +75,7 @@ pub fn build_docs() -> utoipa::openapi::OpenApi {
         Tag::new("Splits"),
         Tag::new("Jaeger"),
         Tag::new("Open Telemetry"),
+        Tag::new("Elasticsearch Compatible API"),
         Tag::new("Debug"),
     ];
     docs_base.tags = Some(tags);
