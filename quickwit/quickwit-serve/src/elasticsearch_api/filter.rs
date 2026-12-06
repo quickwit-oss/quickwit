@@ -88,10 +88,10 @@ pub(crate) fn elastic_cluster_info_filter() -> impl Filter<Extract = (), Error =
     tag = "Elasticsearch Compatible API",
     path = "/_elastic/_search",
     responses(
-        (status = 200, description = "Elasticsearch search response.", body = Object),
+        (status = 501, description = "Searching without an index is not implemented. Use `/_elastic/{index}/_search` instead.", body = Object),
     ),
 )]
-/// Searches all indexes. Also accepts POST.
+/// Searching without an index is not implemented. Also accepts POST.
 pub(crate) fn elasticsearch_filter()
 -> impl Filter<Extract = (SearchQueryParams,), Error = Rejection> + Clone {
     warp::path!("_elastic" / "_search")
@@ -250,9 +250,10 @@ pub(crate) fn elastic_resolve_index_filter()
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "Elasticsearch Compatible API",
     path = "/_elastic/{index}/_count",
+    request_body(content = Option<Object>, description = "Elasticsearch query DSL request body.", content_type = "application/json"),
     responses(
         (status = 200, description = "Elasticsearch count response.", body = Object),
     ),
@@ -260,7 +261,7 @@ pub(crate) fn elastic_resolve_index_filter()
         ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
     ),
 )]
-/// Counts the documents matching a query. Also accepts POST.
+/// Counts the documents matching a query. Also accepts GET.
 pub(crate) fn elastic_index_count_filter()
 -> BoxedFilter<(Vec<String>, SearchQueryParamsCount, SearchBody)> {
     warp::path!("_elastic" / String / "_count")
@@ -345,7 +346,7 @@ pub(crate) fn elastic_cluster_health_filter() -> impl Filter<Extract = (), Error
     tag = "Elasticsearch Compatible API",
     path = "/_elastic/_cat/indices/{index}",
     responses(
-        (status = 200, description = "Elasticsearch cat indices response.", body = Object),
+        (status = 200, description = "One entry per index, in the `_cat` format.", body = [Object]),
     ),
     params(
         ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
@@ -366,7 +367,7 @@ pub(crate) fn elastic_index_cat_indices_filter() -> BoxedFilter<(Vec<String>, Ca
     tag = "Elasticsearch Compatible API",
     path = "/_elastic/_cat/indices",
     responses(
-        (status = 200, description = "Elasticsearch cat indices response.", body = Object),
+        (status = 200, description = "One entry per index, in the `_cat` format.", body = [Object]),
     ),
 )]
 /// Lists all indexes, in the `_cat` format.
@@ -378,9 +379,10 @@ pub(crate) fn elastic_cat_indices_filter() -> BoxedFilter<(CatIndexQueryParams,)
 }
 
 #[utoipa::path(
-    get,
+    post,
     tag = "Elasticsearch Compatible API",
     path = "/_elastic/{index}/_search",
+    request_body(content = Option<Object>, description = "Elasticsearch query DSL request body.", content_type = "application/json"),
     responses(
         (status = 200, description = "Elasticsearch search response.", body = Object),
     ),
@@ -388,7 +390,7 @@ pub(crate) fn elastic_cat_indices_filter() -> BoxedFilter<(CatIndexQueryParams,)
         ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
     ),
 )]
-/// Searches the indexes. Also accepts POST.
+/// Searches the indexes. Also accepts GET.
 pub(crate) fn elastic_index_search_filter()
 -> BoxedFilter<(Vec<String>, SearchQueryParams, SearchBody)> {
     warp::path!("_elastic" / String / "_search")
@@ -462,8 +464,13 @@ pub(crate) fn elastic_search_shards_filter()
     post,
     tag = "Elasticsearch Compatible API",
     path = "/_elastic/_search/scroll",
+    request_body(content = Option<Object>, description = "`scroll_id` and `scroll`, as an alternative to the query parameters.", content_type = "application/json"),
     responses(
         (status = 200, description = "Elasticsearch search response.", body = Object),
+    ),
+    params(
+        ("scroll_id" = Option<String>, Query, description = "The scroll ID returned by the previous response. Required, here or in the request body."),
+        ("scroll" = Option<String>, Query, description = "How long to keep the scroll context, for example `1m`."),
     ),
 )]
 /// Returns the next page of a scroll search. Also accepts GET.
