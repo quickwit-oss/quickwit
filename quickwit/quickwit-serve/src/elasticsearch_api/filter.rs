@@ -347,9 +347,11 @@ pub(crate) fn elastic_cluster_health_filter() -> impl Filter<Extract = (), Error
     path = "/_elastic/_cat/indices/{index}",
     responses(
         (status = 200, description = "One entry per index, in the `_cat` format.", body = [Object]),
+        (status = 400, description = "`format` is missing or is not `json`, or a parameter is not supported.", body = Object),
     ),
     params(
         ("index" = String, Path, description = "Index ID or comma-separated list of index ID patterns."),
+        ("format" = String, Query, description = "Output format. Only `json` is supported.", example = "json"),
     ),
 )]
 /// Lists the indexes matching the patterns, in the `_cat` format.
@@ -368,6 +370,10 @@ pub(crate) fn elastic_index_cat_indices_filter() -> BoxedFilter<(Vec<String>, Ca
     path = "/_elastic/_cat/indices",
     responses(
         (status = 200, description = "One entry per index, in the `_cat` format.", body = [Object]),
+        (status = 400, description = "`format` is missing or is not `json`, or a parameter is not supported.", body = Object),
+    ),
+    params(
+        ("format" = String, Query, description = "Output format. Only `json` is supported.", example = "json"),
     ),
 )]
 /// Lists all indexes, in the `_cat` format.
