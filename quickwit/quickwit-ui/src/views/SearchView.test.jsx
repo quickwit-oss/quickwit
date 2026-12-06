@@ -545,6 +545,17 @@ test("cancels a pending history restore when another index is selected", async (
   );
   expect(screen.getByRole("combobox", { name: "Max hits" })).toBeEnabled();
   expect(resolveB).toBeDefined();
+
+  // Resolving the stale index-b request late must not overwrite index-c or trigger a search.
+  const searchCallsBeforeStaleB = Client.prototype.search.mock.calls.length;
+  await act(async () => {
+    resolveB(indexB);
+  });
+  expect(Client.prototype.search).toHaveBeenCalledTimes(
+    searchCallsBeforeStaleB,
+  );
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
+  expect(screen.getByRole("combobox", { name: "Max hits" })).toBeEnabled();
 });
 
 test("retries a failed initial index metadata load and preserves pending edits", async () => {
@@ -573,6 +584,15 @@ test("retries a failed initial index metadata load and preserves pending edits",
   await act(async () => {
     mockEditorOnChange("level:ERROR");
   });
+
+  // Editor shortcut must not bypass the metadata guard or clear the Retry state.
+  expect(mockEditorSearchAction).not.toBeNull();
+  await act(async () => {
+    mockEditorSearchAction();
+  });
+  expect(Client.prototype.search).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
 
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
@@ -666,6 +686,102 @@ test("recovers by re-selecting the same index after a transient metadata failure
   expect(await screen.findByText(/Result from index-b/)).toBeInTheDocument();
   expect(Client.prototype.search).toHaveBeenLastCalledWith(
     expect.objectContaining({ indexId: "index-b" }),
+    null,
+  );
+});
+
+test("resets index selector when navigating Back during a pending index switch", async () => {
+  const makeIndex = (id) => ({
+    metadata: {
+      index_config: {
+        index_id: id,
+        index_uri: `${id}-uri`,
+        indexing_settings: {},
+        doc_mapping: { field_mappings: [] },
+      },
+    },
+    splits: [],
+  });
+  const indexA = makeIndex("index-a");
+  const indexB = makeIndex("index-b");
+  let resolveB;
+
+  Client.prototype.listIndexes.mockImplementation(() =>
+    Promise.resolve([indexA.metadata, indexB.metadata]),
+  );
+  Client.prototype.getIndex.mockImplementation((id) => {
+    if (id === "index-a") {
+      return Promise.resolve(indexA);
+    }
+    if (id === "index-b") {
+      return new Promise((resolve) => {
+        resolveB = resolve;
+      });
+    }
+    return Promise.reject(new Error(`Unexpected index ${id}`));
+  });
+  Client.prototype.search.mockImplementation(async ({ indexId, query }) => ({
+    num_hits: 1,
+    hits: [{ body: `Result from ${indexId} (${query || "*"})` }],
+    elapsed_time_micros: 10,
+    errors: [],
+  }));
+
+  const router = createMemoryRouter(
+    [{ path: "/search", element: <SearchView /> }],
+    {
+      initialEntries: [
+        "/search?index_id=index-a&query=first",
+        "/search?index_id=index-a&query=second",
+      ],
+      initialIndex: 1,
+    },
+  );
+  render(
+    <LocalStorageProvider>
+      <RouterProvider router={router} />
+    </LocalStorageProvider>,
+  );
+  expect(
+    await screen.findByText(/Result from index-a \(second\)/),
+  ).toBeInTheDocument();
+
+  // Start switching to index-b, then press Back before index-b resolves.
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("option", { name: "index-b" }));
+  expect(screen.getByPlaceholderText("Select an index")).toHaveValue("index-b");
+
+  await act(() => router.navigate(-1));
+  expect(
+    await screen.findByText(/Result from index-a \(first\)/),
+  ).toBeInTheDocument();
+  expect(screen.getByPlaceholderText("Select an index")).toHaveValue("index-a");
+  expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
+  expect(resolveB).toBeDefined();
+});
+
+test("populates default histogram aggregation when switching to Aggregation after Back", async () => {
+  const { router } = renderSearch();
+  await screen.findByText(/This is an info log/);
+
+  fireEvent.change(screen.getByRole("combobox", { name: "Max hits" }), {
+    target: { value: "50" },
+  });
+  await screen.findByText(/This is an info log/);
+
+  // Navigate Back to the initial hits-only history entry, then open Aggregation.
+  await act(() => router.navigate(-1));
+  await screen.findByText(/This is an info log/);
+
+  fireEvent.click(screen.getByRole("tab", { name: "Aggregation" }));
+  await screen.findByText("no result to display");
+  expect(Client.prototype.search).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      aggregation: true,
+      aggregationConfig: expect.objectContaining({
+        histogram: { interval: "1d" },
+      }),
+    }),
     null,
   );
 });
