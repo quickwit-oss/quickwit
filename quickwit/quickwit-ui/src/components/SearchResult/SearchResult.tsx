@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Box, Typography } from "@mui/material";
+import { Box, Button, Typography } from "@mui/material";
 import { useMemo } from "react";
 import { NumericFormat } from "react-number-format";
 import { Index, ResponseError, SearchResponse } from "../../utils/models";
@@ -48,6 +48,7 @@ interface SearchResultProps {
   index: null | Index;
   searchResponse: null | SearchResponse;
   searchError: null | ResponseError;
+  onRetry?: () => void;
 }
 
 export default function SearchResult(props: SearchResultProps) {
@@ -71,7 +72,22 @@ export default function SearchResult(props: SearchResultProps) {
   }
 
   if (props.searchError !== null) {
-    return ErrorResponseDisplay(props.searchError);
+    return (
+      <Box
+        sx={{
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+        }}
+      >
+        {ErrorResponseDisplay(props.searchError)}
+        {props.onRetry && (
+          <Button variant="outlined" sx={{ mt: 2 }} onClick={props.onRetry}>
+            Retry
+          </Button>
+        )}
+      </Box>
+    );
   }
 
   if (props.searchResponse == null || props.index == null) {
