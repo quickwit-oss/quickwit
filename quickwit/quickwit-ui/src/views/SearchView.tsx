@@ -100,19 +100,18 @@ function SearchView() {
     request: SearchRequest,
     updateUrl: boolean | "replace" = true,
   ) => {
-    if (!request.indexId) {
+    if (
+      !request.indexId ||
+      index?.metadata.index_config.index_id !== request.indexId
+    ) {
       return;
     }
 
     const updatedSearchRequest = { ...request };
     updatePendingUrlSearch(updatedSearchRequest);
-    const activeIndex =
-      index?.metadata.index_config.index_id === updatedSearchRequest.indexId
-        ? index
-        : null;
     const sequence = ++searchSequence.current;
     console.log("Run search...", updatedSearchRequest);
-    updateSearchRequestWithIndex(activeIndex, updatedSearchRequest);
+    updateSearchRequestWithIndex(index, updatedSearchRequest);
     setSearchRequest(updatedSearchRequest);
     setQueryRunning(true);
     setSearchError(null);
@@ -123,7 +122,7 @@ function SearchView() {
       );
     }
     const timestamp_field =
-      activeIndex?.metadata.index_config.doc_mapping.timestamp_field || null;
+      index.metadata.index_config.doc_mapping.timestamp_field || null;
     quickwitClient.search(updatedSearchRequest, timestamp_field).then(
       (response) => {
         if (sequence !== searchSequence.current) {
@@ -192,6 +191,12 @@ function SearchView() {
     updatePendingUrlSearch(searchRequest);
     setSearchRequest(searchRequest);
   };
+
+  useEffect(() => {
+    return () => {
+      searchSequence.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (location.key === previousLocationKey.current) {
@@ -302,6 +307,7 @@ function SearchView() {
     <ViewUnderAppBarBox sx={{ flexDirection: "row" }}>
       <IndexSideBar
         indexMetadata={index === null ? null : index.metadata}
+        selectedIndexId={requestedIndexId}
         indexLoadFailed={indexLoadFailed}
         onIndexMetadataUpdate={onIndexMetadataUpdate}
       />

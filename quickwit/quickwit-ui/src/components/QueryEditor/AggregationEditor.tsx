@@ -157,7 +157,7 @@ export function AggregationKind(props: SearchComponentProps) {
       };
       props.onSearchRequestUpdate(initialSearchRequest);
     }
-  }, []); // Empty dependency array means this runs once after mount
+  }, [props.searchRequest.aggregationConfig]);
 
   useEffect(() => {
     setAggregations((current) =>

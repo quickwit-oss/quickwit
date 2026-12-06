@@ -81,10 +81,20 @@ function IndexAutocomplete(props: IndexMetadataProps) {
   }, [props.indexMetadata]);
 
   useEffect(() => {
-    if (props.indexLoadFailed) {
+    if (
+      props.indexLoadFailed ||
+      (props.selectedIndexId !== undefined &&
+        value !== null &&
+        value.index_config.index_id !== props.selectedIndexId)
+    ) {
       setValue(props.indexMetadata);
     }
-  }, [props.indexLoadFailed, props.indexMetadata]);
+  }, [
+    props.indexLoadFailed,
+    props.indexMetadata,
+    props.selectedIndexId,
+    value,
+  ]);
 
   return (
     <Autocomplete
@@ -141,6 +151,7 @@ function IndexAutocomplete(props: IndexMetadataProps) {
 
 export interface IndexMetadataProps {
   indexMetadata: null | IndexMetadata;
+  selectedIndexId?: string | null;
   indexLoadFailed?: boolean;
   onIndexMetadataUpdate(indexMetadata: IndexMetadata | null): void;
 }
