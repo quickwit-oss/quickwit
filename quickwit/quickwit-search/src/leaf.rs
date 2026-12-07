@@ -43,6 +43,7 @@ use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
     BoolQuery, CacheNode, HitSet, PredicateCache, PredicateCacheInjector, QueryAst,
     QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
+    wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -868,11 +869,12 @@ async fn leaf_search_single_split(
     };
     let mut query_ast_for_build = query_ast.clone();
     if !collector.requires_scoring() {
+        query_ast_for_build = wrap_automaton_predicates(query_ast_for_build);
         PredicateCacheInjector {
             cache: ctx.searcher_context.predicate_cache.clone(),
             split_id: split.split_id.clone(),
         }
-        .lookup_cache_nodes(&mut query_ast_for_build)
+        .populate_cache_nodes(&mut query_ast_for_build)
         .await;
     }
     let doc_mapper = ctx.doc_mapper.clone();
@@ -3260,7 +3262,7 @@ mod tests {
                     admit,
                     writes: AtomicUsize::new(0),
                 });
-                let mut ast: QueryAst = serde_json::from_value(serde_json::json!({
+                let ast: QueryAst = serde_json::from_value(serde_json::json!({
                     "type": "bool",
                     "must": [
                         {"type": "regex", "field": "body", "regex": pattern},
@@ -3269,11 +3271,12 @@ mod tests {
                     ]
                 }))
                 .unwrap();
+                let mut ast = wrap_automaton_predicates(ast);
                 PredicateCacheInjector {
                     cache: cache.clone(),
                     split_id: "split".into(),
                 }
-                .lookup_cache_nodes(&mut ast)
+                .populate_cache_nodes(&mut ast)
                 .await;
                 let (_, warmup_info, ast) = doc_mapper
                     .query_and_ast(searcher.schema().clone(), ast, false)
