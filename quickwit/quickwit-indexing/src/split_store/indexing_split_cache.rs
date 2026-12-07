@@ -849,9 +849,8 @@ impl IndexingSplitCache {
         let from_path = split_path.to_path_buf();
 
         let inserted = tokio::task::spawn_blocking(move || -> io::Result<bool> {
-            if cancelled_worker.load(Ordering::Acquire) {
-                return Ok(false);
-            }
+            // Planned evictions were already removed from the registry and quota in
+            // `prepare_insert`, so they must still be deleted from disk even if cancelled.
             if !plan.evicted.is_empty() {
                 on_before_evict_delete();
                 delete_evicted_dirs_sync(&plan.evicted)?;
@@ -1462,6 +1461,14 @@ mod tests {
 
         assert!(cache.inspect_registry().await.is_empty());
         assert_eq!(cache.inspect_quota().await.used_num_bytes(), ByteSize(0));
+        assert!(
+            !cache_dir
+                .path()
+                .join(format!("{s0}.split"))
+                .try_exists()
+                .unwrap(),
+            "planned eviction victim must be deleted even if insert is cancelled"
+        );
         assert!(
             !cache_dir
                 .path()
