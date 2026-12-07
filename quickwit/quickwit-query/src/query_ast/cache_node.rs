@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use cpu_time::ThreadTime;
 use serde::{Deserialize, Serialize};
 
@@ -311,27 +312,6 @@ impl<'a> QueryAstVisitorMut<'a> for CollectOutermostCacheNodes<'a> {
     }
 }
 
-/// Marks automaton `CacheNode`s as `CacheMiss` when the shared predicate cache is disabled.
-///
-/// Non-automaton `CacheNode`s remain `Uninitialized` and pass through unchanged.
-struct MarkAutomatonCacheMisses<'a> {
-    injector: &'a PredicateCacheInjector,
-}
-
-impl<'a> QueryAstVisitorMut<'a> for MarkAutomatonCacheMisses<'_> {
-    type Err = std::convert::Infallible;
-
-    fn visit_cache_node(&mut self, cache_node: &'a mut CacheNode) -> Result<(), Self::Err> {
-        if is_automaton_predicate(&cache_node.inner) {
-            let query_ast_json = serde_json::to_string(&cache_node.inner)
-                .expect("QueryAst should be JSON serializable");
-            cache_node.state = self.injector.cache_miss(query_ast_json);
-            return Ok(());
-        }
-        self.visit(&mut cache_node.inner)
-    }
-}
-
 enum CacheLookupResult<'a> {
     Hit,
     Miss(&'a mut QueryAst),
@@ -353,20 +333,10 @@ impl PredicateCacheInjector {
     /// - A `CacheMiss` attaches a `CacheFiller`, which will be evaluated during warmup.
     ///
     /// Outer-first waves skip descending on cache hits, so we skip evaluating inner queries.
-    /// When the cache is disabled, lookups are skipped and only automaton `CacheNode`s are marked
-    /// as `CacheMiss` so warmup still builds ephemeral bitsets for them.
+    /// When the cache is disabled, lookups are skipped and all `CacheNode`s remain
+    /// `Uninitialized`.
     pub async fn populate_cache_nodes(&self, query_ast: &mut QueryAst) {
         if !self.cache.is_enabled() {
-            // If the cache is disabled, we set them to CacheMiss immediately so that the warmup
-            // path evaluates them through the automaton bitset path and stores them in an ephemeral
-            // HitSet.
-            //
-            // We want to avoid the normal warmup path for regex because we will need to keep
-            // potentially the full term dictionary and postings cached between warmup and query
-            // execution. The bitset path streams the dictionary and postings into a HitSet.
-            MarkAutomatonCacheMisses { injector: self }
-                .visit(query_ast)
-                .expect("MarkAutomatonCacheMisses is infallible");
             return;
         }
 
@@ -420,26 +390,52 @@ impl PredicateCacheInjector {
             cache_node.state = CacheState::CacheHit(Box::new(CacheEntry { segment_id, hits }));
             return CacheLookupResult::Hit;
         }
-        cache_node.state = self.cache_miss(query_ast_json);
-        CacheLookupResult::Miss(cache_node.inner.as_mut())
-    }
-
-    fn cache_miss(&self, query_ast_json: String) -> CacheState {
-        CacheState::CacheMiss(CacheFiller {
+        cache_node.state = CacheState::CacheMiss(CacheFiller {
             cache: self.cache.clone(),
             split_id: self.split_id.clone(),
             query: query_ast_json,
-        })
+        });
+        CacheLookupResult::Miss(cache_node.inner.as_mut())
+    }
+}
+
+/// Set automatons to CacheMiss so that the warmup
+/// path evaluates them through the automaton bitset path and stores them in an ephemeral
+/// HitSet.
+///
+/// We want to avoid the normal warmup path for regex because we will need to keep
+/// potentially the full term dictionary and postings cached between warmup and query
+/// execution. The bitset path streams the dictionary and postings into a HitSet.
+pub struct MarkAutomatonCacheMisses<'a> {
+    pub cache: Arc<dyn PredicateCache>,
+    pub split_id: &'a str,
+}
+
+impl<'a> QueryAstVisitorMut<'a> for MarkAutomatonCacheMisses<'_> {
+    type Err = std::convert::Infallible;
+
+    fn visit_cache_node(&mut self, cache_node: &'a mut CacheNode) -> Result<(), Self::Err> {
+        if is_automaton_predicate(&cache_node.inner) {
+            let query_ast_json = serde_json::to_string(&cache_node.inner)
+                .expect("QueryAst should be JSON serializable");
+            cache_node.state = CacheState::CacheMiss(CacheFiller {
+                cache: self.cache.clone(),
+                split_id: self.split_id.to_string(),
+                query: query_ast_json,
+            });
+            return Ok(());
+        }
+        self.visit(&mut cache_node.inner)
     }
 }
 
 /// Wraps bare regex and wildcard predicates in `CacheNode`s so warmup evaluates them through the
 /// automaton bitset path.
-pub fn wrap_automaton_predicates(query_ast: QueryAst) -> QueryAst {
+pub fn wrap_automaton_predicates(query_ast: QueryAst) -> anyhow::Result<QueryAst> {
     WrapAutomatonPredicates
         .transform(query_ast)
         .expect("WrapAutomatonPredicates is infallible")
-        .expect("WrapAutomatonPredicates preserves nodes")
+        .context("WrapAutomatonPredicates unexpectedly removed root node")
 }
 
 struct WrapAutomatonPredicates;
@@ -455,9 +451,9 @@ impl QueryAstTransformer for WrapAutomatonPredicates {
         if is_automaton_predicate(&cache_node.inner) {
             return Ok(Some(cache_node.into()));
         }
-        let inner = self
-            .transform(*cache_node.inner)?
-            .expect("WrapAutomatonPredicates preserves nodes");
+        let Some(inner) = self.transform(*cache_node.inner)? else {
+            return Ok(None);
+        };
         cache_node.inner = Box::new(inner);
         Ok(Some(cache_node.into()))
     }
@@ -848,7 +844,7 @@ mod tests {
             for mut ast in [predicate.clone(), CacheNode::new(predicate.clone()).into()] {
                 // Repeated passes preserve a single wrapper and its cache key.
                 for _ in 0..2 {
-                    ast = wrap_automaton_predicates(ast);
+                    ast = wrap_automaton_predicates(ast).unwrap();
                     injector.populate_cache_nodes(&mut ast).await;
                     let QueryAst::Cache(node) = &ast else {
                         panic!("automaton predicate must be wrapped");
@@ -955,13 +951,20 @@ mod tests {
         )
         .into();
 
-        let mut ast = wrap_automaton_predicates(ast);
+        let mut ast = wrap_automaton_predicates(ast).unwrap();
+        let disabled_cache = Arc::new(DisabledCache);
         PredicateCacheInjector {
-            cache: Arc::new(DisabledCache),
+            cache: disabled_cache.clone(),
             split_id: "split".to_string(),
         }
         .populate_cache_nodes(&mut ast)
         .await;
+        MarkAutomatonCacheMisses {
+            cache: disabled_cache,
+            split_id: "split",
+        }
+        .visit(&mut ast)
+        .expect("MarkAutomatonCacheMisses is infallible");
 
         let QueryAst::Cache(outer) = &ast else {
             panic!("outer cache node must remain");
