@@ -208,12 +208,16 @@ function SearchView() {
     }
 
     const request = parseSearchUrl(location.search);
+    const loadedIndexId = index?.metadata.index_config.index_id ?? null;
     pendingUrlSearch.current = null;
     setIndexLoadFailed(false);
-    if (
-      request.indexId &&
-      request.indexId === index?.metadata.index_config.index_id
-    ) {
+    // Mark a batched metadata load as handled so the [index] effect does not
+    // autorun the pre-navigation request in the same commit.
+    if (prevIndexIdRef.current !== loadedIndexId) {
+      setSearchResponse(null);
+      prevIndexIdRef.current = loadedIndexId;
+    }
+    if (request.indexId && request.indexId === loadedIndexId) {
       runSearch(request, false);
       return;
     }
