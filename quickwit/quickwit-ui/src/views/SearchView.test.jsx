@@ -785,3 +785,256 @@ test("populates default histogram aggregation when switching to Aggregation afte
     null,
   );
 });
+
+test("skips initial autorun when Back batches with the initial metadata load", async () => {
+  const indexA = {
+    metadata: {
+      index_config: {
+        index_id: "index-a",
+        index_uri: "index-a-uri",
+        indexing_settings: {},
+        doc_mapping: { field_mappings: [] },
+      },
+    },
+    splits: [],
+  };
+  let resolveIndexA;
+  Client.prototype.listIndexes.mockImplementation(() =>
+    Promise.resolve([indexA.metadata]),
+  );
+  Client.prototype.getIndex.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolveIndexA = resolve;
+      }),
+  );
+  Client.prototype.search.mockImplementation(async ({ maxHits }) => ({
+    num_hits: 1,
+    hits: [{ body: `Result for limit ${maxHits}` }],
+    elapsed_time_micros: 10,
+    errors: [],
+  }));
+
+  const router = createMemoryRouter(
+    [{ path: "/search", element: <SearchView /> }],
+    {
+      initialEntries: [
+        "/search?index_id=index-a&ui_max_hits=20",
+        "/search?index_id=index-a&ui_max_hits=50",
+      ],
+      initialIndex: 1,
+    },
+  );
+  render(
+    <LocalStorageProvider>
+      <RouterProvider router={router} useTransitions={false} />
+    </LocalStorageProvider>,
+  );
+
+  expect(resolveIndexA).toBeDefined();
+  expect(Client.prototype.search).not.toHaveBeenCalled();
+
+  await act(async () => {
+    resolveIndexA(indexA);
+    await router.navigate(-1);
+  });
+
+  expect(await screen.findByText(/Result for limit 20/)).toBeInTheDocument();
+  expect(Client.prototype.search).toHaveBeenCalledTimes(1);
+  expect(Client.prototype.search).toHaveBeenCalledWith(
+    expect.objectContaining({ indexId: "index-a", maxHits: 20 }),
+    null,
+  );
+  expect(screen.getByRole("combobox", { name: "Max hits" })).toHaveValue("20");
+  expect(
+    new URLSearchParams(router.state.location.search).get("ui_max_hits"),
+  ).toBe("20");
+  expect(router.state.historyAction).toBe("POP");
+});
+
+test("skips initial autorun when Back to another index batches with initial metadata load", async () => {
+  const makeIndex = (id) => ({
+    metadata: {
+      index_config: {
+        index_id: id,
+        index_uri: `${id}-uri`,
+        indexing_settings: {},
+        doc_mapping: { field_mappings: [] },
+      },
+    },
+    splits: [],
+  });
+  const indexA = makeIndex("index-a");
+  const indexB = makeIndex("index-b");
+  let resolveIndexA;
+  let resolveIndexB;
+
+  Client.prototype.listIndexes.mockImplementation(() =>
+    Promise.resolve([indexA.metadata, indexB.metadata]),
+  );
+  Client.prototype.getIndex.mockImplementation((id) => {
+    if (id === "index-a") {
+      return new Promise((resolve) => {
+        resolveIndexA = resolve;
+      });
+    }
+    if (id === "index-b") {
+      return new Promise((resolve) => {
+        resolveIndexB = resolve;
+      });
+    }
+    return Promise.reject(new Error(`Unexpected index ${id}`));
+  });
+  Client.prototype.search.mockImplementation(async ({ indexId, maxHits }) => ({
+    num_hits: 1,
+    hits: [{ body: `Result from ${indexId} (${maxHits})` }],
+    elapsed_time_micros: 10,
+    errors: [],
+  }));
+
+  const router = createMemoryRouter(
+    [{ path: "/search", element: <SearchView /> }],
+    {
+      initialEntries: [
+        "/search?index_id=index-b&ui_max_hits=20",
+        "/search?index_id=index-a&ui_max_hits=50",
+      ],
+      initialIndex: 1,
+    },
+  );
+  render(
+    <LocalStorageProvider>
+      <RouterProvider router={router} useTransitions={false} />
+    </LocalStorageProvider>,
+  );
+
+  expect(resolveIndexA).toBeDefined();
+  expect(Client.prototype.search).not.toHaveBeenCalled();
+
+  await act(async () => {
+    resolveIndexA(indexA);
+    await router.navigate(-1);
+  });
+
+  expect(Client.prototype.search).not.toHaveBeenCalled();
+  expect(
+    new URLSearchParams(router.state.location.search).get("index_id"),
+  ).toBe("index-b");
+  expect(resolveIndexB).toBeDefined();
+
+  await act(async () => {
+    resolveIndexB(indexB);
+  });
+
+  expect(
+    await screen.findByText(/Result from index-b \(20\)/),
+  ).toBeInTheDocument();
+  expect(Client.prototype.search).toHaveBeenCalledTimes(1);
+  expect(Client.prototype.search).toHaveBeenCalledWith(
+    expect.objectContaining({ indexId: "index-b", maxHits: 20 }),
+    null,
+  );
+  expect(
+    new URLSearchParams(router.state.location.search).get("index_id"),
+  ).toBe("index-b");
+});
+
+test("clears previous index results when Back to a newly loaded index batches with index switch", async () => {
+  const makeIndex = (id) => ({
+    metadata: {
+      index_config: {
+        index_id: id,
+        index_uri: `${id}-uri`,
+        indexing_settings: {},
+        doc_mapping: { field_mappings: [] },
+      },
+    },
+    splits: [],
+  });
+  const indexA = makeIndex("index-a");
+  const indexB = makeIndex("index-b");
+  let resolveIndexA;
+  let resolveSearchA;
+
+  Client.prototype.listIndexes.mockImplementation(() =>
+    Promise.resolve([indexA.metadata, indexB.metadata]),
+  );
+  Client.prototype.getIndex.mockImplementation((id) => {
+    if (id === "index-b") {
+      return Promise.resolve(indexB);
+    }
+    if (id === "index-a") {
+      return new Promise((resolve) => {
+        resolveIndexA = resolve;
+      });
+    }
+    return Promise.reject(new Error(`Unexpected index ${id}`));
+  });
+  Client.prototype.search.mockImplementation(({ indexId, query }) => {
+    if (indexId === "index-b") {
+      return Promise.resolve({
+        num_hits: 1,
+        hits: [{ body: `Result from index-b (${query || "*"})` }],
+        elapsed_time_micros: 10,
+        errors: [],
+      });
+    }
+    return new Promise((resolve) => {
+      resolveSearchA = () =>
+        resolve({
+          num_hits: 1,
+          hits: [{ body: `Result from index-a (${query || "*"})` }],
+          elapsed_time_micros: 10,
+          errors: [],
+        });
+    });
+  });
+
+  const router = createMemoryRouter(
+    [{ path: "/search", element: <SearchView /> }],
+    {
+      initialEntries: [
+        "/search?index_id=index-a&query=restored",
+        "/search?index_id=index-b&query=current",
+      ],
+      initialIndex: 1,
+    },
+  );
+  render(
+    <LocalStorageProvider>
+      <RouterProvider router={router} useTransitions={false} />
+    </LocalStorageProvider>,
+  );
+
+  expect(
+    await screen.findByText(/Result from index-b \(current\)/),
+  ).toBeInTheDocument();
+
+  // Start switching to index-a while index-b results are still shown.
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("option", { name: "index-a" }));
+  expect(resolveIndexA).toBeDefined();
+
+  // Batch index-a metadata arrival with Back to the index-a history entry.
+  await act(async () => {
+    resolveIndexA(indexA);
+    await router.navigate(-1);
+  });
+
+  expect(
+    screen.queryByText(/Result from index-b \(current\)/),
+  ).not.toBeInTheDocument();
+  expect(resolveSearchA).toBeDefined();
+  expect(Client.prototype.search).toHaveBeenCalledTimes(2);
+  expect(Client.prototype.search).toHaveBeenLastCalledWith(
+    expect.objectContaining({ indexId: "index-a", query: "restored" }),
+    null,
+  );
+
+  await act(async () => {
+    resolveSearchA();
+  });
+  expect(
+    await screen.findByText(/Result from index-a \(restored\)/),
+  ).toBeInTheDocument();
+});
