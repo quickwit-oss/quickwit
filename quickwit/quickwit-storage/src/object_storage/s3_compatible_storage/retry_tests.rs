@@ -209,6 +209,22 @@ fn truncated_xml_error_response() -> MockEvent {
     ))
 }
 
+/// A 206 whose headers announce the full object, but whose body stream breaks after a prefix.
+fn interrupted_body_response() -> MockEvent {
+    let body = body_reset_after(&OBJECT_CONTENT[..5]);
+    MockEvent::Response(Box::new(
+        http::Response::builder()
+            .status(206)
+            .header("content-length", OBJECT_CONTENT.len())
+            .header(
+                "content-range",
+                format!("bytes 0-9/{}", OBJECT_CONTENT.len()),
+            )
+            .body(body)
+            .unwrap(),
+    ))
+}
+
 async fn get_slice_with_script(events: Vec<MockEvent>) -> (crate::StorageResult<Vec<u8>>, usize) {
     let client = ScriptedHttpClient::new(events);
     let storage = s3_storage_for_test(&client);
@@ -254,6 +270,14 @@ async fn test_s3_get_slice_retries_empty_body_503() {
 async fn test_s3_get_slice_retries_connection_failure_before_headers() {
     let (result, num_requests) =
         get_slice_with_script(vec![MockEvent::ConnectionFailure, ok_response()]).await;
+    assert_eq!(result.unwrap(), OBJECT_CONTENT);
+    assert_eq!(num_requests, 2);
+}
+
+#[tokio::test]
+async fn test_s3_get_slice_retries_interrupted_body() {
+    let (result, num_requests) =
+        get_slice_with_script(vec![interrupted_body_response(), ok_response()]).await;
     assert_eq!(result.unwrap(), OBJECT_CONTENT);
     assert_eq!(num_requests, 2);
 }
