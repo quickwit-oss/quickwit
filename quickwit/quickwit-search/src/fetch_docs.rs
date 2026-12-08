@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context, Ok};
@@ -25,9 +26,11 @@ use quickwit_proto::search::{
 use quickwit_storage::Storage;
 use tantivy::query::Query;
 use tantivy::schema::document::CompactDocValue;
-use tantivy::schema::{Document as DocumentTrait, Field, TantivyDocument, Value};
+use tantivy::schema::{Document as DocumentTrait, Field, Schema, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
-use tantivy::{ReloadPolicy, Score, Searcher, Term};
+use tantivy::store::StoreReader;
+use tantivy::{DocId, ReloadPolicy, Score, Searcher, Term};
+use tokio::sync::Semaphore;
 use tracing::{Instrument, error, instrument};
 
 use crate::leaf::open_index_with_caches;
@@ -46,6 +49,8 @@ async fn fetch_docs_to_map(
     doc_mapper: Arc<DocMapper>,
     snippet_request_opt: Option<&SnippetRequest>,
 ) -> anyhow::Result<HashMap<GlobalDocAddress, Document>> {
+    // Shared by all the splits of the request.
+    let block_read_permits = Semaphore::new(MAX_CONCURRENT_BLOCK_READS);
     let mut split_fetch_docs_futures = Vec::new();
 
     let split_offsets_map: HashMap<&str, &SplitIdAndFooterOffsets> = splits
@@ -74,6 +79,7 @@ async fn fetch_docs_to_map(
                 split_and_offset,
                 doc_mapper.clone(),
                 snippet_request_opt,
+                &block_read_permits,
             )
             .map_err(move |e| e.context(format!("split_id={split_id}"))),
         );
@@ -142,8 +148,9 @@ pub async fn fetch_docs(
     Ok(FetchDocsResponse { hits })
 }
 
-// number of concurrent fetch allowed for a single split.
-const NUM_CONCURRENT_REQUESTS: usize = 30;
+/// Maximum number of doc store blocks read at the same time by a fetch docs request, across all
+/// its splits.
+const MAX_CONCURRENT_BLOCK_READS: usize = 64;
 
 /// A struct for holding a fetched document's content and snippet.
 #[derive(Debug)]
@@ -153,6 +160,10 @@ struct Document {
 }
 
 /// Fetching docs from a specific split.
+///
+/// The documents are fetched block by block: each doc store block holding requested documents is
+/// read and decompressed once, and at most `MAX_CONCURRENT_BLOCK_READS` blocks are read at the
+/// same time across the whole request (`block_read_permits`).
 #[instrument(skip_all, fields(split_id = split.split_id, num_docs = global_doc_addrs.len()))]
 async fn fetch_docs_in_split(
     searcher_context: Arc<SearcherContext>,
@@ -161,11 +172,13 @@ async fn fetch_docs_in_split(
     split: &SplitIdAndFooterOffsets,
     doc_mapper: Arc<DocMapper>,
     snippet_request_opt: Option<&SnippetRequest>,
+    block_read_permits: &Semaphore,
 ) -> anyhow::Result<Vec<(GlobalDocAddress, Document)>> {
+    // Sorted by doc address, the documents of a doc store block are next to each other.
     global_doc_addrs.sort_by_key(|doc| doc.doc_addr);
     // Opens the index without the ephemeral unbounded cache, this cache is indeed not useful
     // when fetching docs as we will fetch them only once.
-    let (mut index, _) = open_index_with_caches(
+    let (index, _) = open_index_with_caches(
         &searcher_context,
         index_storage,
         split,
@@ -175,81 +188,142 @@ async fn fetch_docs_in_split(
     )
     .await
     .context("open-index-for-split")?;
-    // we add an executor here, we could add it in open_index_with_caches, though we should verify
-    // the side-effect before
-    let tantivy_executor = quickwit_common::thread_pool::get_underlying_rayon_thread_pool().into();
-    index.set_executor(tantivy_executor);
+    let tantivy_executor: tantivy::Executor =
+        quickwit_common::thread_pool::get_underlying_rayon_thread_pool().into();
     let index_reader = index
         .reader_builder()
-        // the docs are presorted so a cache size of NUM_CONCURRENT_REQUESTS is fine
-        .doc_store_cache_num_blocks(NUM_CONCURRENT_REQUESTS)
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
-    let searcher = Arc::new(index_reader.searcher());
+    let searcher = index_reader.searcher();
     let fields_snippet_generator_opt = if let Some(snippet_request) = snippet_request_opt {
         Some(create_fields_snippet_generator(&searcher, doc_mapper.clone(), snippet_request).await?)
     } else {
         None
     };
+    // Each block is read once, so the store readers have no block cache.
+    let store_readers: Vec<StoreReader> = searcher
+        .segment_readers()
+        .iter()
+        .map(|segment_reader| segment_reader.get_store_reader(0))
+        .collect::<std::io::Result<_>>()
+        .context("open-doc-store")?;
+    let blocks = group_docs_by_block(&store_readers, &global_doc_addrs)?;
+    let doc_ids: Vec<DocId> = global_doc_addrs
+        .iter()
+        .map(|global_doc_addr| global_doc_addr.doc_addr.doc_id)
+        .collect();
 
-    let doc_futures = global_doc_addrs.into_iter().map(|global_doc_addr| {
-        let moved_searcher = searcher.clone();
-        let moved_doc_mapper = doc_mapper.clone();
-        let fields_snippet_generator_opt_clone = fields_snippet_generator_opt.clone();
+    let block_futures = blocks.into_iter().map(|block| {
+        let block_global_doc_addrs = &global_doc_addrs[block.clone()];
+        let block_doc_ids = &doc_ids[block];
+        let segment_ord = block_global_doc_addrs[0].doc_addr.segment_ord;
+        let store_reader = &store_readers[segment_ord as usize];
+        let tantivy_executor = &tantivy_executor;
+        let searcher = &searcher;
+        let doc_mapper = &doc_mapper;
+        let fields_snippet_generator_opt = fields_snippet_generator_opt.as_ref();
         async move {
-            let doc: TantivyDocument = moved_searcher
-                .doc_async(global_doc_addr.doc_addr)
-                .await
-                .context("searcher-doc-async")?;
-
-            let named_field_doc = doc.to_named_doc(moved_searcher.schema());
-            let content_json = convert_document_to_json_string(named_field_doc, &moved_doc_mapper)?;
-            if fields_snippet_generator_opt_clone.is_none() {
-                return Ok((
-                    global_doc_addr,
-                    Document {
-                        content_json,
-                        snippet_json: None,
-                    },
-                ));
-            }
-
-            let fields_snippet_generator_clone = fields_snippet_generator_opt_clone.unwrap();
-            if fields_snippet_generator_clone.is_empty() {
-                return Ok((
-                    global_doc_addr,
-                    Document {
-                        content_json,
-                        snippet_json: None,
-                    },
-                ));
-            }
-
-            let mut snippets = HashMap::new();
-            for (field, field_values) in doc.get_sorted_field_values() {
-                let field_name = moved_searcher.schema().get_field_name(field);
-                if let Some(values) = fields_snippet_generator_clone
-                    .snippets_from_field_values(field_name, field_values)
-                {
-                    snippets.insert(field_name, values);
-                }
-            }
-            let snippet_json = serde_json::to_string(&snippets)?;
-            Ok((
-                global_doc_addr,
-                Document {
-                    content_json,
-                    snippet_json: Some(snippet_json),
-                },
-            ))
+            let docs: Vec<(DocId, TantivyDocument)> = {
+                let _block_read_permit = block_read_permits
+                    .acquire()
+                    .await
+                    .expect("the block read semaphore should never be closed");
+                store_reader
+                    .get_docs_in_block_async(block_doc_ids, tantivy_executor)
+                    .await
+                    .context("get-docs-in-block")?
+            };
+            block_global_doc_addrs
+                .iter()
+                .zip(docs)
+                .map(|(global_doc_addr, (_doc_id, doc))| {
+                    let document = build_document(
+                        &doc,
+                        searcher.schema(),
+                        doc_mapper,
+                        fields_snippet_generator_opt,
+                    )?;
+                    Ok((global_doc_addr.clone(), document))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
         }
         .in_current_span()
     });
 
-    futures::stream::iter(doc_futures)
-        .buffer_unordered(NUM_CONCURRENT_REQUESTS)
-        .try_collect::<Vec<_>>()
-        .await
+    let docs_per_block: Vec<Vec<(GlobalDocAddress, Document)>> =
+        futures::stream::iter(block_futures)
+            .buffer_unordered(MAX_CONCURRENT_BLOCK_READS)
+            .try_collect()
+            .await?;
+    Ok(docs_per_block.into_iter().flatten().collect())
+}
+
+/// Groups documents, sorted by doc address, by the doc store block that holds them.
+///
+/// Returns, for each block, the range of its documents in `sorted_global_doc_addrs`.
+fn group_docs_by_block(
+    store_readers: &[StoreReader],
+    sorted_global_doc_addrs: &[GlobalDocAddress],
+) -> anyhow::Result<Vec<Range<usize>>> {
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    let mut block_start = 0;
+    while let Some(first_global_doc_addr) = sorted_global_doc_addrs.get(block_start) {
+        let first_doc_addr = first_global_doc_addr.doc_addr;
+        let store_reader = store_readers
+            .get(first_doc_addr.segment_ord as usize)
+            .with_context(|| {
+                format!(
+                    "segment ordinal {} out of range",
+                    first_doc_addr.segment_ord
+                )
+            })?;
+        let block_doc_range = store_reader
+            .block_doc_range(first_doc_addr.doc_id)
+            .context("block-doc-range")?;
+        // At least 1: the block of the first document contains it.
+        let num_docs_in_block =
+            sorted_global_doc_addrs[block_start..].partition_point(|global_doc_addr| {
+                global_doc_addr.doc_addr.segment_ord == first_doc_addr.segment_ord
+                    && global_doc_addr.doc_addr.doc_id < block_doc_range.end
+            });
+        let block_end = block_start + num_docs_in_block;
+        blocks.push(block_start..block_end);
+        block_start = block_end;
+    }
+    Ok(blocks)
+}
+
+/// Converts a fetched document to JSON, with its snippets if requested.
+fn build_document(
+    doc: &TantivyDocument,
+    schema: &Schema,
+    doc_mapper: &DocMapper,
+    fields_snippet_generator_opt: Option<&FieldsSnippetGenerator>,
+) -> anyhow::Result<Document> {
+    let named_field_doc = doc.to_named_doc(schema);
+    let content_json = convert_document_to_json_string(named_field_doc, doc_mapper)?;
+    let Some(fields_snippet_generator) = fields_snippet_generator_opt
+        .filter(|fields_snippet_generator| !fields_snippet_generator.is_empty())
+    else {
+        return Ok(Document {
+            content_json,
+            snippet_json: None,
+        });
+    };
+    let mut snippets = HashMap::new();
+    for (field, field_values) in doc.get_sorted_field_values() {
+        let field_name = schema.get_field_name(field);
+        if let Some(values) =
+            fields_snippet_generator.snippets_from_field_values(field_name, field_values)
+        {
+            snippets.insert(field_name, values);
+        }
+    }
+    let snippet_json = serde_json::to_string(&snippets)?;
+    Ok(Document {
+        content_json,
+        snippet_json: Some(snippet_json),
+    })
 }
 
 // A struct to hold the snippet generators associated to
@@ -344,4 +418,81 @@ async fn create_snippet_generator(
         field,
         SNIPPET_MAX_NUM_CHARS,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tantivy::schema::{STORED, Schema, TEXT};
+    use tantivy::{DocAddress, Index, IndexSettings, IndexWriter, doc};
+
+    use super::*;
+
+    #[test]
+    fn test_group_docs_by_block() -> anyhow::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT | STORED);
+        let index = Index::builder()
+            .schema(schema_builder.build())
+            .settings(IndexSettings {
+                // Small blocks, so that the documents span many of them.
+                docstore_blocksize: 1_000,
+                ..Default::default()
+            })
+            .create_in_ram()?;
+        let mut index_writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+        for doc_id in 0..1_000 {
+            index_writer.add_document(doc!(text_field => format!("document number {doc_id}")))?;
+        }
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let store_readers = vec![searcher.segment_reader(0).get_store_reader(0)?];
+        let store_reader = &store_readers[0];
+
+        // Every other document of the first 200, and one far away.
+        let doc_ids: Vec<DocId> = (0..200).step_by(2).chain([999]).collect();
+        let global_doc_addrs: Vec<GlobalDocAddress> = doc_ids
+            .iter()
+            .map(|&doc_id| GlobalDocAddress {
+                split: "split".to_string(),
+                doc_addr: DocAddress::new(0, doc_id),
+            })
+            .collect();
+        let blocks = group_docs_by_block(&store_readers, &global_doc_addrs)?;
+
+        // The groups cover every document, in order, without overlapping.
+        assert_eq!(blocks.first().unwrap().start, 0);
+        assert_eq!(blocks.last().unwrap().end, doc_ids.len());
+        for (block, next_block) in blocks.iter().zip(blocks.iter().skip(1)) {
+            assert_eq!(block.end, next_block.start);
+        }
+        // Each group is exactly the requested documents of one block.
+        let mut expected_num_blocks = 0;
+        let mut previous_block_doc_range: Option<Range<DocId>> = None;
+        for &doc_id in &doc_ids {
+            let block_doc_range = store_reader.block_doc_range(doc_id)?;
+            if previous_block_doc_range.as_ref() != Some(&block_doc_range) {
+                expected_num_blocks += 1;
+                previous_block_doc_range = Some(block_doc_range);
+            }
+        }
+        assert!(expected_num_blocks > 2);
+        assert_eq!(blocks.len(), expected_num_blocks);
+        for block in &blocks {
+            let block_doc_range = store_reader.block_doc_range(doc_ids[block.start])?;
+            assert!(
+                doc_ids[block.clone()]
+                    .iter()
+                    .all(|doc_id| block_doc_range.contains(doc_id))
+            );
+        }
+
+        assert!(group_docs_by_block(&store_readers, &[]).unwrap().is_empty());
+        let unknown_segment = [GlobalDocAddress {
+            split: "split".to_string(),
+            doc_addr: DocAddress::new(1, 0),
+        }];
+        assert!(group_docs_by_block(&store_readers, &unknown_segment).is_err());
+        Ok(())
+    }
 }
