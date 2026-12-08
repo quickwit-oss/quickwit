@@ -2310,6 +2310,11 @@ pub async fn single_doc_mapping_leaf_search(
         &incremental_merge_collector_arc,
     );
 
+    // Keep the cache handle to collect stats after search.
+    let predicate_cache = Arc::new(CountingPredicateCache::new(
+        searcher_context.predicate_cache.clone(),
+    ));
+
     // Spawn local split search tasks.
     let leaf_search_context = Arc::new(LeafSearchContext {
         searcher_context: searcher_context.clone(),
@@ -2317,15 +2322,13 @@ pub async fn single_doc_mapping_leaf_search(
         incremental_merge_collector: incremental_merge_collector_arc.clone(),
         doc_mapper: doc_mapper.clone(),
         split_filter: split_filter_arc.clone(),
-        predicate_cache: Arc::new(CountingPredicateCache::new(
-            searcher_context.predicate_cache.clone(),
-        )),
+        predicate_cache: predicate_cache.clone(),
     });
     let run_local_search_tasks_fut = run_local_search_tasks(
         local_search_tasks,
         index_storage,
         split_filter_arc,
-        leaf_search_context.clone(),
+        leaf_search_context,
     );
 
     // Each path stores its own outcome on completion (offloaded → true,
@@ -2371,7 +2374,7 @@ pub async fn single_doc_mapping_leaf_search(
     let resource_stats = leaf_search_response.resource_stats.get_or_insert_default();
     resource_stats.lambda_bottleneck = lambda_bottleneck;
 
-    let (hits, misses) = leaf_search_context.predicate_cache.lookup_counts();
+    let (hits, misses) = predicate_cache.lookup_counts();
     resource_stats.predicate_cache_num_hits += hits;
     resource_stats.predicate_cache_num_misses += misses;
     Ok(leaf_search_response)
