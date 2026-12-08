@@ -41,8 +41,9 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
-    BoolQuery, CacheNode, HitSet, PredicateCache, PredicateCacheInjector, QueryAst,
-    QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
+    BoolQuery, CacheNode, HitSet, MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector,
+    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, TermQuery,
+    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -886,12 +887,28 @@ async fn leaf_search_single_split(
     };
     let mut query_ast_for_build = query_ast.clone();
     if !collector.requires_scoring() {
-        PredicateCacheInjector {
-            cache: ctx.searcher_context.predicate_cache.clone(),
-            split_id: split.split_id.clone(),
+        query_ast_for_build = wrap_automaton_predicates(query_ast_for_build)?;
+        if ctx.searcher_context.predicate_cache.is_enabled() {
+            PredicateCacheInjector {
+                cache: ctx.searcher_context.predicate_cache.clone(),
+                split_id: split.split_id.clone(),
+            }
+            .populate_cache_nodes(&mut query_ast_for_build)
+            .await;
+        } else {
+            // Set automatons to CacheMiss so that the warmup path evaluates them through the
+            // automaton bitset path and stores them in an ephemeral HitSet.
+            //
+            // We want to avoid the normal warmup path for regex because we will need to keep
+            // potentially the full term dictionary and postings cached between warmup and query
+            // execution. The bitset path streams the dictionary and postings into a HitSet.
+            MarkAutomatonCacheMisses {
+                cache: ctx.searcher_context.predicate_cache.clone(),
+                split_id: &split.split_id,
+            }
+            .visit(&mut query_ast_for_build)
+            .expect("MarkAutomatonCacheMisses is infallible");
         }
-        .resolve(&mut query_ast_for_build)
-        .await;
     }
     let doc_mapper = ctx.doc_mapper.clone();
     let schema = index.schema();
@@ -3280,7 +3297,7 @@ mod tests {
                     admit,
                     writes: AtomicUsize::new(0),
                 });
-                let mut ast: QueryAst = serde_json::from_value(serde_json::json!({
+                let ast: QueryAst = serde_json::from_value(serde_json::json!({
                     "type": "bool",
                     "must": [
                         {"type": "regex", "field": "body", "regex": pattern},
@@ -3289,12 +3306,22 @@ mod tests {
                     ]
                 }))
                 .unwrap();
-                PredicateCacheInjector {
-                    cache: cache.clone(),
-                    split_id: "split".into(),
+                let mut ast = wrap_automaton_predicates(ast).unwrap();
+                if cache.is_enabled() {
+                    PredicateCacheInjector {
+                        cache: cache.clone(),
+                        split_id: "split".into(),
+                    }
+                    .populate_cache_nodes(&mut ast)
+                    .await;
+                } else {
+                    MarkAutomatonCacheMisses {
+                        cache: cache.clone(),
+                        split_id: "split",
+                    }
+                    .visit(&mut ast)
+                    .expect("MarkAutomatonCacheMisses is infallible");
                 }
-                .resolve(&mut ast)
-                .await;
                 let (_, warmup_info, ast) = doc_mapper
                     .query_and_ast(searcher.schema().clone(), ast, false)
                     .unwrap();
