@@ -454,6 +454,12 @@ pub struct LeafResourceStats {
     /// / Number of CPU threads available in the search pool.
     #[prost(uint64, tag = "15")]
     pub search_pool_cpu_threads: u64,
+    /// Number of predicate cache hits.
+    #[prost(uint64, tag = "16")]
+    pub predicate_cache_num_hits: u64,
+    /// Number of predicate cache misses.
+    #[prost(uint64, tag = "17")]
+    pub predicate_cache_num_misses: u64,
 }
 /// Resource statistics for a root search.
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
