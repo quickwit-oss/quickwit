@@ -102,8 +102,8 @@ impl ChannelFactory {
         if let Some(keep_alive) = &self.keep_alive_opt {
             endpoint = endpoint
                 .keep_alive_while_idle(true)
-                .http2_keep_alive_interval(*keep_alive.interval)
-                .keep_alive_timeout(*keep_alive.timeout);
+                .http2_keep_alive_interval(keep_alive.interval.as_duration())
+                .keep_alive_timeout(keep_alive.timeout.as_duration());
         }
         match &self.mode {
             TransportMode::Plaintext => endpoint.connect_lazy(),
