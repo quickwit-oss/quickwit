@@ -132,6 +132,24 @@ pub(super) struct PgSplit {
 }
 
 impl PgSplit {
+    /// Columns read into a `PgSplit`. Queries must select these instead of `*`: adding a column to
+    /// `splits` would otherwise change the result type of the statements cached by metastores
+    /// running an older version and fail them with "cached plan must not change result type".
+    pub(super) const COLUMNS: [Splits; 12] = [
+        Splits::IndexUid,
+        Splits::SplitId,
+        Splits::SplitState,
+        Splits::SplitMetadataJson,
+        Splits::TimeRangeStart,
+        Splits::TimeRangeEnd,
+        Splits::Tags,
+        Splits::PublishTimestamp,
+        Splits::CreateTimestamp,
+        Splits::UpdateTimestamp,
+        Splits::MaturityTimestamp,
+        Splits::DeleteOpstamp,
+    ];
+
     /// Deserializes and returns the split's metadata.
     fn split_metadata(&self) -> MetastoreResult<SplitMetadata> {
         serde_json::from_str::<SplitMetadata>(&self.split_metadata_json).map_err(|error| {
