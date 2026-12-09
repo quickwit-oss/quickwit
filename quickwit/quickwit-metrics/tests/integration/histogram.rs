@@ -83,8 +83,9 @@ fn parent_extends_labels() {
         child.observe(0.1);
     });
 
-    assert_eq!(entries.len(), 1, "unused parent should not be registered");
-    let (name, labels, _) = &entries[0];
+    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
+    assert!(child_entry.is_some(), "child metric not found");
+    let (name, labels, _) = child_entry.unwrap();
     assert_eq!(name, "quickwit_test_h_parent");
     assert_eq!(
         labels,
@@ -96,10 +97,10 @@ fn parent_extends_labels() {
 }
 
 #[test]
-fn chained_parents_not_registered() {
+fn lazy_chained_parents_not_registered() {
     let entries = with_recorder(|| {
         static ROOT: quickwit_metrics::LazyHistogram = quickwit_metrics::lazy_histogram!(
-            name: "h_chained_root",
+            name: "h_lazy_chained_root",
             description: "chained root histogram",
             subsystem: "test",
             buckets: vec![1.0],
@@ -111,7 +112,7 @@ fn chained_parents_not_registered() {
 
     assert_eq!(entries.len(), 1);
     let (name, labels, _) = &entries[0];
-    assert_eq!(name, "quickwit_test_h_chained_root");
+    assert_eq!(name, "quickwit_test_h_lazy_chained_root");
     assert_eq!(
         labels,
         &[
@@ -119,6 +120,33 @@ fn chained_parents_not_registered() {
             ("leaf".to_string(), "a".to_string()),
         ]
     );
+}
+
+#[test]
+fn timer_outliving_local_recorder_scope_records_to_local_recorder() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let timer = with_local_recorder(&recorder, || {
+        static BASE: quickwit_metrics::LazyHistogram = quickwit_metrics::lazy_histogram!(
+            name: "h_timer_scoped",
+            description: "scoped timer histogram",
+            subsystem: "test",
+            buckets: vec![1.0],
+        );
+        let h = histogram!(parent: BASE, "op" => "read");
+        HistogramTimer::new(&h)
+    });
+    // Drop outside `with_local_recorder`: observation must still land in `recorder`.
+    drop(timer);
+
+    let snap = snapshotter.snapshot().into_vec();
+    assert_eq!(snap.len(), 1);
+    let (_, key) = snap[0].0.clone().into_parts();
+    assert_eq!(key.name(), "quickwit_test_h_timer_scoped");
+    match &snap[0].3 {
+        DebugValue::Histogram(vals) => assert_eq!(vals.len(), 1),
+        other => panic!("expected Histogram, got {other:?}"),
+    }
 }
 
 #[test]

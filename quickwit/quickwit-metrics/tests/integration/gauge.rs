@@ -66,8 +66,9 @@ fn parent_extends_labels() {
         child.set(99.0);
     });
 
-    assert_eq!(entries.len(), 1, "unused parent should not be registered");
-    let (name, labels, value) = &entries[0];
+    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
+    assert!(child_entry.is_some(), "child metric not found");
+    let (name, labels, value) = child_entry.unwrap();
     assert_eq!(name, "quickwit_test_g_parent");
     assert_eq!(
         labels,
@@ -80,7 +81,7 @@ fn parent_extends_labels() {
 }
 
 #[test]
-fn lazy_parent_not_registered_when_unused() {
+fn lazy_chained_parents_not_registered() {
     let entries = with_recorder(|| {
         static BASE: quickwit_metrics::LazyGauge = quickwit_metrics::lazy_gauge!(
             name: "g_lazy_parent_only",
@@ -89,8 +90,6 @@ fn lazy_parent_not_registered_when_unused() {
         );
         static MID: quickwit_metrics::LazyGauge =
             quickwit_metrics::lazy_gauge!(parent: BASE, "state" => "open");
-        assert_eq!(BASE.get(), 0.0);
-        assert_eq!(MID.get(), 0.0);
         gauge!(parent: MID, "version" => "v0.1.37").set(1.0);
     });
 

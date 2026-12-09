@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::HistogramFn;
 use quanta::Instant;
 
-use crate::MetricInfo;
+use crate::{MetricDescriptor, MetricInfo};
 
 /// Extended configuration for a histogram metric, adding bucket boundaries
 /// on top of the base [`MetricInfo`].
@@ -70,7 +71,10 @@ pub fn __histogram_get_or_register(
         .entry(hash)
         .or_insert_with(|| {
             let (config, key) = build();
-            Arc::new(HistogramInner::new(hash, config, key, OnceLock::new()))
+            let recorder_histogram = metrics::with_recorder(|recorder| {
+                recorder.register_histogram(&key, config.info.metadata)
+            });
+            Arc::new(HistogramInner::new(hash, config, key, recorder_histogram))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -86,9 +90,8 @@ struct HistogramInner {
     info: &'static HistogramConfig,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided histogram handle, lazily registered on first observation
-    /// so parent-only handles never emit phantom empty series.
-    inner: OnceLock<metrics::Histogram>,
+    /// Recorder-provided histogram handle for the actual recording backend.
+    inner: metrics::Histogram,
     /// Pre-computed cache key used for DashMap lookups, thread-local
     /// comparisons, and the `Hash` / `Eq` impls on `Histogram`.
     hash: u64,
@@ -99,7 +102,7 @@ impl HistogramInner {
         hash: u64,
         info: &'static HistogramConfig,
         key: metrics::Key,
-        inner: OnceLock<metrics::Histogram>,
+        inner: metrics::Histogram,
     ) -> Self {
         Self {
             info,
@@ -157,12 +160,7 @@ impl Histogram {
         key: metrics::Key,
         inner: metrics::Histogram,
     ) -> Self {
-        Self(Arc::new(HistogramInner::new(
-            hash,
-            info,
-            key,
-            OnceLock::from(inner),
-        )))
+        Self(Arc::new(HistogramInner::new(hash, info, key, inner)))
     }
 
     #[doc(hidden)]
@@ -175,24 +173,33 @@ impl Histogram {
         self.0.hash
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_info(&self) -> &'static HistogramConfig {
+        self.0.info
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_hash(&self) -> u64 {
+        self.0.hash
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_key(&self) -> &metrics::Key {
+        &self.0.key
+    }
+
     /// Returns the [`metrics::Key`] (name + labels) this histogram was
     /// registered with.
     pub fn key(&self) -> &metrics::Key {
         &self.0.key
     }
 
-    #[inline]
-    fn recorder_handle(&self) -> &metrics::Histogram {
-        self.0.inner.get_or_init(|| {
-            metrics::with_recorder(|recorder| {
-                recorder.register_histogram(&self.0.key, self.0.info.info.metadata)
-            })
-        })
-    }
-
     /// Records a single observation.
     pub fn observe(&self, value: f64) {
-        self.recorder_handle().record(value);
+        self.0.inner.record(value);
     }
 }
 
@@ -372,9 +379,9 @@ macro_rules! histogram {
             register_fn: $crate::__histogram_get_or_register,
             parent: $parent,
             // Unwrap HistogramConfig -> MetricInfo for the extension.
-            metric_info: $parent.__info().info,
+            metric_info: $parent.__parent_info().info,
             // Seed with parent hash, fold in each (name, value) pair.
-            hash: $crate::__key_hash!($parent.__hash(), $(($label, $value)),+),
+            hash: $crate::__key_hash!($parent.__parent_hash(), $(($label, $value)),+),
             label_count: $crate::__count!($($label)*),
             labels_iter: [$($crate::__metrics::Label::new($label, $value)),+].into_iter()
         )
@@ -389,9 +396,9 @@ macro_rules! histogram {
             metric_type: $crate::Histogram,
             register_fn: $crate::__histogram_get_or_register,
             parent: $parent,
-            metric_info: $parent.__info().info,
+            metric_info: $parent.__parent_info().info,
             hash: $crate::__key_hash(
-                $parent.__hash(),
+                $parent.__parent_hash(),
                 std::iter::empty()$(.chain($labels.iter()))+,
             ),
             label_count: 0usize $(+ $labels.len())+,
@@ -400,43 +407,216 @@ macro_rules! histogram {
     };
 }
 
+enum LazyHistogramInner {
+    Descriptor {
+        descriptor: LazyLock<MetricDescriptor<HistogramConfig>>,
+        metric: OnceLock<Histogram>,
+    },
+    Direct(LazyLock<Histogram>),
+}
+
 /// A lazily-initialized [`Histogram`].
 ///
-/// The histogram is registered with the recorder on first access.
-/// See [`lazy_histogram!`][macro@crate::lazy_histogram] for the recommended way to construct this
-/// type.
-pub type LazyHistogram = LazyLock<Histogram>;
+/// Separates parent metadata (`descriptor`) from recorder registration (`metric`)
+/// so that using a `LazyHistogram` as a `parent:` in `histogram!` or
+/// `lazy_histogram!` does not register an untagged parent series with the
+/// recorder. Dereferencing the `LazyHistogram` (e.g. calling `.observe()`)
+/// registers it with the recorder once.
+pub struct LazyHistogram(LazyHistogramInner);
 
-/// Wraps a [`histogram!`] invocation in a [`LazyHistogram`].
+impl LazyHistogram {
+    /// Creates a [`LazyHistogram`] from an arbitrary initializer function.
+    pub const fn new(init: fn() -> Histogram) -> Self {
+        Self(LazyHistogramInner::Direct(LazyLock::new(init)))
+    }
+
+    #[doc(hidden)]
+    pub const fn __new(init: fn() -> MetricDescriptor<HistogramConfig>) -> Self {
+        Self(LazyHistogramInner::Descriptor {
+            descriptor: LazyLock::new(init),
+            metric: OnceLock::new(),
+        })
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_info(&self) -> &'static HistogramConfig {
+        match &self.0 {
+            LazyHistogramInner::Descriptor { descriptor, .. } => descriptor.info,
+            LazyHistogramInner::Direct(metric) => metric.__parent_info(),
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_hash(&self) -> u64 {
+        match &self.0 {
+            LazyHistogramInner::Descriptor { descriptor, .. } => descriptor.hash,
+            LazyHistogramInner::Direct(metric) => metric.__parent_hash(),
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_key(&self) -> &metrics::Key {
+        match &self.0 {
+            LazyHistogramInner::Descriptor { descriptor, .. } => &descriptor.key,
+            LazyHistogramInner::Direct(metric) => metric.__parent_key(),
+        }
+    }
+}
+
+impl Deref for LazyHistogram {
+    type Target = Histogram;
+
+    #[inline]
+    fn deref(&self) -> &Histogram {
+        match &self.0 {
+            LazyHistogramInner::Descriptor { descriptor, metric } => metric.get_or_init(|| {
+                let desc = &**descriptor;
+                __histogram_get_or_register(desc.hash, || (desc.info, desc.key.clone()))
+            }),
+            LazyHistogramInner::Direct(metric) => metric,
+        }
+    }
+}
+
+/// Declares a lazily-initialized static [`LazyHistogram`].
 ///
-/// Accepts exactly the same arguments as [`histogram!`] and produces a
-/// `LazyHistogram` (i.e. `LazyLock<Histogram>`).
-///
-/// # Example
-///
-/// ```ignore
-/// static REQUEST_DURATION: LazyHistogram = lazy_histogram!(
-///     name: "request_duration_seconds",
-///     description: "Time spent processing HTTP requests",
-///     subsystem: "http",
-///     buckets: vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
-/// );
-///
-/// // Equivalent to:
-/// static REQUEST_DURATION: LazyHistogram = LazyLock::new(|| {
-///     histogram!(
-///         name: "request_duration_seconds",
-///         description: "Time spent processing HTTP requests",
-///         subsystem: "http",
-///         buckets: vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
-///     )
-/// });
-/// ```
+/// Accepts the same arguments as [`histogram!`], but defers recorder
+/// registration until the `LazyHistogram` is dereferenced (e.g. `.observe()`).
+/// Using it as a `parent:` only builds its descriptor and never registers an
+/// unused parent series with the recorder.
 #[macro_export]
 macro_rules! lazy_histogram {
-    ($($arg:tt)*) => {
-        $crate::LazyHistogram::new(|| {
-            $crate::histogram!($($arg)*)
+    (
+        name: $name:literal,
+        description: $description:literal,
+        system: $system:expr,
+        subsystem: $subsystem:expr,
+        separator: $separator:expr,
+        buckets: $buckets:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::LazyHistogram::__new(|| {
+            $crate::__key_info_metadata!(
+                kind: $crate::MetricKind::Histogram,
+                name: $name,
+                description: $description,
+                system: $system,
+                subsystem: $subsystem,
+                separator: $separator
+                $(, $label => $value)*
+            );
+            static HISTOGRAM_CONFIG: $crate::HistogramConfig = $crate::HistogramConfig {
+                info: &INFO,
+                buckets_fn: || $buckets,
+            };
+            $crate::__inventory::submit!(HISTOGRAM_CONFIG);
+            let hash = $crate::__key_hash!(0, ("", KEY_NAME) $(, ($label, $value))*);
+            $crate::MetricDescriptor {
+                info: &HISTOGRAM_CONFIG,
+                key: KEY.clone(),
+                hash,
+            }
+        })
+    };
+
+    (
+        name: $name:literal,
+        description: $description:literal,
+        system: $system:expr,
+        subsystem: $subsystem:expr,
+        buckets: $buckets:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::lazy_histogram!(
+            name: $name,
+            description: $description,
+            system: $system,
+            subsystem: $subsystem,
+            separator: $crate::SEPARATOR,
+            buckets: $buckets
+            $(, $label => $value)*
+        )
+    };
+
+    (
+        name: $name:literal,
+        description: $description:literal,
+        subsystem: $subsystem:expr,
+        separator: $separator:expr,
+        buckets: $buckets:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::lazy_histogram!(
+            name: $name,
+            description: $description,
+            system: $crate::SYSTEM,
+            subsystem: $subsystem,
+            separator: $separator,
+            buckets: $buckets
+            $(, $label => $value)*
+        )
+    };
+
+    (
+        name: $name:literal,
+        description: $description:literal,
+        subsystem: $subsystem:expr,
+        buckets: $buckets:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::lazy_histogram!(
+            name: $name,
+            description: $description,
+            system: $crate::SYSTEM,
+            subsystem: $subsystem,
+            buckets: $buckets
+            $(, $label => $value)*
+        )
+    };
+
+    (
+        parent: $parent:expr,
+        $($label:literal => $value:expr),+ $(,)?
+    ) => {
+        $crate::LazyHistogram::__new(|| {
+            let parent_key = $parent.__parent_key();
+            let mut all_labels =
+                Vec::with_capacity(parent_key.labels().len() + $crate::__count!($($label)*));
+            all_labels.extend(parent_key.labels().cloned());
+            all_labels.extend([$($crate::__metrics::Label::new($label, $value)),+]);
+            let config = $parent.__parent_info();
+            let hash = $crate::__key_hash!($parent.__parent_hash(), $(($label, $value)),+);
+            $crate::MetricDescriptor {
+                info: config,
+                key: $crate::__metrics::Key::from_parts(config.info.key_name, all_labels),
+                hash,
+            }
+        })
+    };
+
+    (
+        parent: $parent:expr,
+        labels: [$($labels:expr),+ $(,)?] $(,)?
+    ) => {
+        $crate::LazyHistogram::__new(|| {
+            let parent_key = $parent.__parent_key();
+            let extra_len = 0usize $(+ $labels.len())+;
+            let mut all_labels = Vec::with_capacity(parent_key.labels().len() + extra_len);
+            all_labels.extend(parent_key.labels().cloned());
+            all_labels.extend(std::iter::empty()$(.chain($labels.__to_labels()))+);
+            let config = $parent.__parent_info();
+            let hash = $crate::__key_hash(
+                $parent.__parent_hash(),
+                std::iter::empty()$(.chain($labels.iter()))+,
+            );
+            $crate::MetricDescriptor {
+                info: config,
+                key: $crate::__metrics::Key::from_parts(config.info.key_name, all_labels),
+                hash,
+            }
         })
     };
 }

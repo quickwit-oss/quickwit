@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::CounterFn;
 
-use crate::MetricInfo;
+use crate::{MetricDescriptor, MetricInfo};
 
 /// Global deduplication map: cache-key hash → shared counter handle.
 ///
@@ -55,7 +56,9 @@ pub fn __counter_get_or_register(
         .entry(hash)
         .or_insert_with(|| {
             let (info, key) = build();
-            Arc::new(CounterInner::new(hash, info, key, OnceLock::new()))
+            let recorder_counter =
+                metrics::with_recorder(|recorder| recorder.register_counter(&key, info.metadata));
+            Arc::new(CounterInner::new(hash, info, key, recorder_counter))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -71,9 +74,8 @@ struct CounterInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided counter handle, lazily registered on first mutation
-    /// so parent-only handles never emit phantom zero series.
-    inner: OnceLock<metrics::Counter>,
+    /// Recorder-provided counter handle for the actual recording backend.
+    inner: metrics::Counter,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicU64,
@@ -87,7 +89,7 @@ impl CounterInner {
         hash: u64,
         info: &'static MetricInfo,
         key: metrics::Key,
-        inner: OnceLock<metrics::Counter>,
+        inner: metrics::Counter,
     ) -> Self {
         Self {
             info,
@@ -148,12 +150,7 @@ impl Counter {
         key: metrics::Key,
         inner: metrics::Counter,
     ) -> Self {
-        Self(Arc::new(CounterInner::new(
-            hash,
-            info,
-            key,
-            OnceLock::from(inner),
-        )))
+        Self(Arc::new(CounterInner::new(hash, info, key, inner)))
     }
 
     #[doc(hidden)]
@@ -166,25 +163,34 @@ impl Counter {
         self.0.hash
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_info(&self) -> &'static MetricInfo {
+        self.0.info
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_hash(&self) -> u64 {
+        self.0.hash
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_key(&self) -> &metrics::Key {
+        &self.0.key
+    }
+
     /// Returns the [`metrics::Key`] (name + labels) this counter was
     /// registered with.
     pub fn key(&self) -> &metrics::Key {
         &self.0.key
     }
 
-    #[inline]
-    fn recorder_handle(&self) -> &metrics::Counter {
-        self.0.inner.get_or_init(|| {
-            metrics::with_recorder(|recorder| {
-                recorder.register_counter(&self.0.key, self.0.info.metadata)
-            })
-        })
-    }
-
     /// Adds `value` to the counter and its shadow atomic.
     pub fn inc_by(&self, value: u64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.recorder_handle().increment(value);
+        self.0.inner.increment(value);
     }
 
     /// Increments the counter by 1 and its shadow atomic.
@@ -199,7 +205,7 @@ impl Counter {
     /// the current one, preserving counter monotonicity.
     pub fn absolute(&self, value: u64) {
         self.0.shadow.fetch_max(value, Ordering::Relaxed);
-        self.recorder_handle().absolute(value);
+        self.0.inner.absolute(value);
     }
 
     /// Returns the current counter value from the shadow atomic.
@@ -222,12 +228,7 @@ impl Counter {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local counters never enter the DashMap.
-        let inner = CounterInner::new(
-            0,
-            &INFO,
-            KEY.clone(),
-            OnceLock::from(metrics::Counter::noop()),
-        );
+        let inner = CounterInner::new(0, &INFO, KEY.clone(), metrics::Counter::noop());
         Counter(Arc::new(inner))
     }
 }
@@ -363,9 +364,9 @@ macro_rules! counter {
             metric_type: $crate::Counter,
             register_fn: $crate::__counter_get_or_register,
             parent: $parent,
-            metric_info: $parent.__info(),
+            metric_info: $parent.__parent_info(),
             // Seed with parent hash, fold in each (name, value) pair.
-            hash: $crate::__key_hash!($parent.__hash(), $(($label, $value)),+),
+            hash: $crate::__key_hash!($parent.__parent_hash(), $(($label, $value)),+),
             label_count: $crate::__count!($($label)*),
             labels_iter: [$($crate::__metrics::Label::new($label, $value)),+].into_iter()
         )
@@ -380,9 +381,9 @@ macro_rules! counter {
             metric_type: $crate::Counter,
             register_fn: $crate::__counter_get_or_register,
             parent: $parent,
-            metric_info: $parent.__info(),
+            metric_info: $parent.__parent_info(),
             hash: $crate::__key_hash(
-                $parent.__hash(),
+                $parent.__parent_hash(),
                 std::iter::empty()$(.chain($labels.iter()))+,
             ),
             label_count: 0usize $(+ $labels.len())+,
@@ -391,40 +392,203 @@ macro_rules! counter {
     };
 }
 
+enum LazyCounterInner {
+    Descriptor {
+        descriptor: LazyLock<MetricDescriptor<MetricInfo>>,
+        metric: OnceLock<Counter>,
+    },
+    Direct(LazyLock<Counter>),
+}
+
 /// A lazily-initialized [`Counter`].
 ///
-/// The counter is registered with the recorder on first access.
-/// See [`lazy_counter!`][macro@crate::lazy_counter] for the recommended way to construct this type.
-pub type LazyCounter = LazyLock<Counter>;
+/// Separates parent metadata (`descriptor`) from recorder registration (`metric`)
+/// so that using a `LazyCounter` as a `parent:` in `counter!` or `lazy_counter!`
+/// does not register an untagged parent series with the recorder. Dereferencing
+/// the `LazyCounter` (e.g. calling `.inc()`) registers it with the recorder once.
+pub struct LazyCounter(LazyCounterInner);
 
-/// Wraps a [`counter!`] invocation in a [`LazyCounter`].
+impl LazyCounter {
+    /// Creates a [`LazyCounter`] from an arbitrary initializer function.
+    pub const fn new(init: fn() -> Counter) -> Self {
+        Self(LazyCounterInner::Direct(LazyLock::new(init)))
+    }
+
+    #[doc(hidden)]
+    pub const fn __new(init: fn() -> MetricDescriptor<MetricInfo>) -> Self {
+        Self(LazyCounterInner::Descriptor {
+            descriptor: LazyLock::new(init),
+            metric: OnceLock::new(),
+        })
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_info(&self) -> &'static MetricInfo {
+        match &self.0 {
+            LazyCounterInner::Descriptor { descriptor, .. } => descriptor.info,
+            LazyCounterInner::Direct(metric) => metric.__parent_info(),
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_hash(&self) -> u64 {
+        match &self.0 {
+            LazyCounterInner::Descriptor { descriptor, .. } => descriptor.hash,
+            LazyCounterInner::Direct(metric) => metric.__parent_hash(),
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __parent_key(&self) -> &metrics::Key {
+        match &self.0 {
+            LazyCounterInner::Descriptor { descriptor, .. } => &descriptor.key,
+            LazyCounterInner::Direct(metric) => metric.__parent_key(),
+        }
+    }
+}
+
+impl Deref for LazyCounter {
+    type Target = Counter;
+
+    #[inline]
+    fn deref(&self) -> &Counter {
+        match &self.0 {
+            LazyCounterInner::Descriptor { descriptor, metric } => metric.get_or_init(|| {
+                let desc = &**descriptor;
+                __counter_get_or_register(desc.hash, || (desc.info, desc.key.clone()))
+            }),
+            LazyCounterInner::Direct(metric) => metric,
+        }
+    }
+}
+
+/// Declares a lazily-initialized static [`LazyCounter`].
 ///
-/// Accepts exactly the same arguments as [`counter!`] and produces a
-/// `LazyCounter` (i.e. `LazyLock<Counter>`).
-///
-/// # Example
-///
-/// ```ignore
-/// static REQUESTS: LazyCounter = lazy_counter!(
-///     name: "requests_total",
-///     description: "Total HTTP requests",
-///     subsystem: "http",
-/// );
-///
-/// // Equivalent to:
-/// static REQUESTS: LazyCounter = LazyLock::new(|| {
-///     counter!(
-///         name: "requests_total",
-///         description: "Total HTTP requests",
-///         subsystem: "http",
-///     )
-/// });
-/// ```
+/// Accepts the same arguments as [`counter!`], but defers recorder registration
+/// until the `LazyCounter` is dereferenced (e.g. `.inc()`). Using it as a
+/// `parent:` only builds its descriptor and never registers an unused parent
+/// series with the recorder.
 #[macro_export]
 macro_rules! lazy_counter {
-    ($($arg:tt)*) => {
-        $crate::LazyCounter::new(|| {
-            $crate::counter!($($arg)*)
+    (
+        name: $name:literal,
+        description: $description:literal,
+        system: $system:expr,
+        subsystem: $subsystem:expr,
+        separator: $separator:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::LazyCounter::__new(|| {
+            $crate::__key_info_metadata!(
+                kind: $crate::MetricKind::Counter,
+                name: $name,
+                description: $description,
+                system: $system,
+                subsystem: $subsystem,
+                separator: $separator
+                $(, $label => $value)*
+            );
+            let hash = $crate::__key_hash!(0, ("", KEY_NAME) $(, ($label, $value))*);
+            $crate::MetricDescriptor {
+                info: &INFO,
+                key: KEY.clone(),
+                hash,
+            }
+        })
+    };
+
+    (
+        name: $name:literal,
+        description: $description:literal,
+        system: $system:expr,
+        subsystem: $subsystem:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::lazy_counter!(
+            name: $name,
+            description: $description,
+            system: $system,
+            subsystem: $subsystem,
+            separator: $crate::SEPARATOR
+            $(, $label => $value)*
+        )
+    };
+
+    (
+        name: $name:literal,
+        description: $description:literal,
+        subsystem: $subsystem:expr,
+        separator: $separator:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::lazy_counter!(
+            name: $name,
+            description: $description,
+            system: $crate::SYSTEM,
+            subsystem: $subsystem,
+            separator: $separator
+            $(, $label => $value)*
+        )
+    };
+
+    (
+        name: $name:literal,
+        description: $description:literal,
+        subsystem: $subsystem:expr
+        $(, $label:literal => $value:literal)* $(,)?
+    ) => {
+        $crate::lazy_counter!(
+            name: $name,
+            description: $description,
+            system: $crate::SYSTEM,
+            subsystem: $subsystem
+            $(, $label => $value)*
+        )
+    };
+
+    (
+        parent: $parent:expr,
+        $($label:literal => $value:expr),+ $(,)?
+    ) => {
+        $crate::LazyCounter::__new(|| {
+            let parent_key = $parent.__parent_key();
+            let mut all_labels =
+                Vec::with_capacity(parent_key.labels().len() + $crate::__count!($($label)*));
+            all_labels.extend(parent_key.labels().cloned());
+            all_labels.extend([$($crate::__metrics::Label::new($label, $value)),+]);
+            let info = $parent.__parent_info();
+            let hash = $crate::__key_hash!($parent.__parent_hash(), $(($label, $value)),+);
+            $crate::MetricDescriptor {
+                info,
+                key: $crate::__metrics::Key::from_parts(info.key_name, all_labels),
+                hash,
+            }
+        })
+    };
+
+    (
+        parent: $parent:expr,
+        labels: [$($labels:expr),+ $(,)?] $(,)?
+    ) => {
+        $crate::LazyCounter::__new(|| {
+            let parent_key = $parent.__parent_key();
+            let extra_len = 0usize $(+ $labels.len())+;
+            let mut all_labels = Vec::with_capacity(parent_key.labels().len() + extra_len);
+            all_labels.extend(parent_key.labels().cloned());
+            all_labels.extend(std::iter::empty()$(.chain($labels.__to_labels()))+);
+            let info = $parent.__parent_info();
+            let hash = $crate::__key_hash(
+                $parent.__parent_hash(),
+                std::iter::empty()$(.chain($labels.iter()))+,
+            );
+            $crate::MetricDescriptor {
+                info,
+                key: $crate::__metrics::Key::from_parts(info.key_name, all_labels),
+                hash,
+            }
         })
     };
 }

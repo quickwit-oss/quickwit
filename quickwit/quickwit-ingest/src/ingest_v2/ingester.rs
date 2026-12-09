@@ -57,10 +57,7 @@ use super::state::{IngesterState, InnerIngesterState, WeakIngesterState};
 use crate::estimate_size;
 use crate::ingest_v2::doc_mapper::get_or_try_build_doc_mapper;
 use crate::ingest_v2::metrics::{
-    DECOMMISSION_FAILED, DECOMMISSION_SUCCEEDED, PERSIST_SUBREQUESTS_FAILURE_NO_SHARDS_AVAILABLE,
-    PERSIST_SUBREQUESTS_FAILURE_NODE_UNAVAILABLE, PERSIST_SUBREQUESTS_FAILURE_TIMEOUT,
-    PERSIST_SUBREQUESTS_FAILURE_UNSPECIFIED, PERSIST_SUBREQUESTS_FAILURE_WAL_FULL,
-    PERSIST_SUBREQUESTS_SUCCESS, report_wal_limits, report_wal_usage,
+    DECOMMISSION_FAILED, DECOMMISSION_SUCCEEDED, report_wal_limits, report_wal_usage,
 };
 use crate::metrics::{DOCS_BYTES_TOTAL, DOCS_TOTAL, VALIDITY};
 use crate::mrecordlog_async::MultiRecordLogAsync;
@@ -867,9 +864,7 @@ impl IngesterService for Ingester {
             .sum::<usize>();
         let _gauge_guard = GaugeGuard::new(&IN_FLIGHT_INGESTER_PERSIST, request_size_bytes as f64);
 
-        let persist_response = self.persist_inner(persist_request).await?;
-        report_persist_response(&persist_response);
-        Ok(persist_response)
+        self.persist_inner(persist_request).await
     }
 
     async fn open_fetch_stream(
@@ -1089,23 +1084,6 @@ struct PendingPersistSubrequest {
     shard_id: Option<ShardId>,
     doc_batch: DocBatchV2,
     parse_failures: Vec<ParseFailure>,
-}
-
-fn report_persist_response(persist_response: &PersistResponse) {
-    PERSIST_SUBREQUESTS_SUCCESS.inc_by(persist_response.successes.len() as u64);
-
-    for persist_failure in &persist_response.failures {
-        let counter = match persist_failure.reason() {
-            PersistFailureReason::Unspecified => &PERSIST_SUBREQUESTS_FAILURE_UNSPECIFIED,
-            PersistFailureReason::WalFull => &PERSIST_SUBREQUESTS_FAILURE_WAL_FULL,
-            PersistFailureReason::Timeout => &PERSIST_SUBREQUESTS_FAILURE_TIMEOUT,
-            PersistFailureReason::NoShardsAvailable => {
-                &PERSIST_SUBREQUESTS_FAILURE_NO_SHARDS_AVAILABLE
-            }
-            PersistFailureReason::NodeUnavailable => &PERSIST_SUBREQUESTS_FAILURE_NODE_UNAVAILABLE,
-        };
-        counter.inc();
-    }
 }
 
 #[cfg(test)]

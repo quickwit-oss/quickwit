@@ -25,6 +25,8 @@
 //!   site and lets a single [`Labels<N>`] be shared across counter, gauge, and histogram
 //!   extensions.
 
+use std::sync::Arc;
+
 use metrics::SharedString;
 
 use crate::__key_hash;
@@ -207,5 +209,56 @@ impl<const N: usize> Labels<N> {
     /// Returns `true` if there are no labels.
     pub const fn is_empty(&self) -> bool {
         N == 0
+    }
+}
+
+/// Heap-allocated, cheaply cloneable bundle of label name/value pairs with
+/// dynamic length.
+///
+/// Works in the `labels: [...]` arm of `counter!`, `gauge!`, and `histogram!`
+/// alongside fixed-size [`Labels<N>`]. Useful when a struct needs to store a
+/// shared base label set whose length is not fixed at compile time (e.g.
+/// `GrpcMetricsLayer`) without pre-registering an intermediate parent metric.
+#[derive(Clone, Debug)]
+pub struct SharedLabels(Arc<[(&'static str, SharedString)]>);
+
+impl SharedLabels {
+    /// Creates a [`SharedLabels`] from a single [`Labels<N>`].
+    pub fn from_labels<const N: usize>(labels: Labels<N>) -> Self {
+        let pairs: Vec<(&'static str, SharedString)> =
+            labels.names.into_iter().zip(labels.values).collect();
+        Self(Arc::from(pairs))
+    }
+
+    /// Concatenates two [`Labels`] bundles into a single [`SharedLabels`].
+    pub fn concat<const N: usize, const M: usize>(first: Labels<N>, second: Labels<M>) -> Self {
+        let mut pairs = Vec::with_capacity(N + M);
+        pairs.extend(first.names.into_iter().zip(first.values));
+        pairs.extend(second.names.into_iter().zip(second.values));
+        Self(Arc::from(pairs))
+    }
+
+    /// Builds `metrics::Label`s by cloning the stored names and values.
+    /// Only called on the cold path (global DashMap miss).
+    #[doc(hidden)]
+    pub fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
+        self.0
+            .iter()
+            .map(|(n, v)| metrics::Label::new(*n, v.clone()))
+    }
+
+    /// Returns an iterator of `(&str, &str)` name-value pairs.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, v)| (*n, v.as_ref()))
+    }
+
+    /// Number of labels.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if there are no labels.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }

@@ -294,7 +294,7 @@ pub use gauge::__gauge_get_or_register;
 #[doc(hidden)]
 pub use histogram::__histogram_get_or_register;
 #[doc(hidden)]
-pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep};
+pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep, MetricDescriptor};
 
 // Re-exports of `metrics` and `inventory` used inside macro expansions.
 #[doc(hidden)]
@@ -310,7 +310,7 @@ pub mod __inventory {
 pub use counter::{Counter, LazyCounter};
 pub use gauge::{Gauge, GaugeGuard, LazyGauge};
 pub use histogram::{Histogram, HistogramConfig, HistogramTimer, LazyHistogram};
-pub use labels::{LabelNames, Labels};
+pub use labels::{LabelNames, Labels, SharedLabels};
 use metrics::Label;
 // ─── metrics-rs re-exports ───
 pub use metrics::{CounterFn, GaugeFn, HistogramFn};
