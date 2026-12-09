@@ -38,7 +38,7 @@ use tantivy::{DocSet, Term};
 use self::leaf::single_doc_mapping_leaf_search;
 use super::*;
 use crate::find_trace_ids_collector::Span;
-use crate::list_terms::leaf_list_terms;
+use crate::list_terms::{MAX_LIST_TERMS_HITS, leaf_list_terms};
 use crate::service::SearcherContext;
 use crate::single_node_search;
 
@@ -2212,6 +2212,47 @@ async fn test_single_node_list_terms() -> anyhow::Result<()> {
         .unwrap();
         let terms = collect_str_terms(search_response);
         assert_eq!(terms, &["beagle"]);
+    }
+    {
+        let request = ListTermsRequest {
+            index_id_patterns: vec![test_sandbox.index_uid().index_id.to_string()],
+            field: "title".to_string(),
+            start_key: None,
+            end_key: None,
+            start_timestamp: None,
+            end_timestamp: None,
+            max_hits: None,
+        };
+        let search_response = leaf_list_terms(
+            searcher_context.clone(),
+            &request,
+            test_sandbox.storage(),
+            &splits_offsets,
+        )
+        .await
+        .unwrap();
+        let terms = collect_str_terms(search_response);
+        assert_eq!(terms, &["beagle", "snoopy"]);
+    }
+    {
+        let request = ListTermsRequest {
+            index_id_patterns: vec![test_sandbox.index_uid().index_id.to_string()],
+            field: "title".to_string(),
+            start_key: None,
+            end_key: None,
+            start_timestamp: None,
+            end_timestamp: None,
+            max_hits: Some(MAX_LIST_TERMS_HITS + 1),
+        };
+        let err = leaf_list_terms(
+            searcher_context.clone(),
+            &request,
+            test_sandbox.storage(),
+            &splits_offsets,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SearchError::InvalidArgument(_)));
     }
     test_sandbox.assert_quit().await;
     Ok(())

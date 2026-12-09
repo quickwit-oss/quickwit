@@ -42,6 +42,19 @@ use crate::search_job_placer::group_jobs_by_index_id;
 use crate::search_permit_provider::{SearchPermit, compute_initial_memory_allocation};
 use crate::{ClusterClient, SearchError, SearchJob, SearcherContext, resolve_index_patterns};
 
+pub const MAX_LIST_TERMS_HITS: u64 = 10_000;
+const MAX_INITIAL_TERMS_CAPACITY: usize = 1_024;
+
+fn resolve_max_hits(max_hits: Option<u64>) -> crate::Result<u64> {
+    let max_hits = max_hits.unwrap_or(MAX_LIST_TERMS_HITS);
+    if max_hits > MAX_LIST_TERMS_HITS {
+        return Err(SearchError::InvalidArgument(format!(
+            "max value for max_hits is {MAX_LIST_TERMS_HITS}, but got {max_hits}"
+        )));
+    }
+    Ok(max_hits)
+}
+
 /// Performs a distributed list terms.
 /// 1. Sends leaf requests over gRPC to multiple leaf nodes.
 /// 2. Merges the search results.
@@ -54,6 +67,7 @@ pub async fn root_list_terms(
     cluster_client: &ClusterClient,
 ) -> crate::Result<ListTermsResponse> {
     let start_instant = tokio::time::Instant::now();
+    let max_hits = resolve_max_hits(list_terms_request.max_hits)?;
     let indexes_metadata =
         resolve_index_patterns(&list_terms_request.index_id_patterns, metastore).await?;
     // The request contains a wildcard, but couldn't find any index.
@@ -163,11 +177,7 @@ pub async fn root_list_terms(
         .map(|leaf_search_response| leaf_search_response.terms)
         .kmerge()
         .dedup();
-    let leaf_list_terms_response: Vec<Vec<u8>> = if let Some(limit) = list_terms_request.max_hits {
-        merged_iter.take(limit as usize).collect()
-    } else {
-        merged_iter.collect()
-    };
+    let leaf_list_terms_response: Vec<Vec<u8>> = merged_iter.take(max_hits as usize).collect();
 
     debug!(
         leaf_list_terms_response_count = leaf_list_terms_response.len(),
@@ -217,6 +227,7 @@ pub fn jobs_to_leaf_requests(
 async fn leaf_list_terms_single_split(
     searcher_context: &SearcherContext,
     search_request: &ListTermsRequest,
+    max_hits: u64,
     storage: Arc<dyn Storage>,
     split: SplitIdAndFooterOffsets,
     search_permit: &SearchPermit,
@@ -276,7 +287,7 @@ async fn leaf_list_terms_single_split(
                     .map(Bound::Excluded)
                     .unwrap_or(Bound::Unbounded),
             ),
-            search_request.max_hits,
+            Some(max_hits),
         )
         .read_bytes_async()
         .await
@@ -286,10 +297,7 @@ async fn leaf_list_terms_single_split(
             SearchError::from(io_error).with_context("failed to load sstable range")
         })?;
 
-        let mut range = dict.range();
-        if let Some(limit) = search_request.max_hits {
-            range = range.limit(limit);
-        }
+        let mut range = dict.range().limit(max_hits);
         if let Some(start_term) = &start_term {
             range = range.ge(start_term.serialized_value_bytes())
         }
@@ -300,7 +308,7 @@ async fn leaf_list_terms_single_split(
             SearchError::from(io_error).with_context("failed to create stream over sstable")
         })?;
         let mut segment_result: Vec<Vec<u8>> =
-            Vec::with_capacity(search_request.max_hits.unwrap_or(0) as usize);
+            Vec::with_capacity((max_hits as usize).min(MAX_INITIAL_TERMS_CAPACITY));
         while stream.advance() {
             segment_result.push(term_to_data(field, field_type, stream.key()));
         }
@@ -308,11 +316,7 @@ async fn leaf_list_terms_single_split(
     }
 
     let merged_iter = segment_results.into_iter().kmerge().dedup();
-    let merged_results: Vec<Vec<u8>> = if let Some(limit) = search_request.max_hits {
-        merged_iter.take(limit as usize).collect()
-    } else {
-        merged_iter.collect()
-    };
+    let merged_results: Vec<Vec<u8>> = merged_iter.take(max_hits as usize).collect();
 
     Ok(LeafListTermsResponse {
         num_hits: merged_results.len() as u64,
@@ -346,6 +350,7 @@ pub async fn leaf_list_terms(
     splits: &[SplitIdAndFooterOffsets],
 ) -> Result<LeafListTermsResponse, SearchError> {
     info!(split_offsets = ?PrettySample::new(splits, 5));
+    let max_hits = resolve_max_hits(request.max_hits)?;
     let split_metadatas = splits
         .iter()
         .map(|split| {
@@ -396,6 +401,7 @@ pub async fn leaf_list_terms(
                 let leaf_search_single_split_res = leaf_list_terms_single_split(
                     &searcher_context_clone,
                     request,
+                    max_hits,
                     index_storage_clone,
                     split.clone(),
                     &leaf_split_search_permit,
@@ -434,11 +440,7 @@ pub async fn leaf_list_terms(
         .map(|leaf_search_response| leaf_search_response.terms)
         .kmerge()
         .dedup();
-    let terms: Vec<Vec<u8>> = if let Some(limit) = request.max_hits {
-        merged_iter.take(limit as usize).collect()
-    } else {
-        merged_iter.collect()
-    };
+    let terms: Vec<Vec<u8>> = merged_iter.take(max_hits as usize).collect();
 
     let merged_search_response = LeafListTermsResponse {
         num_hits: terms.len() as u64,
@@ -448,4 +450,27 @@ pub async fn leaf_list_terms(
     };
 
     Ok(merged_search_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_max_hits() {
+        assert_eq!(resolve_max_hits(None).unwrap(), MAX_LIST_TERMS_HITS);
+        assert_eq!(resolve_max_hits(Some(0)).unwrap(), 0);
+        assert_eq!(
+            resolve_max_hits(Some(MAX_LIST_TERMS_HITS)).unwrap(),
+            MAX_LIST_TERMS_HITS
+        );
+        assert!(matches!(
+            resolve_max_hits(Some(MAX_LIST_TERMS_HITS + 1)),
+            Err(SearchError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            resolve_max_hits(Some(u64::MAX)),
+            Err(SearchError::InvalidArgument(_))
+        ));
+    }
 }
