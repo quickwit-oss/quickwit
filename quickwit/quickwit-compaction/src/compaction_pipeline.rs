@@ -216,10 +216,17 @@ impl CompactionPipeline {
             }
         }
 
-        if !failure_actor_names.is_empty() {
+        if !failure_actor_names.is_empty() || self.kill_switch.is_dead() {
             self.kill_switch.kill();
             self.record_pipeline_duration();
-            let error_msg = format!("failed actors: {:?}", failure_actor_names);
+            let error_msg = match (failure_actor_names.is_empty(), self.kill_switch.fault()) {
+                (false, Some(fault)) => {
+                    format!("failed actors: {failure_actor_names:?}: {fault:#}")
+                }
+                (false, None) => format!("failed actors: {failure_actor_names:?}"),
+                (true, Some(fault)) => format!("pipeline killed: {fault:#}"),
+                (true, None) => "pipeline killed".to_string(),
+            };
             error!(task_id=%self.task_id, "{error_msg}");
             self.status = PipelineStatus::Failed { error: error_msg };
             self.record_terminal_metrics(false);
@@ -500,6 +507,30 @@ pub(crate) mod tests {
         .await
         .expect("pipeline should transition to Failed promptly");
         assert!(pipeline.kill_switch.is_dead());
+        universe.assert_quit().await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_pipeline_includes_kill_switch_fault() {
+        let universe = Universe::new();
+        let mut pipeline = test_pipeline("task-fault", &["split-1"]);
+        pipeline.spawn_pipeline(universe.spawn_ctx()).unwrap();
+
+        pipeline
+            .kill_switch
+            .kill_with_fault(anyhow::anyhow!("download failed: 404"));
+        tokio::task::yield_now().await;
+
+        let update = pipeline.pipeline_status_update();
+        match update.status {
+            PipelineStatus::Failed { error } => {
+                assert!(
+                    error.contains("download failed: 404"),
+                    "expected kill switch fault in error, got: {error}"
+                );
+            }
+            other => panic!("expected Failed status, got {other:?}"),
+        }
         universe.assert_quit().await;
     }
 }
