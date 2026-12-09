@@ -64,9 +64,7 @@ fn test_complete_inventory_and_buckets() {
     assert_eq!(buckets.len(), counts[2]);
 }
 
-// Static parent handles are shared between tests, so a parent may belong to another test's
-// recorder. Check that parents observed here have no observations. Callers check the returned
-// metrics for each cache.
+// Unused parent handles are never registered; every observed series must belong to one of `caches`.
 fn cache_metrics(
     snapshotter: &Snapshotter,
     caches: &[&str],
@@ -106,6 +104,19 @@ fn cache_metrics(
         cache_metrics.insert(key.clone(), value);
     }
     cache_metrics
+}
+
+fn registered_cache_keys(cache_name: &str) -> Vec<::metrics::Key> {
+    REGISTERED_KEYS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| {
+            key.labels()
+                .any(|label| label.key() == "cache" && label.value() == cache_name)
+        })
+        .cloned()
+        .collect()
 }
 
 #[test]
@@ -353,8 +364,8 @@ fn test_native_memory_registration_and_values_without_runtime() {
         cache.put("key", crate::OwnedBytes::new(&b"value"[..]));
         assert_eq!(cache.get("key").await.unwrap().as_slice(), b"value");
     });
-    let values = cache_metrics(&snapshotter, &[cache_name]);
-    let names: HashSet<_> = values.keys().map(|key| key.name()).collect();
+    let registered = registered_cache_keys(cache_name);
+    let names: HashSet<_> = registered.iter().map(|key| key.name()).collect();
     let expected: HashSet<_> = DECLARATIONS
         .iter()
         .filter(|declaration| {
@@ -369,6 +380,7 @@ fn test_native_memory_registration_and_values_without_runtime() {
         .map(|declaration| declaration.quickwit_name)
         .collect();
     assert_eq!(names, expected);
+    let values = cache_metrics(&snapshotter, &[cache_name]);
     let hit = ::metrics::Key::from_parts(
         "quickwit_feuer_lookup_total",
         vec![
@@ -385,8 +397,8 @@ fn test_native_memory_registration_and_values_without_runtime() {
         values[&capacity],
         DebugValue::Gauge(((1 << 20) as f64).into())
     );
-    let statuses: HashSet<_> = values
-        .keys()
+    let statuses: HashSet<_> = registered
+        .iter()
         .filter(|key| key.name() == "quickwit_feuer_io_buffer_pool_bytes")
         .map(|key| {
             assert!(
@@ -420,8 +432,10 @@ async fn test_native_disk_registration_matches_complete_inventory() {
             1024 * 1024,
         )
         .unwrap();
-    let values = cache_metrics(&snapshotter, &[cache_name]);
-    let names: HashSet<_> = values.keys().map(|key| key.name()).collect();
+    // Ensure no untagged parent metrics were emitted on startup.
+    let _ = cache_metrics(&snapshotter, &[cache_name]);
+    let registered = registered_cache_keys(cache_name);
+    let names: HashSet<_> = registered.iter().map(|key| key.name()).collect();
     assert_eq!(
         names,
         DECLARATIONS

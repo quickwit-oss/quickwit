@@ -13,15 +13,14 @@
 // limitations under the License.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use futures::{Future, ready};
 use pin_project::{pin_project, pinned_drop};
 use quickwit_metrics::{
-    Labels, LazyCounter, LazyGauge, LazyHistogram, counter, gauge, histogram, labels, lazy_counter,
-    lazy_gauge, lazy_histogram,
+    Counter, Gauge, Histogram, Labels, LazyCounter, LazyGauge, LazyHistogram, counter, gauge,
+    histogram, labels, lazy_counter, lazy_gauge, lazy_histogram,
 };
 use tower::retry::Policy;
 use tower::{Layer, Service};
@@ -93,7 +92,9 @@ static GRPC_REQUEST_DURATION_SECONDS: LazyHistogram = lazy_histogram!(
 #[derive(Clone)]
 pub struct GrpcMetrics<S> {
     inner: S,
-    base_labels: Arc<[metrics::Label]>,
+    requests_total: Counter,
+    requests_in_flight: Gauge,
+    request_duration_seconds: Histogram,
 }
 
 impl<S, R> Service<R> for GrpcMetrics<S>
@@ -116,8 +117,8 @@ where
         let inner = self.inner.call(request);
 
         gauge!(
-            parent: GRPC_REQUESTS_IN_FLIGHT,
-            labels: [self.base_labels, labels!("rpc" => rpc_name)],
+            parent: self.requests_in_flight,
+            "rpc" => rpc_name,
         )
         .inc();
 
@@ -127,14 +128,18 @@ where
             rpc_name,
             status: "cancelled",
             code: "cancelled",
-            base_labels: self.base_labels.clone(),
+            requests_total: self.requests_total.clone(),
+            requests_in_flight: self.requests_in_flight.clone(),
+            request_duration_seconds: self.request_duration_seconds.clone(),
         }
     }
 }
 
 #[derive(Clone)]
 pub struct GrpcMetricsLayer {
-    base_labels: Arc<[metrics::Label]>,
+    requests_total: Counter,
+    requests_in_flight: Gauge,
+    request_duration_seconds: Histogram,
 }
 
 /// Retry policy that records each failed attempt which will be retried.
@@ -170,8 +175,11 @@ where
 
 impl GrpcMetricsLayer {
     pub fn new(subsystem: &'static str, kind: &'static str) -> Self {
+        let labels = Self::default_labels(subsystem, kind);
         Self {
-            base_labels: Self::default_labels(subsystem, kind).into_iter().collect(),
+            requests_total: counter!(parent: GRPC_REQUESTS_TOTAL, labels: [labels]),
+            requests_in_flight: gauge!(parent: GRPC_REQUESTS_IN_FLIGHT, labels: [labels]),
+            request_duration_seconds: histogram!(parent: GRPC_REQUEST_DURATION_SECONDS, labels: [labels]),
         }
     }
 
@@ -180,11 +188,11 @@ impl GrpcMetricsLayer {
         kind: &'static str,
         extra_labels: Labels<N>,
     ) -> Self {
+        let labels = Self::default_labels(subsystem, kind);
         Self {
-            base_labels: Self::default_labels(subsystem, kind)
-                .into_iter()
-                .chain(extra_labels)
-                .collect(),
+            requests_total: counter!(parent: GRPC_REQUESTS_TOTAL, labels: [labels, extra_labels]),
+            requests_in_flight: gauge!(parent: GRPC_REQUESTS_IN_FLIGHT, labels: [labels, extra_labels]),
+            request_duration_seconds: histogram!(parent: GRPC_REQUEST_DURATION_SECONDS, labels: [labels, extra_labels]),
         }
     }
 
@@ -198,15 +206,12 @@ impl GrpcMetricsLayer {
 
     fn record_request(&self, rpc_name: &'static str, status: &'static str, code: tonic::Code) {
         counter!(
-            parent: GRPC_REQUESTS_TOTAL,
-            labels: [
-                self.base_labels,
-                labels!(
-                    "rpc" => rpc_name,
-                    "status" => status,
-                    "code" => grpc_code_label(code),
-                ),
-            ],
+            parent: self.requests_total,
+            labels: [labels!(
+                "rpc" => rpc_name,
+                "status" => status,
+                "code" => grpc_code_label(code),
+            )],
         )
         .inc();
     }
@@ -225,7 +230,9 @@ impl<S> Layer<S> for GrpcMetricsLayer {
     fn layer(&self, inner: S) -> Self::Service {
         GrpcMetrics {
             inner,
-            base_labels: self.base_labels.clone(),
+            requests_total: self.requests_total.clone(),
+            requests_in_flight: self.requests_in_flight.clone(),
+            request_duration_seconds: self.request_duration_seconds.clone(),
         }
     }
 }
@@ -240,7 +247,9 @@ pub struct ResponseFuture<F> {
     // Should have been called `result` or `outcome` but here we are.
     status: &'static str,
     code: &'static str,
-    base_labels: Arc<[metrics::Label]>,
+    requests_total: Counter,
+    requests_in_flight: Gauge,
+    request_duration_seconds: Histogram,
 }
 
 #[pinned_drop]
@@ -250,21 +259,10 @@ impl<F> PinnedDrop for ResponseFuture<F> {
         let rpc_label = labels!("rpc" => self.rpc_name);
         let status_label = labels!("status" => self.status);
         let code_label = labels!("code" => self.code);
-        counter!(
-            parent: GRPC_REQUESTS_TOTAL,
-            labels: [self.base_labels, rpc_label, status_label, code_label],
-        )
-        .inc();
-        histogram!(
-            parent: GRPC_REQUEST_DURATION_SECONDS,
-            labels: [self.base_labels, rpc_label, status_label, code_label],
-        )
-        .observe(elapsed);
-        gauge!(
-            parent: GRPC_REQUESTS_IN_FLIGHT,
-            labels: [self.base_labels, rpc_label],
-        )
-        .dec();
+        counter!(parent: self.requests_total, labels: [rpc_label, status_label, code_label]).inc();
+        histogram!(parent: self.request_duration_seconds, labels: [rpc_label, status_label, code_label])
+            .observe(elapsed);
+        gauge!(parent: self.requests_in_flight, labels: [rpc_label]).dec();
     }
 }
 

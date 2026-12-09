@@ -83,9 +83,8 @@ fn parent_extends_labels() {
         child.observe(0.1);
     });
 
-    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
-    assert!(child_entry.is_some(), "child metric not found");
-    let (name, labels, _) = child_entry.unwrap();
+    assert_eq!(entries.len(), 1, "unused parent should not be registered");
+    let (name, labels, _) = &entries[0];
     assert_eq!(name, "quickwit_test_h_parent");
     assert_eq!(
         labels,

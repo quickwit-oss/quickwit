@@ -25,8 +25,6 @@
 //!   site and lets a single [`Labels<N>`] be shared across counter, gauge, and histogram
 //!   extensions.
 
-use std::sync::Arc;
-
 use metrics::SharedString;
 
 use crate::__key_hash;
@@ -209,120 +207,5 @@ impl<const N: usize> Labels<N> {
     /// Returns `true` if there are no labels.
     pub const fn is_empty(&self) -> bool {
         N == 0
-    }
-}
-
-impl<const N: usize> IntoIterator for Labels<N> {
-    type Item = metrics::Label;
-    type IntoIter = std::iter::Map<
-        std::iter::Zip<
-            std::array::IntoIter<&'static str, N>,
-            std::array::IntoIter<SharedString, N>,
-        >,
-        fn((&'static str, SharedString)) -> metrics::Label,
-    >;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.names
-            .into_iter()
-            .zip(self.values)
-            .map(|(n, v)| metrics::Label::new(n, v))
-    }
-}
-
-/// Internal trait allowing the `labels: [...]` macro arm to accept [`Labels<N>`]
-/// as well as slice/owned label collections (`&[Label]`, `Box<[Label]>`,
-/// `Arc<[Label]>`, `Vec<Label>`).
-#[doc(hidden)]
-pub trait __LabelSet {
-    fn __len(&self) -> usize;
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)>;
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_;
-}
-
-impl<T: __LabelSet + ?Sized> __LabelSet for &T {
-    fn __len(&self) -> usize {
-        (**self).__len()
-    }
-
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        (**self).__iter_pairs()
-    }
-
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
-        (**self).__to_labels()
-    }
-}
-
-impl<const N: usize> __LabelSet for Labels<N> {
-    fn __len(&self) -> usize {
-        N
-    }
-
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.iter()
-    }
-
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
-        self.names
-            .iter()
-            .zip(self.values.iter())
-            .map(|(n, v)| metrics::Label::new(*n, v.clone()))
-    }
-}
-
-impl __LabelSet for [metrics::Label] {
-    fn __len(&self) -> usize {
-        self.len()
-    }
-
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.iter().map(|l| (l.key(), l.value()))
-    }
-
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
-        self.iter().cloned()
-    }
-}
-
-impl __LabelSet for Box<[metrics::Label]> {
-    fn __len(&self) -> usize {
-        self.len()
-    }
-
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        <[metrics::Label] as __LabelSet>::__iter_pairs(self)
-    }
-
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
-        <[metrics::Label] as __LabelSet>::__to_labels(self)
-    }
-}
-
-impl __LabelSet for Arc<[metrics::Label]> {
-    fn __len(&self) -> usize {
-        self.len()
-    }
-
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        <[metrics::Label] as __LabelSet>::__iter_pairs(self)
-    }
-
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
-        <[metrics::Label] as __LabelSet>::__to_labels(self)
-    }
-}
-
-impl __LabelSet for Vec<metrics::Label> {
-    fn __len(&self) -> usize {
-        self.len()
-    }
-
-    fn __iter_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        <[metrics::Label] as __LabelSet>::__iter_pairs(self)
-    }
-
-    fn __to_labels(&self) -> impl Iterator<Item = metrics::Label> + '_ {
-        <[metrics::Label] as __LabelSet>::__to_labels(self)
     }
 }

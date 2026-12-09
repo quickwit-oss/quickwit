@@ -64,30 +64,17 @@ static HISTOGRAMS: LazyLock<DashMap<u64, Arc<HistogramInner>>> = LazyLock::new(D
 #[doc(hidden)]
 pub fn __histogram_get_or_register(
     hash: u64,
-    eager: bool,
     build: impl FnOnce() -> (&'static HistogramConfig, metrics::Key),
 ) -> Histogram {
     let histogram_arc = HISTOGRAMS
         .entry(hash)
         .or_insert_with(|| {
             let (config, key) = build();
-            let inner = if eager {
-                let recorder_histogram = metrics::with_recorder(|recorder| {
-                    recorder.register_histogram(&key, config.info.metadata)
-                });
-                OnceLock::from(recorder_histogram)
-            } else {
-                OnceLock::new()
-            };
-            Arc::new(HistogramInner::new(hash, config, key, inner))
+            Arc::new(HistogramInner::new(hash, config, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
-    let histogram = Histogram(histogram_arc);
-    if eager {
-        let _ = histogram.recorder_handle();
-    }
-    histogram
+    Histogram(histogram_arc)
 }
 
 /// Internal storage for a single histogram metric.
@@ -99,9 +86,8 @@ struct HistogramInner {
     info: &'static HistogramConfig,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided histogram handle. Eagerly initialized for runtime
-    /// `histogram!` calls; lazily initialized on first observation for
-    /// `lazy_histogram!` so parent-only statics never emit phantom empty series.
+    /// Recorder-provided histogram handle, lazily registered on first observation
+    /// so parent-only handles never emit phantom empty series.
     inner: OnceLock<metrics::Histogram>,
     /// Pre-computed cache key used for DashMap lookups, thread-local
     /// comparisons, and the `Hash` / `Eq` impls on `Histogram`.
@@ -230,8 +216,8 @@ impl HistogramTimer {
     /// Starts a timer that records the elapsed time in seconds when dropped.
     pub fn new(histogram: &Histogram) -> Self {
         // Bind to the currently active recorder when the timer starts so that
-        // lazy histograms created inside `with_local_recorder` still report to
-        // that recorder if the timer is dropped after the scope exits.
+        // histograms created inside `with_local_recorder` still report to that
+        // recorder if the timer is dropped after the scope exits.
         let _ = histogram.recorder_handle();
         Self {
             histogram: histogram.clone(),
@@ -288,10 +274,8 @@ impl Drop for HistogramTimer {
 /// ```
 #[macro_export]
 macro_rules! histogram {
-    // Internal implementation parameterized by `$eager` (true for runtime `histogram!`,
-    // false for static `lazy_histogram!`).
+    // Base declaration with explicit separator, system, and subsystem prefix - zero allocations.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         system: $system:expr,
@@ -317,14 +301,13 @@ macro_rules! histogram {
         $crate::__metric_declaration!(
             metric_type: $crate::Histogram,
             register_fn: $crate::__histogram_get_or_register,
-            metric_info: &HISTOGRAM_CONFIG,
-            eager: $eager
+            metric_info: &HISTOGRAM_CONFIG
             $(, $label => $value)*
         )
     }};
 
+    // Base declaration with explicit system and subsystem prefix - zero allocations.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         system: $system:expr,
@@ -333,7 +316,6 @@ macro_rules! histogram {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::histogram!(
-            @impl $eager;
             name: $name,
             description: $description,
             system: $system,
@@ -344,8 +326,8 @@ macro_rules! histogram {
         )
     }};
 
+    // Base declaration with subsystem only — system defaults to SYSTEM.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         subsystem: $subsystem:expr,
@@ -354,7 +336,6 @@ macro_rules! histogram {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::histogram!(
-            @impl $eager;
             name: $name,
             description: $description,
             system: $crate::SYSTEM,
@@ -365,8 +346,8 @@ macro_rules! histogram {
         )
     }};
 
+    // Base declaration with subsystem only — system defaults to SYSTEM.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         subsystem: $subsystem:expr,
@@ -374,7 +355,6 @@ macro_rules! histogram {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::histogram!(
-            @impl $eager;
             name: $name,
             description: $description,
             system: $crate::SYSTEM,
@@ -384,8 +364,10 @@ macro_rules! histogram {
         )
     }};
 
+    // Parent extension with inline dynamic labels.
+    // Derives a child histogram by inheriting the parent's name and labels,
+    // appending new (possibly dynamic) key => value pairs.
     (
-        @impl $eager:expr;
         parent: $parent:expr,
         $($label:literal => $value:expr),+ $(,)?
     ) => {
@@ -395,7 +377,6 @@ macro_rules! histogram {
             parent: $parent,
             // Unwrap HistogramConfig -> MetricInfo for the extension.
             metric_info: $parent.__info().info,
-            eager: $eager,
             // Seed with parent hash, fold in each (name, value) pair.
             hash: $crate::__key_hash!($parent.__hash(), $(($label, $value)),+),
             label_count: $crate::__count!($($label)*),
@@ -403,51 +384,63 @@ macro_rules! histogram {
         )
     };
 
+    // Parent extension via one or more pre-built Labels<N> bundles.
     (
-        @impl $eager:expr;
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
-    ) => {{
-        use $crate::__LabelSet as _;
+    ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Histogram,
             register_fn: $crate::__histogram_get_or_register,
             parent: $parent,
             metric_info: $parent.__info().info,
-            eager: $eager,
             hash: $crate::__key_hash(
                 $parent.__hash(),
-                std::iter::empty()$(.chain($labels.__iter_pairs()))+,
+                std::iter::empty()$(.chain($labels.iter()))+,
             ),
-            label_count: 0usize $(+ $labels.__len())+,
+            label_count: 0usize $(+ $labels.len())+,
             labels_iter: std::iter::empty()$(.chain($labels.__to_labels()))+
         )
-    }};
-
-    // Public entry point: runtime `histogram!` registers eagerly on creation.
-    ($($arg:tt)*) => {
-        $crate::histogram!(@impl true; $($arg)*)
     };
 }
 
 /// A lazily-initialized [`Histogram`].
 ///
-/// Static histograms created with [`crate::lazy_histogram!`] defer recorder
-/// registration until first observation, so parent-only statics never emit
-/// phantom empty series.
+/// The histogram is registered with the recorder on first access.
+/// See [`lazy_histogram!`][macro@crate::lazy_histogram] for the recommended way to construct this
+/// type.
 pub type LazyHistogram = LazyLock<Histogram>;
 
 /// Wraps a [`histogram!`] invocation in a [`LazyHistogram`].
 ///
-/// Accepts the same arguments as [`histogram!`] and produces a
-/// `LazyHistogram` (`LazyLock<Histogram>`). Recorder registration is deferred
-/// until the first observation so using the static as a `parent:` never
-/// registers an untagged empty series.
+/// Accepts exactly the same arguments as [`histogram!`] and produces a
+/// `LazyHistogram` (i.e. `LazyLock<Histogram>`).
+///
+/// # Example
+///
+/// ```ignore
+/// static REQUEST_DURATION: LazyHistogram = lazy_histogram!(
+///     name: "request_duration_seconds",
+///     description: "Time spent processing HTTP requests",
+///     subsystem: "http",
+///     buckets: vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+/// );
+///
+/// // Equivalent to:
+/// static REQUEST_DURATION: LazyHistogram = LazyLock::new(|| {
+///     histogram!(
+///         name: "request_duration_seconds",
+///         description: "Time spent processing HTTP requests",
+///         subsystem: "http",
+///         buckets: vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+///     )
+/// });
+/// ```
 #[macro_export]
 macro_rules! lazy_histogram {
     ($($arg:tt)*) => {
         $crate::LazyHistogram::new(|| {
-            $crate::histogram!(@impl false; $($arg)*)
+            $crate::histogram!($($arg)*)
         })
     };
 }

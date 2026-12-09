@@ -34,10 +34,8 @@
 //! ### 1. Declare metrics as lazy statics
 //!
 //! Each metric is defined once, typically at module level, wrapped in a
-//! [`LazyLock`](std::sync::LazyLock). Static `lazy_*!` metrics defer
-//! recorder registration until first write (so parent-only statics never emit
-//! untagged zero series), while runtime `counter!`/`gauge!`/`histogram!` calls
-//! register eagerly on creation.
+//! [`LazyLock`](std::sync::LazyLock). The macro registers the metric with
+//! the current recorder on first access and returns a typed handle.
 //!
 //! ```rust,ignore
 //! use quickwit_metrics::*;
@@ -297,8 +295,6 @@ pub use gauge::__gauge_get_or_register;
 pub use histogram::__histogram_get_or_register;
 #[doc(hidden)]
 pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep};
-#[doc(hidden)]
-pub use labels::__LabelSet;
 
 // Re-exports of `metrics` and `inventory` used inside macro expansions.
 #[doc(hidden)]

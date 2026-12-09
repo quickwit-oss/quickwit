@@ -181,8 +181,7 @@ macro_rules! __metric_declaration {
     (
         metric_type: $metric_type:ty,
         register_fn: $register_fn:path,
-        metric_info: $metric_info:expr,
-        eager: $eager:expr
+        metric_info: $metric_info:expr
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         // Thread-local single-slot cache — avoids DashMap lookups on hot paths.
@@ -202,7 +201,7 @@ macro_rules! __metric_declaration {
             // compute only the cheap hash first and probe the global DashMap.
             // The closure that constructs the Key is called only on a cache miss.
             let hash = $crate::__key_hash!(0, ("", KEY_NAME) $(, ($label, $value))*);
-            let metric = $register_fn(hash, $eager, || ($metric_info, KEY.clone()));
+            let metric = $register_fn(hash, || ($metric_info, KEY.clone()));
             *slot = Some(metric.clone());
             metric
         })
@@ -231,7 +230,6 @@ macro_rules! __metric_extension {
         register_fn: $register_fn:path,
         parent: $parent:expr,
         metric_info: $metric_info:expr,
-        eager: $eager:expr,
         hash: $hash:expr,
         label_count: $label_count:expr,
         labels_iter: $labels_iter:expr
@@ -256,7 +254,7 @@ macro_rules! __metric_extension {
             // Slow path: building the full metrics::Key is expensive, so we
             // compute only the cheap hash first and probe the global DashMap.
             // The closure that constructs the Key is called only on a cache miss.
-            let metric = $register_fn(hash, $eager, || {
+            let metric = $register_fn(hash, || {
                 let parent_key = $parent.key();
                 let mut all_labels = Vec::with_capacity(parent_key.labels().len() + $label_count);
                 all_labels.extend(parent_key.labels().cloned());

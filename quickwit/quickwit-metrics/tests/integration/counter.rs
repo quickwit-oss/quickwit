@@ -66,9 +66,8 @@ fn parent_extends_labels() {
         child.inc_by(10);
     });
 
-    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
-    assert!(child_entry.is_some(), "child metric not found");
-    let (name, labels, value) = child_entry.unwrap();
+    assert_eq!(entries.len(), 1, "unused parent should not be registered");
+    let (name, labels, value) = &entries[0];
     assert_eq!(name, "quickwit_test_c_parent");
     assert_eq!(
         labels,
@@ -81,56 +80,29 @@ fn parent_extends_labels() {
 }
 
 #[test]
-fn lazy_chained_parents_not_registered() {
+fn chained_parents_not_registered() {
     let entries = with_recorder(|| {
         static ROOT: quickwit_metrics::LazyCounter = quickwit_metrics::lazy_counter!(
-            name: "c_lazy_chained_root",
+            name: "c_chained_root",
             description: "chained root counter",
             subsystem: "test",
         );
         static MID: quickwit_metrics::LazyCounter =
             quickwit_metrics::lazy_counter!(parent: ROOT, "tier" => "mid");
         let leaf = counter!(parent: MID, "leaf" => "a");
+        assert_eq!(ROOT.get(), 0);
+        assert_eq!(MID.get(), 0);
         leaf.inc();
     });
 
     assert_eq!(entries.len(), 1);
     let (name, labels, value) = &entries[0];
-    assert_eq!(name, "quickwit_test_c_lazy_chained_root");
+    assert_eq!(name, "quickwit_test_c_chained_root");
     assert_eq!(
         labels,
         &[
             ("tier".to_string(), "mid".to_string()),
             ("leaf".to_string(), "a".to_string()),
-        ]
-    );
-    assert_eq!(*value, DebugValue::Counter(1));
-}
-
-#[test]
-fn labels_arm_preserves_auto_deref() {
-    let entries = with_recorder(|| {
-        static BASE: quickwit_metrics::LazyCounter = quickwit_metrics::lazy_counter!(
-            name: "c_labels_autoderef",
-            description: "labels autoderef counter",
-            subsystem: "test",
-        );
-        let arc_labels = std::sync::Arc::new(labels!("a" => "1"));
-        let mut owned_labels = labels!("b" => "2");
-        let mut_ref = &mut owned_labels;
-        let boxed_slice: Box<[metrics::Label]> = vec![metrics::Label::new("c", "3")].into();
-        let slice_ref: &[metrics::Label] = &boxed_slice;
-        counter!(parent: BASE, labels: [arc_labels, mut_ref, slice_ref]).inc();
-    });
-
-    assert_eq!(entries.len(), 1);
-    let (_, labels, value) = &entries[0];
-    assert_eq!(
-        labels,
-        &[
-            ("a".to_string(), "1".to_string()),
-            ("b".to_string(), "2".to_string()),
-            ("c".to_string(), "3".to_string()),
         ]
     );
     assert_eq!(*value, DebugValue::Counter(1));

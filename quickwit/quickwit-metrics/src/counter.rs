@@ -49,30 +49,17 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 #[doc(hidden)]
 pub fn __counter_get_or_register(
     hash: u64,
-    eager: bool,
     build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Counter {
     let counter_arc = COUNTERS
         .entry(hash)
         .or_insert_with(|| {
             let (info, key) = build();
-            let inner = if eager {
-                let recorder_counter = metrics::with_recorder(|recorder| {
-                    recorder.register_counter(&key, info.metadata)
-                });
-                OnceLock::from(recorder_counter)
-            } else {
-                OnceLock::new()
-            };
-            Arc::new(CounterInner::new(hash, info, key, inner))
+            Arc::new(CounterInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
-    let counter = Counter(counter_arc);
-    if eager {
-        let _ = counter.recorder_handle();
-    }
-    counter
+    Counter(counter_arc)
 }
 
 /// Internal storage for a single counter metric.
@@ -84,9 +71,8 @@ struct CounterInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided counter handle. Eagerly initialized for runtime
-    /// `counter!` calls; lazily initialized on first write for `lazy_counter!`
-    /// so parent-only statics never emit phantom zero series.
+    /// Recorder-provided counter handle, lazily registered on first mutation
+    /// so parent-only handles never emit phantom zero series.
     inner: OnceLock<metrics::Counter>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
@@ -288,10 +274,8 @@ impl CounterFn for Counter {
 /// ```
 #[macro_export]
 macro_rules! counter {
-    // Internal implementation parameterized by `$eager` (true for runtime `counter!`,
-    // false for static `lazy_counter!`).
+    // Base declaration with explicit separator, system, and subsystem prefix - zero allocations.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         system: $system:expr,
@@ -311,14 +295,13 @@ macro_rules! counter {
         $crate::__metric_declaration!(
             metric_type: $crate::Counter,
             register_fn: $crate::__counter_get_or_register,
-            metric_info: &INFO,
-            eager: $eager
+            metric_info: &INFO
             $(, $label => $value)*
         )
     }};
 
+    // Base declaration with explicit system and subsystem prefix - zero allocations.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         system: $system:expr,
@@ -326,7 +309,6 @@ macro_rules! counter {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::counter!(
-            @impl $eager;
             name: $name,
             description: $description,
             system: $system,
@@ -336,8 +318,8 @@ macro_rules! counter {
         )
     }};
 
+    // Base declaration with subsystem only — system defaults to SYSTEM.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         subsystem: $subsystem:expr,
@@ -345,7 +327,6 @@ macro_rules! counter {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::counter!(
-            @impl $eager;
             name: $name,
             description: $description,
             system: $crate::SYSTEM,
@@ -355,15 +336,14 @@ macro_rules! counter {
         )
     }};
 
+    // Base declaration with subsystem only — system defaults to SYSTEM.
     (
-        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         subsystem: $subsystem:expr
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::counter!(
-            @impl $eager;
             name: $name,
             description: $description,
             system: $crate::SYSTEM,
@@ -372,8 +352,10 @@ macro_rules! counter {
         )
     }};
 
+    // Parent extension with inline dynamic labels.
+    // Derives a child counter by inheriting the parent's name and labels,
+    // appending new (possibly dynamic) key => value pairs.
     (
-        @impl $eager:expr;
         parent: $parent:expr,
         $($label:literal => $value:expr),+ $(,)?
     ) => {
@@ -382,7 +364,6 @@ macro_rules! counter {
             register_fn: $crate::__counter_get_or_register,
             parent: $parent,
             metric_info: $parent.__info(),
-            eager: $eager,
             // Seed with parent hash, fold in each (name, value) pair.
             hash: $crate::__key_hash!($parent.__hash(), $(($label, $value)),+),
             label_count: $crate::__count!($($label)*),
@@ -390,51 +371,60 @@ macro_rules! counter {
         )
     };
 
+    // Parent extension via one or more pre-built Labels<N> bundles.
     (
-        @impl $eager:expr;
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
-    ) => {{
-        use $crate::__LabelSet as _;
+    ) => {
         $crate::__metric_extension!(
             metric_type: $crate::Counter,
             register_fn: $crate::__counter_get_or_register,
             parent: $parent,
             metric_info: $parent.__info(),
-            eager: $eager,
             hash: $crate::__key_hash(
                 $parent.__hash(),
-                std::iter::empty()$(.chain($labels.__iter_pairs()))+,
+                std::iter::empty()$(.chain($labels.iter()))+,
             ),
-            label_count: 0usize $(+ $labels.__len())+,
+            label_count: 0usize $(+ $labels.len())+,
             labels_iter: std::iter::empty()$(.chain($labels.__to_labels()))+
         )
-    }};
-
-    // Public entry point: runtime `counter!` registers eagerly on creation.
-    ($($arg:tt)*) => {
-        $crate::counter!(@impl true; $($arg)*)
     };
 }
 
 /// A lazily-initialized [`Counter`].
 ///
-/// Static counters created with [`crate::lazy_counter!`] defer recorder
-/// registration until first write, so parent-only statics never emit phantom
-/// zero series.
+/// The counter is registered with the recorder on first access.
+/// See [`lazy_counter!`][macro@crate::lazy_counter] for the recommended way to construct this type.
 pub type LazyCounter = LazyLock<Counter>;
 
 /// Wraps a [`counter!`] invocation in a [`LazyCounter`].
 ///
-/// Accepts the same arguments as [`counter!`] and produces a
-/// `LazyCounter` (`LazyLock<Counter>`). Recorder registration is deferred until
-/// the first write so using the static as a `parent:` never registers an
-/// untagged zero series.
+/// Accepts exactly the same arguments as [`counter!`] and produces a
+/// `LazyCounter` (i.e. `LazyLock<Counter>`).
+///
+/// # Example
+///
+/// ```ignore
+/// static REQUESTS: LazyCounter = lazy_counter!(
+///     name: "requests_total",
+///     description: "Total HTTP requests",
+///     subsystem: "http",
+/// );
+///
+/// // Equivalent to:
+/// static REQUESTS: LazyCounter = LazyLock::new(|| {
+///     counter!(
+///         name: "requests_total",
+///         description: "Total HTTP requests",
+///         subsystem: "http",
+///     )
+/// });
+/// ```
 #[macro_export]
 macro_rules! lazy_counter {
     ($($arg:tt)*) => {
         $crate::LazyCounter::new(|| {
-            $crate::counter!(@impl false; $($arg)*)
+            $crate::counter!($($arg)*)
         })
     };
 }
