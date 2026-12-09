@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,10 @@ use crate::planner::{PendingMerge, PendingOperations};
 use crate::{TaskId, source_uid_metrics_label};
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_mins(1);
+pub(crate) const MAX_COMPACTION_FAILURES: u32 = 3;
+pub(crate) const INITIAL_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_QUARANTINED_SPLIT_IDS: usize = 10_000;
+const MAX_FAILED_SPLITS: usize = 50_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompactionPartitionKey {
@@ -56,6 +60,13 @@ struct InFlightCompaction {
     last_heartbeat: Instant,
 }
 
+#[derive(Debug)]
+struct FailedSplitState {
+    attempts: u32,
+    retry_after: Option<Instant>,
+    seq: u64,
+}
+
 /// Tracks all split-level state for the compaction planner:
 /// which splits need compaction, which are in-flight, and which
 /// operations are pending assignment to workers.
@@ -66,29 +77,161 @@ pub struct CompactionState {
     in_flight: HashMap<TaskId, InFlightCompaction>,
     in_flight_split_ids: HashSet<SplitId>,
     pending_operations: PendingOperations,
+    failed_splits: HashMap<SplitId, FailedSplitState>,
+    failed_splits_order: VecDeque<(SplitId, u64)>,
+    released_failed_splits: VecDeque<(SplitId, u64)>,
+    next_failed_seq: u64,
+    quarantined_split_ids: HashSet<SplitId>,
+    quarantined_order: VecDeque<SplitId>,
 }
 
 impl CompactionState {
-    /// Returns true if the split is already tracked (either awaiting compaction or in-flight).
+    /// Returns true if the split is already tracked (awaiting compaction, in-flight,
+    /// backing off after failure, or quarantined).
     pub fn is_split_tracked(&self, split_id: &str) -> bool {
         self.needs_compaction_split_ids.contains(split_id)
             || self.in_flight_split_ids.contains(split_id)
+            || self.quarantined_split_ids.contains(split_id)
+            || self
+                .failed_splits
+                .get(split_id)
+                .and_then(|state| state.retry_after)
+                .is_some()
     }
 
-    /// All split IDs the planner is currently tracking. Used by the metastore
-    /// scan to exclude already-known splits so each tick returns fresh work.
+    /// All split IDs the planner is currently excluding from metastore scans.
+    /// Used by the metastore scan to exclude already-known, backed-off, and
+    /// quarantined splits so each tick returns eligible work.
     pub fn tracked_split_ids(&self, max_size: usize) -> HashSet<SplitId> {
+        let backed_off_split_ids = self
+            .failed_splits
+            .iter()
+            .filter_map(|(split_id, state)| state.retry_after.map(|_| split_id));
         let mut out = HashSet::with_capacity(
-            (self.needs_compaction_split_ids.len() + self.in_flight_split_ids.len()).min(max_size),
+            (self.needs_compaction_split_ids.len()
+                + self.in_flight_split_ids.len()
+                + self.quarantined_split_ids.len()
+                + self.failed_splits.len())
+            .min(max_size),
         );
         out.extend(
             self.needs_compaction_split_ids
                 .iter()
                 .chain(self.in_flight_split_ids.iter())
+                .chain(self.quarantined_split_ids.iter())
+                .chain(backed_off_split_ids)
                 .take(max_size)
                 .cloned(),
         );
         out
+    }
+
+    /// Clears expired failure backoffs while preserving attempt counts so repeatedly
+    /// failing splits still reach quarantine after `MAX_COMPACTION_FAILURES`.
+    pub fn release_expired_backoffs(&mut self) {
+        self.release_expired_backoffs_at(Instant::now());
+    }
+
+    pub(crate) fn release_expired_backoffs_at(&mut self, now: Instant) {
+        for (split_id, state) in &mut self.failed_splits {
+            if let Some(retry_after) = state.retry_after
+                && now >= retry_after
+            {
+                state.retry_after = None;
+                self.released_failed_splits
+                    .push_back((split_id.clone(), state.seq));
+            }
+        }
+        if self.released_failed_splits.len() > MAX_FAILED_SPLITS * 2 {
+            self.released_failed_splits.retain(|(id, seq)| {
+                matches!(
+                    self.failed_splits.get(id),
+                    Some(state) if state.seq == *seq && state.retry_after.is_none()
+                )
+            });
+        }
+    }
+
+    fn evict_one_failed_split(&mut self) {
+        while let Some((evict_id, seq)) = self.released_failed_splits.pop_front() {
+            if matches!(
+                self.failed_splits.get(&evict_id),
+                Some(state) if state.seq == seq && state.retry_after.is_none()
+            ) {
+                self.failed_splits.remove(&evict_id);
+                return;
+            }
+        }
+        while let Some((evict_id, seq)) = self.failed_splits_order.pop_front() {
+            if matches!(
+                self.failed_splits.get(&evict_id),
+                Some(state) if state.seq == seq
+            ) {
+                self.failed_splits.remove(&evict_id);
+                return;
+            }
+        }
+    }
+
+    fn record_split_failure(&mut self, split_id: SplitId, now: Instant) {
+        if self.quarantined_split_ids.contains(&split_id) {
+            return;
+        }
+        let attempts = self
+            .failed_splits
+            .get(&split_id)
+            .map(|state| state.attempts + 1)
+            .unwrap_or(1);
+        if attempts >= MAX_COMPACTION_FAILURES {
+            self.failed_splits.remove(&split_id);
+            error!(
+                %split_id,
+                attempts,
+                "quarantining split after repeated compaction failures"
+            );
+            self.quarantine_split(split_id);
+            return;
+        }
+        if !self.failed_splits.contains_key(&split_id) {
+            while self.failed_splits.len() >= MAX_FAILED_SPLITS {
+                let before = self.failed_splits.len();
+                self.evict_one_failed_split();
+                if self.failed_splits.len() >= before {
+                    break;
+                }
+            }
+        }
+        let seq = self.next_failed_seq;
+        self.next_failed_seq += 1;
+        let backoff = INITIAL_FAILURE_BACKOFF.saturating_mul(2u32.saturating_pow(attempts - 1));
+        self.failed_splits.insert(
+            split_id.clone(),
+            FailedSplitState {
+                attempts,
+                retry_after: Some(now + backoff),
+                seq,
+            },
+        );
+        self.failed_splits_order.push_back((split_id, seq));
+        if self.failed_splits_order.len() > MAX_FAILED_SPLITS * 2 {
+            self.failed_splits_order.retain(|(id, seq)| {
+                matches!(
+                    self.failed_splits.get(id),
+                    Some(state) if state.seq == *seq
+                )
+            });
+        }
+    }
+
+    fn quarantine_split(&mut self, split_id: SplitId) {
+        if self.quarantined_split_ids.insert(split_id.clone()) {
+            self.quarantined_order.push_back(split_id);
+            while self.quarantined_order.len() > MAX_QUARANTINED_SPLIT_IDS {
+                if let Some(evicted) = self.quarantined_order.pop_front() {
+                    self.quarantined_split_ids.remove(&evicted);
+                }
+            }
+        }
     }
 
     /// Adds a split to the needs_compaction set.
@@ -139,18 +282,20 @@ impl CompactionState {
                 info!(task_id=%success.task_id, "compaction task completed");
                 for split_id in &inflight.split_ids {
                     self.in_flight_split_ids.remove(split_id.as_str());
+                    self.failed_splits.remove(split_id.as_str());
                 }
             }
         }
     }
 
     pub fn process_failures(&mut self, failures: &[CompactionFailure]) {
+        let now = Instant::now();
         for failure in failures {
             if let Some(inflight) = self.in_flight.remove(&failure.task_id) {
                 warn!(task_id=%failure.task_id, error=%failure.error_message, "compaction task failed");
-                for split_id in &inflight.split_ids {
-                    // these splits will be picked up again on the next metastore scan.
-                    self.in_flight_split_ids.remove(split_id.as_str());
+                for split_id in inflight.split_ids {
+                    self.in_flight_split_ids.remove(&split_id);
+                    self.record_split_failure(split_id, now);
                 }
             }
         }
@@ -194,9 +339,9 @@ impl CompactionState {
             if let Some(inflight) = self.in_flight.remove(&task_id) {
                 error!(%task_id, remote_node_id=%inflight.node_id, "compaction task timed out");
                 TIMED_OUT_OPERATIONS.inc();
-                for split_id in &inflight.split_ids {
-                    // these splits will be picked up again on the next metastore scan.
-                    self.in_flight_split_ids.remove(split_id);
+                for split_id in inflight.split_ids {
+                    self.in_flight_split_ids.remove(&split_id);
+                    self.record_split_failure(split_id, now);
                 }
             }
         }
@@ -375,7 +520,122 @@ mod tests {
             task_id: "task-2".to_string(),
             error_message: "boom".to_string(),
         }]);
+        assert!(!state.in_flight_split_ids.contains("s3"));
+        // Backoff keeps the split excluded from immediate scans until retry_after elapses.
+        assert!(state.is_split_tracked("s3"));
+        state.release_expired_backoffs_at(Instant::now() + INITIAL_FAILURE_BACKOFF);
         assert!(!state.is_split_tracked("s3"));
+    }
+
+    #[test]
+    fn test_repeated_failures_quarantine_split_after_max_attempts() {
+        let node_id = NodeId::from_str("worker-1");
+        let mut state = CompactionState::default();
+
+        for attempt in 1..=MAX_COMPACTION_FAILURES {
+            let task_id = format!("task-{attempt}");
+            state
+                .in_flight_split_ids
+                .insert(SplitId::from("poison-split"));
+            state.record_assignment(
+                task_id.clone(),
+                HashSet::from([SplitId::from("poison-split")]),
+                node_id.clone(),
+            );
+            state.process_failures(&[CompactionFailure {
+                task_id,
+                error_message: "boom".to_string(),
+            }]);
+            assert!(state.is_split_tracked("poison-split"));
+
+            if attempt < MAX_COMPACTION_FAILURES {
+                let backoff =
+                    INITIAL_FAILURE_BACKOFF.saturating_mul(2u32.saturating_pow(attempt - 1));
+                // Before backoff expires, split remains excluded from scans.
+                state
+                    .release_expired_backoffs_at(Instant::now() + backoff - Duration::from_secs(1));
+                assert!(state.is_split_tracked("poison-split"));
+                // Once backoff expires, split becomes eligible again.
+                state.release_expired_backoffs_at(Instant::now() + backoff);
+                assert!(!state.is_split_tracked("poison-split"));
+            }
+        }
+
+        // After MAX_COMPACTION_FAILURES, split is quarantined even after arbitrary time.
+        state.release_expired_backoffs_at(Instant::now() + Duration::from_hours(24));
+        assert!(state.is_split_tracked("poison-split"));
+        assert!(
+            state
+                .tracked_split_ids(100)
+                .contains(&SplitId::from("poison-split"))
+        );
+    }
+
+    #[test]
+    fn test_heartbeat_timeout_applies_backoff_and_quarantine() {
+        let node_id = NodeId::from_str("worker-1");
+        let mut state = CompactionState::default();
+
+        for attempt in 1..=MAX_COMPACTION_FAILURES {
+            let task_id = format!("timeout-task-{attempt}");
+            state
+                .in_flight_split_ids
+                .insert(SplitId::from("hung-split"));
+            state.in_flight.insert(
+                task_id,
+                InFlightCompaction {
+                    split_ids: HashSet::from([SplitId::from("hung-split")]),
+                    node_id: node_id.clone(),
+                    last_heartbeat: Instant::now() - HEARTBEAT_TIMEOUT - Duration::from_secs(1),
+                },
+            );
+            state.check_heartbeat_timeouts();
+            assert!(!state.in_flight_split_ids.contains("hung-split"));
+            assert!(state.is_split_tracked("hung-split"));
+            if attempt < MAX_COMPACTION_FAILURES {
+                let backoff =
+                    INITIAL_FAILURE_BACKOFF.saturating_mul(2u32.saturating_pow(attempt - 1));
+                state.release_expired_backoffs_at(Instant::now() + backoff);
+                assert!(!state.is_split_tracked("hung-split"));
+            }
+        }
+
+        state.release_expired_backoffs_at(Instant::now() + Duration::from_hours(24));
+        assert!(state.is_split_tracked("hung-split"));
+    }
+
+    #[test]
+    fn test_success_clears_prior_failure_attempts() {
+        let node_id = NodeId::from_str("worker-1");
+        let mut state = CompactionState::default();
+
+        for attempt in 1..MAX_COMPACTION_FAILURES {
+            let task_id = format!("flaky-{attempt}");
+            state.in_flight_split_ids.insert(SplitId::from("s1"));
+            state.record_assignment(
+                task_id.clone(),
+                HashSet::from([SplitId::from("s1")]),
+                node_id.clone(),
+            );
+            state.process_failures(&[CompactionFailure {
+                task_id,
+                error_message: "transient".to_string(),
+            }]);
+            let backoff = INITIAL_FAILURE_BACKOFF.saturating_mul(2u32.saturating_pow(attempt - 1));
+            state.release_expired_backoffs_at(Instant::now() + backoff);
+        }
+
+        state.in_flight_split_ids.insert(SplitId::from("s1"));
+        state.record_assignment(
+            "flaky-ok".to_string(),
+            HashSet::from([SplitId::from("s1")]),
+            node_id,
+        );
+        state.process_successes(&[CompactionSuccess {
+            task_id: "flaky-ok".to_string(),
+        }]);
+        assert!(!state.failed_splits.contains_key(&SplitId::from("s1")));
+        assert!(!state.is_split_tracked("s1"));
     }
 
     #[test]
@@ -463,5 +723,42 @@ mod tests {
         let rest = state.pop_pending(100);
         assert_eq!(rest.len(), total_pending - 1);
         assert!(state.pending_operations.is_empty());
+    }
+
+    #[test]
+    fn test_failed_splits_evicts_released_before_active_when_at_capacity() {
+        let mut state = CompactionState::default();
+        let start = Instant::now();
+
+        state.record_split_failure(SplitId::from("released-0"), start);
+        state.release_expired_backoffs_at(start + INITIAL_FAILURE_BACKOFF);
+        assert!(!state.is_split_tracked("released-0"));
+
+        let later = start + INITIAL_FAILURE_BACKOFF + Duration::from_secs(1);
+        for idx in 1..MAX_FAILED_SPLITS {
+            state.record_split_failure(SplitId::from(format!("active-{idx}")), later);
+        }
+        assert_eq!(state.failed_splits.len(), MAX_FAILED_SPLITS);
+
+        state.record_split_failure(SplitId::from("new-failure"), later);
+        assert_eq!(state.failed_splits.len(), MAX_FAILED_SPLITS);
+        assert!(!state.failed_splits.contains_key("released-0"));
+        assert!(state.failed_splits.contains_key("active-1"));
+        assert!(state.is_split_tracked("new-failure"));
+    }
+
+    #[test]
+    fn test_failed_splits_stays_bounded_when_all_entries_active() {
+        let mut state = CompactionState::default();
+        let now = Instant::now();
+
+        for idx in 0..(MAX_FAILED_SPLITS + 256) {
+            state.record_split_failure(SplitId::from(format!("split-{idx}")), now);
+        }
+
+        assert_eq!(state.failed_splits.len(), MAX_FAILED_SPLITS);
+        assert!(!state.failed_splits.contains_key("split-0"));
+        assert!(!state.failed_splits.contains_key("split-255"));
+        assert!(state.is_split_tracked(&format!("split-{}", MAX_FAILED_SPLITS + 255)));
     }
 }
