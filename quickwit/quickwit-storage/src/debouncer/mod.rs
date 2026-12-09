@@ -85,16 +85,9 @@ impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
 /// data and the future. This is reflected on the generic type bounds for the value V: Clone.
 ///
 /// Since most Futures return an Result<V, Error>, this also encompasses the error.
+#[derive(Clone)]
 struct AsyncDebouncer<K, V: Clone> {
     inner: Arc<AsyncDebouncerInner<K, V>>,
-}
-
-impl<K, V: Clone> Clone for AsyncDebouncer<K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
 }
 
 impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
@@ -309,7 +302,8 @@ mod tests {
     impl<K, V: Clone> AsyncDebouncer<K, V> {
         /// Returns the length of the AsyncDebouncer.
         /// This is only for tests:
-        /// It does not lock the shard simultaneously so the value returned can be many different things.
+        /// It does not lock the shard simultaneously so the value returned can be many different
+        /// things.
         fn len(&self) -> usize {
             self.inner
                 .shards
