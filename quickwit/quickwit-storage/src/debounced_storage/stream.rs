@@ -179,32 +179,30 @@ impl StreamDebouncer {
         key: DebouncerKey,
         mut reader: OpenSender,
     ) -> Arc<StreamGroup> {
-        // Declared before the shard guard so that both `_stale_group` (on closed registration) and
+        // Declared before the `match` so that both `_stale_group` (on closed registration) and
         // `group` (if `insert` unwinds) drop strictly after the `DashMap` guard unlocks.
         let mut _stale_group: Option<Arc<StreamGroup>> = None;
         let group;
-        {
-            match self.inner.groups.entry(key.clone()) {
-                DashMapEntry::Occupied(mut occupied) => {
-                    if let Some(existing_group) = occupied.get().group.upgrade() {
-                        match existing_group.joining_readers.send(reader) {
-                            Ok(()) => return existing_group,
-                            // The producer closed registration.
-                            Err(error) => {
-                                reader = error.0;
-                                _stale_group = Some(existing_group);
-                            }
+        match self.inner.groups.entry(key.clone()) {
+            DashMapEntry::Occupied(mut occupied) => {
+                if let Some(existing_group) = occupied.get().group.upgrade() {
+                    match existing_group.joining_readers.send(reader) {
+                        Ok(()) => return existing_group,
+                        // The producer closed registration.
+                        Err(error) => {
+                            reader = error.0;
+                            _stale_group = Some(existing_group);
                         }
                     }
-                    let (new_group, entry) = self.start_group(storage, key, reader);
-                    group = new_group;
-                    occupied.insert(entry);
                 }
-                DashMapEntry::Vacant(vacant) => {
-                    let (new_group, entry) = self.start_group(storage, key, reader);
-                    group = new_group;
-                    vacant.insert(entry);
-                }
+                let (new_group, entry) = self.start_group(storage, key, reader);
+                group = new_group;
+                occupied.insert(entry);
+            }
+            DashMapEntry::Vacant(vacant) => {
+                let (new_group, entry) = self.start_group(storage, key, reader);
+                group = new_group;
+                vacant.insert(entry);
             }
         }
         group

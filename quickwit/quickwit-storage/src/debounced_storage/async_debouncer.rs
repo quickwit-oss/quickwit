@@ -115,9 +115,10 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
     /// `key` is already inflight, all callers await that same shared future; otherwise
     /// `build_a_future_fast` is invoked to create one.
     ///
-    /// Each inserted future is wrapped with an RAII drop guard that removes its own entry in O(1)
-    /// when the inner future either resolves or is cancelled (all `Shared` handles dropped). A
-    /// monotonic entry ID prevents a slow-dropping guard from removing a newer entry inserted
+    /// Each inserted future is wrapped with an RAII drop guard that removes its own entry either
+    /// after completion or when the entire future is dropped.
+    ///
+    /// A monotonic entry ID prevents a slow-dropping guard from removing a newer entry inserted
     /// under the same key.
     ///
     /// # Hidden contract
@@ -140,37 +141,25 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
         T: FnOnce() -> F,
         F: Future<Output = V> + Send + 'static,
     {
-        // Fast path: read-only shard lookup with zero key clone.
-        if let Some(existing_fut) = self
-            .inner
-            .cache
-            .get(&key)
-            .and_then(|entry| entry.weak.upgrade())
-        {
-            return existing_fut;
-        }
-
-        // Declared before the shard write guard so even if `insert` unwinds while the lock is
+        // Declared before the `match` so even if `insert` unwinds while the shard write guard is
         // held, the `DashMap` entry guard unlocks before `fut` (and its `RemoveOnDrop`) drops.
         let fut;
-        {
-            match self.inner.cache.entry(key.clone()) {
-                DashMapEntry::Occupied(mut occupied) => {
-                    // A stale entry whose last `Shared` handle just dropped (before its
-                    // `RemoveOnDrop` guard acquires this shard lock) fails to upgrade and is
-                    // safely overwritten with a fresh ID.
-                    if let Some(existing_fut) = occupied.get().weak.upgrade() {
-                        return existing_fut;
-                    }
-                    let (new_fut, entry) = self.build_shared_entry(key, build_a_future_fast);
-                    fut = new_fut;
-                    occupied.insert(entry);
+        match self.inner.cache.entry(key.clone()) {
+            DashMapEntry::Occupied(mut occupied) => {
+                // A stale entry whose last `Shared` handle just dropped (before its
+                // `RemoveOnDrop` guard acquires this shard lock) fails to upgrade and is
+                // safely overwritten with a fresh ID.
+                if let Some(existing_fut) = occupied.get().weak.upgrade() {
+                    return existing_fut;
                 }
-                DashMapEntry::Vacant(vacant) => {
-                    let (new_fut, entry) = self.build_shared_entry(key, build_a_future_fast);
-                    fut = new_fut;
-                    vacant.insert(entry);
-                }
+                let (new_fut, entry) = self.build_shared_entry(key, build_a_future_fast);
+                fut = new_fut;
+                occupied.insert(entry);
+            }
+            DashMapEntry::Vacant(vacant) => {
+                let (new_fut, entry) = self.build_shared_entry(key, build_a_future_fast);
+                fut = new_fut;
+                vacant.insert(entry);
             }
         }
         fut
