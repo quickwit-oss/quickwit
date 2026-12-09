@@ -92,6 +92,9 @@ Concurrent lookups for the same exact key can share one fetch, so `quickwit_feue
 | `quickwit_ingest` | `docs_bytes_total` | Total size of the docs ingested, measured in ingester's leader, after validation and before persistence/replication | `counter` |
 | `quickwit_ingest` | `docs_total` | Total number of the docs ingested, measured in ingester's leader, after validation and before persistence/replication | `counter` |
 | `quickwit_ingest` | `queue_count` | Number of queues currently active | `counter` |
+| `quickwit_ingest` | `persist_subrequests_total` | Number of persist subrequests processed by the ingester, by `result` in [`success`, `failure`] and, for failures, `reason` in [`unspecified`, `wal_full`, `timeout`, `no_shards_available`, `node_unavailable`] | `counter` |
+| `quickwit_ingest` | `fetch_tasks` | Number of fetch stream tasks running on the ingester | `gauge` |
+| `quickwit_ingest` | `time_to_fetch_secs` | Time from a fetch stream task starting to wait for new data on its shard to reading the next batch, in seconds | `histogram` |
 
 ## Metastore Metrics
 
