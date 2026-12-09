@@ -32,7 +32,6 @@ mod file_descriptor_cache;
 pub mod metrics;
 mod storage;
 mod timeout_and_retry_storage;
-pub use debouncer::AsyncDebouncer;
 pub(crate) use debouncer::DebouncedStorage;
 
 pub use self::payload::PutPayload;

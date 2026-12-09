@@ -39,8 +39,6 @@ use stream::StreamDebouncer;
 /// Must be a power of two so shard selection reduces to a bitmask.
 pub(super) const NUM_SHARDS: usize = 64;
 
-const _: () = assert!(NUM_SHARDS.is_power_of_two());
-
 struct DebouncerEntry<V> {
     id: u64,
     weak: WeakShared<BoxFuture<'static, V>>,
@@ -87,7 +85,7 @@ impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
 /// data and the future. This is reflected on the generic type bounds for the value V: Clone.
 ///
 /// Since most Futures return an Result<V, Error>, this also encompasses the error.
-pub struct AsyncDebouncer<K, V: Clone> {
+struct AsyncDebouncer<K, V: Clone> {
     inner: Arc<AsyncDebouncerInner<K, V>>,
 }
 
@@ -111,29 +109,10 @@ impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
     }
 }
 
-impl<K, V: Clone> AsyncDebouncer<K, V> {
-    /// Returns the number of entries currently in the debouncing cache across all shards.
-    pub fn len(&self) -> usize {
-        self.inner
-            .shards
-            .iter()
-            .map(|shard| shard.lock().unwrap().len())
-            .sum()
-    }
-
-    /// Returns `true` if there are no inflight entries in the debouncing cache.
-    pub fn is_empty(&self) -> bool {
-        self.inner
-            .shards
-            .iter()
-            .all(|shard| shard.lock().unwrap().is_empty())
-    }
-}
-
 impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + Send + Sync + 'static> AsyncDebouncer<K, V> {
     #[inline]
     fn shard_idx(&self, key: &K) -> usize {
-        (self.inner.hasher.hash_one(key) as usize) & (NUM_SHARDS - 1)
+        (self.inner.hasher.hash_one(key) as usize) % NUM_SHARDS
     }
 
     /// Returns the inflight future for `key`, deduplicating concurrent calls: if a future for
@@ -327,6 +306,19 @@ mod tests {
 
     use super::*;
 
+    impl<K, V: Clone> AsyncDebouncer<K, V> {
+        /// Returns the length of the AsyncDebouncer.
+        /// This is only for tests:
+        /// It does not lock the shard simultaneously so the value returned can be many different things.
+        fn len(&self) -> usize {
+            self.inner
+                .shards
+                .iter()
+                .map(|shard| shard.lock().unwrap().len())
+                .sum()
+        }
+    }
+
     #[tokio::test]
     async fn test_get_slice_into_forwards_to_backend() {
         let mut backend = crate::MockStorage::new();
@@ -452,7 +444,7 @@ mod tests {
 
         // Count is only increased by one, because of debouncing
         assert_eq!(COUNT.load(Ordering::SeqCst), 5);
-        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
     }
 
     #[tokio::test]
@@ -618,7 +610,7 @@ mod tests {
         }))
         .await;
         assert_eq!(results.len(), TOTAL_KEYS);
-        assert!(debouncer.is_empty());
+        assert_eq!(debouncer.len(), 0);
     }
 
     async fn load_via_fn(path: PathBuf, cnt: &AtomicU32) -> Result<String, String> {
