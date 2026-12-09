@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::hash_map::Entry as HashMapEntry;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -28,7 +30,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
-use super::{CLEANUP_INTERVAL, DebouncerKey};
+use super::{CachePadded, DebouncerKey, NUM_SHARDS};
 use crate::{Storage, StorageErrorKind, StorageResult};
 
 const JOIN_WINDOW: Duration = Duration::from_millis(5);
@@ -37,13 +39,55 @@ const CHUNK_NUM_BYTES: usize = 1024 * 1024;
 // reader absorbs jitter without multiplying memory by the number of readers.
 const READER_CHANNEL_CAPACITY: usize = 4;
 
+struct StreamEntry {
+    id: u64,
+    group: Weak<StreamGroup>,
+}
+
+type StreamShard = CachePadded<Mutex<HashMap<DebouncerKey, StreamEntry>>>;
+
+struct StreamRemoveOnDrop {
+    shards: Arc<[StreamShard; NUM_SHARDS]>,
+    shard_idx: usize,
+    key: Option<DebouncerKey>,
+    id: u64,
+}
+
+impl Drop for StreamRemoveOnDrop {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let Ok(mut shard) = self.shards[self.shard_idx].0.lock() else {
+            return;
+        };
+        if let HashMapEntry::Occupied(occupied) = shard.entry(key)
+            && occupied.get().id == self.id
+        {
+            occupied.remove();
+        }
+    }
+}
+
 /// Collects concurrent reads for the same path and byte range for 5 ms, then shares one storage
 /// stream across those readers. Each reader buffers up to [`READER_CHANNEL_CAPACITY`] chunks. A
 /// slow reader pauses the producer once its buffer fills, and dropping the last reader cancels it.
-#[derive(Default)]
 pub(super) struct StreamDebouncer {
-    // The group map and the count of insertions since the last sweep share one lock.
-    groups: Mutex<(HashMap<DebouncerKey, Weak<StreamGroup>>, usize)>,
+    hasher: ahash::RandomState,
+    shards: Arc<[StreamShard; NUM_SHARDS]>,
+    next_id: AtomicU64,
+}
+
+impl Default for StreamDebouncer {
+    fn default() -> Self {
+        Self {
+            hasher: ahash::RandomState::new(),
+            shards: Arc::new(std::array::from_fn(|_| {
+                CachePadded(Mutex::new(HashMap::default()))
+            })),
+            next_id: AtomicU64::new(0),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -61,9 +105,24 @@ struct StreamGroup {
     _producer_task: AbortOnDropHandle<()>,
     // The producer task owns the receiver, so its termination fails callers waiting to open.
     joining_readers: mpsc::UnboundedSender<OpenSender>,
+    // Declared last so cleanup runs after the producer task is aborted and registration is closed.
+    _remove_on_drop: StreamRemoveOnDrop,
 }
 
 impl StreamDebouncer {
+    #[inline]
+    fn shard_idx(&self, key: &DebouncerKey) -> usize {
+        (self.hasher.hash_one(key) as usize) & (NUM_SHARDS - 1)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.0.lock().unwrap().len())
+            .sum()
+    }
+
     pub(super) async fn get_slice_stream<T: Storage>(
         &self,
         storage: Arc<T>,
@@ -95,15 +154,24 @@ impl StreamDebouncer {
         key: DebouncerKey,
         mut reader: OpenSender,
     ) -> Arc<StreamGroup> {
-        let mut registry = self.groups.lock().unwrap();
-        let (groups, inserts_since_cleanup) = &mut *registry;
-        if let Some(group) = groups.get(&key).and_then(Weak::upgrade) {
+        let shard_idx = self.shard_idx(&key);
+        // Declared before the shard guard so that if `group` turns out to be the last strong
+        // reference after `joining_readers.send` fails, its `Drop` (which locks the same shard)
+        // runs strictly after `groups` is unlocked.
+        let mut _stale_group: Option<Arc<StreamGroup>> = None;
+
+        let mut groups = self.shards[shard_idx].0.lock().unwrap();
+        if let Some(group) = groups.get(&key).and_then(|entry| entry.group.upgrade()) {
             match group.joining_readers.send(reader) {
                 Ok(()) => return group,
                 // The producer closed registration.
-                Err(error) => reader = error.0,
+                Err(error) => {
+                    reader = error.0;
+                    _stale_group = Some(group);
+                }
             }
         }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let join_deadline = Instant::now() + JOIN_WINDOW;
         let (joining_readers_sender, joining_readers_receiver) = mpsc::unbounded_channel();
         joining_readers_sender
@@ -121,14 +189,20 @@ impl StreamDebouncer {
         let group = Arc::new(StreamGroup {
             _producer_task: AbortOnDropHandle::new(task),
             joining_readers: joining_readers_sender,
+            _remove_on_drop: StreamRemoveOnDrop {
+                shards: Arc::clone(&self.shards),
+                shard_idx,
+                key: Some(key.clone()),
+                id,
+            },
         });
-        groups.insert(key, Arc::downgrade(&group));
-        // Finished and cancelled groups leave dead weak references to reclaim periodically.
-        *inserts_since_cleanup += 1;
-        if *inserts_since_cleanup > CLEANUP_INTERVAL {
-            *inserts_since_cleanup = 0;
-            groups.retain(|_, group| group.strong_count() != 0);
-        }
+        groups.insert(
+            key,
+            StreamEntry {
+                id,
+                group: Arc::downgrade(&group),
+            },
+        );
         group
     }
 }
@@ -349,5 +423,45 @@ mod tests {
                 .kind(),
             StorageErrorKind::Internal
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_reclaims_entries_on_drop_and_stale_group_no_deadlock() {
+        let mut backend = MockStorage::default();
+        backend
+            .expect_get_slice_stream()
+            .times(2)
+            .returning(|_, _| Ok(Box::new(io::Cursor::new(b"ok".to_vec()))));
+        let storage = DebouncedStorage::new(backend);
+
+        // Cancelled open immediately removes its entry on drop.
+        let mut cancelled = Box::pin(storage.get_slice_stream(Path::new("cancel"), 0..2));
+        assert!(poll!(&mut cancelled).is_pending());
+        assert_eq!(storage.stream_debouncer.len(), 1);
+        drop(cancelled);
+        assert_eq!(storage.stream_debouncer.len(), 0);
+
+        // Open first stream and let its registration window close while keeping the reader alive.
+        let reader1 = storage
+            .get_slice_stream(Path::new("same"), 0..2)
+            .await
+            .unwrap();
+        assert_eq!(storage.stream_debouncer.len(), 1);
+
+        // A second caller hits the closed registration channel (`Err`), replaces the entry,
+        // and does not deadlock even if the previous group is dropped concurrently.
+        let reader2 = storage
+            .get_slice_stream(Path::new("same"), 0..2)
+            .await
+            .unwrap();
+        assert_eq!(storage.stream_debouncer.len(), 1);
+
+        // Dropping reader1 (old ID) must not evict reader2's active entry.
+        drop(reader1);
+        assert_eq!(storage.stream_debouncer.len(), 1);
+
+        // Dropping reader2 cleans up the remaining entry.
+        drop(reader2);
+        assert_eq!(storage.stream_debouncer.len(), 0);
     }
 }
