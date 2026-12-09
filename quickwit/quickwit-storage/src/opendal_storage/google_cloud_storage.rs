@@ -28,7 +28,7 @@ use reqsign_google::{
 use tracing::info;
 
 use super::OpendalStorage;
-use crate::debouncer::DebouncedStorage;
+use crate::debounced_storage::DebouncedStorage;
 use crate::{Storage, StorageFactory, StorageResolverError};
 
 // Matches opendal's DEFAULT_GCS_SCOPE, which is more restrictive than `cloud-platform` used by

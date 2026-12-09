@@ -275,7 +275,7 @@ mod tests {
 
     use super::*;
     use crate::MockStorage;
-    use crate::debouncer::DebouncedStorage;
+    use crate::debounced_storage::DebouncedStorage;
 
     #[tokio::test(start_paused = true)]
     async fn test_groups_by_path_range_and_fixed_window() {
