@@ -169,7 +169,10 @@ impl CounterVecOps for MetricVec {
         let CreateMetric::Counter(create) = self.declaration.create_metric else {
             panic!("expected counter: {}", self.declaration.feuer_name);
         };
-        create(self.cache_name, label_values)
+        let counter = create(self.cache_name, label_values);
+        // Preserve zero baselines for pre-created Feuer counters (e.g. error outcomes).
+        counter.increase(0);
+        counter
     }
 }
 

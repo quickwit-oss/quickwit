@@ -358,12 +358,19 @@ fn test_native_memory_registration_and_values_without_runtime() {
         "quickwit_feuer_memory_entries",
         "quickwit_feuer_memory_used_bytes",
         "quickwit_feuer_memory_operations_total",
+        "quickwit_feuer_memory_eviction_triggering_insertions_total",
         "quickwit_feuer_lookup_total",
         "quickwit_feuer_lookup_bytes_total",
         "quickwit_feuer_insert_size_bytes",
         "quickwit_feuer_admission_filter_total",
     ]
-    .into();
+    .into_iter()
+    .chain(
+        cfg!(target_os = "linux")
+            .then_some("quickwit_feuer_disk_write_queue_total")
+            .into_iter(),
+    )
+    .collect();
     assert_eq!(names, expected);
     let hit = ::metrics::Key::from_parts(
         "quickwit_feuer_lookup_total",
@@ -384,6 +391,66 @@ fn test_native_memory_registration_and_values_without_runtime() {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct RecordingRegistry {
+    inner: QuickwitMetricsRegistry,
+    registered: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl RegistryOps for RecordingRegistry {
+    fn register_counter_vec(
+        &self,
+        name: Cow<'static, str>,
+        desc: Cow<'static, str>,
+        label_names: &'static [&'static str],
+    ) -> BoxedCounterVec {
+        self.registered
+            .lock()
+            .unwrap()
+            .insert(Declaration::lookup(&name).quickwit_name.to_string());
+        self.inner.register_counter_vec(name, desc, label_names)
+    }
+
+    fn register_gauge_vec(
+        &self,
+        name: Cow<'static, str>,
+        desc: Cow<'static, str>,
+        label_names: &'static [&'static str],
+    ) -> BoxedGaugeVec {
+        self.registered
+            .lock()
+            .unwrap()
+            .insert(Declaration::lookup(&name).quickwit_name.to_string());
+        self.inner.register_gauge_vec(name, desc, label_names)
+    }
+
+    fn register_histogram_vec(
+        &self,
+        name: Cow<'static, str>,
+        desc: Cow<'static, str>,
+        label_names: &'static [&'static str],
+    ) -> BoxedHistogramVec {
+        self.inner.register_histogram_vec(name, desc, label_names)
+    }
+
+    fn register_histogram_vec_with_buckets(
+        &self,
+        name: Cow<'static, str>,
+        desc: Cow<'static, str>,
+        label_names: &'static [&'static str],
+        buckets: Vec<f64>,
+    ) -> BoxedHistogramVec {
+        self.registered
+            .lock()
+            .unwrap()
+            .insert(Declaration::lookup(&name).quickwit_name.to_string());
+        self.inner
+            .register_histogram_vec_with_buckets(name, desc, label_names, buckets)
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_native_disk_registration_matches_complete_inventory() {
     let recorder = DebuggingRecorder::new();
@@ -391,19 +458,30 @@ async fn test_native_disk_registration_matches_complete_inventory() {
     let _guard = ::metrics::set_default_local_recorder(&recorder);
     let directory = tempfile::tempdir().unwrap();
     let cache_name = "metrics_native_disk";
-    // Opening validates every Feuer metric name, description, kind, labels, and buckets against
-    // `DECLARATIONS`.
-    let _cache = crate::FeuerIoQueues::default()
-        .open(
-            &super::super::config_for_test(directory.path()),
-            "metrics_cache",
-            cache_name,
-            std::sync::Arc::new(feuer::FetchCostScorer::default()),
-            0,
-            1024 * 1024,
-        )
+    let registered = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let registry: mixtrics::metrics::BoxedRegistry = Box::new(RecordingRegistry {
+        inner: QuickwitMetricsRegistry { cache_name },
+        registered: registered.clone(),
+    });
+    let queues = feuer::IoQueues::with_config(feuer::IoQueuesConfig {
+        fallthrough_waiters: 256,
+    })
+    .unwrap();
+    let _cache = feuer::Cache::builder()
+        .directory(directory.path())
+        .disk_capacity(2 * 1024 * 1024)
+        .memory_capacity(1024 * 1024)
+        .file_name("metrics_cache")
+        .with_metrics(&registry)
+        .with_io_queues(queues)
+        .open()
         .unwrap();
     // Ensure all emitted series belong to `cache_name` and no untagged parents were emitted.
-    let values = cache_metrics(&snapshotter, &[cache_name]);
-    assert!(!values.is_empty());
+    let _ = cache_metrics(&snapshotter, &[cache_name]);
+    let actual: HashSet<String> = registered.lock().unwrap().clone();
+    let expected: HashSet<String> = DECLARATIONS
+        .iter()
+        .map(|declaration| declaration.quickwit_name.to_string())
+        .collect();
+    assert_eq!(actual, expected);
 }
