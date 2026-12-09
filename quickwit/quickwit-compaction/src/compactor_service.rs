@@ -98,6 +98,7 @@ pub struct CompactorService {
     // Scratch directory root (<data_dir>/compaction/).
     compaction_root_directory: TempDirectory,
     last_status_check_at: Instant,
+    pending_failures: Vec<CompactionFailure>,
 }
 
 impl CompactorService {
@@ -140,6 +141,7 @@ impl CompactorService {
             event_broker,
             compaction_root_directory,
             last_status_check_at: Instant::now(),
+            pending_failures: Vec::new(),
         }
     }
 
@@ -174,6 +176,7 @@ impl CompactorService {
         let request = self.build_report_status_request(&statuses);
         match self.planner_client.report_status(request).await {
             Ok(response) => {
+                self.pending_failures.clear();
                 self.process_new_tasks(response.new_tasks, ctx.spawn_ctx())
                     .await;
                 self.check_decommissioning_status();
@@ -210,6 +213,10 @@ impl CompactorService {
             let task_id = assignment.task_id.clone();
             if let Err(error) = self.spawn_task(assignment, spawn_ctx).await {
                 error!(%task_id, %error, "failed to spawn compaction task");
+                self.pending_failures.push(CompactionFailure {
+                    task_id,
+                    error_message: error.to_string(),
+                });
             }
         }
         let available_slots = self
@@ -267,6 +274,16 @@ impl CompactorService {
             .map(|json| serde_json::from_str(json))
             .collect::<Result<Vec<SplitMetadata>, _>>()?;
         let doc_mapping: DocMapping = serde_json::from_str(&assignment.doc_mapping_json)?;
+        for split in &splits {
+            anyhow::ensure!(
+                split.doc_mapping_uid == doc_mapping.doc_mapping_uid,
+                "split `{}` has doc_mapping_uid `{}` which does not match task doc_mapping_uid \
+                 `{}`",
+                split.split_id,
+                split.doc_mapping_uid,
+                doc_mapping.doc_mapping_uid,
+            );
+        }
         let search_settings: SearchSettings =
             serde_json::from_str(&assignment.search_settings_json)?;
         let indexing_settings: IndexingSettings =
@@ -365,6 +382,7 @@ impl CompactorService {
                 }
             }
         }
+        failures.extend(self.pending_failures.iter().cloned());
 
         ReportStatusRequest {
             node_id: self.node_id.to_string(),
@@ -1039,6 +1057,52 @@ mod tests {
         assert!(report_count.load(Ordering::Relaxed) >= 2);
         assert!(mailbox.ask(Healthz).await.unwrap());
 
+        universe.assert_quit().await;
+    }
+
+    #[tokio::test]
+    async fn test_build_compaction_pipeline_rejects_doc_mapping_uid_mismatch() {
+        let compactor_service = test_compactor_service(4);
+        let scratch = TempDirectory::for_test;
+
+        let mut assignment = test_assignment("t-mismatch", &["s1"]);
+        let mut split = SplitMetadata::for_test(SplitId::from("s1"));
+        split.doc_mapping_uid = quickwit_proto::types::DocMappingUid::for_test(42);
+        assignment.splits_metadata_json = vec![serde_json::to_string(&split).unwrap()];
+
+        let err = compactor_service
+            .build_compaction_pipeline(assignment, scratch())
+            .await
+            .err()
+            .expect("mismatched doc_mapping_uid should fail gracefully");
+        assert!(
+            err.to_string().contains("doc_mapping_uid"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_process_new_tasks_reports_failure_on_doc_mapping_mismatch() {
+        let universe = Universe::new();
+        let mut service = test_compactor_service(4);
+
+        let mut assignment = test_assignment("t-mismatch", &["s1"]);
+        let mut split = SplitMetadata::for_test(SplitId::from("s1"));
+        split.doc_mapping_uid = quickwit_proto::types::DocMappingUid::for_test(42);
+        assignment.splits_metadata_json = vec![serde_json::to_string(&split).unwrap()];
+
+        service
+            .process_new_tasks(vec![assignment], universe.spawn_ctx())
+            .await;
+
+        let request = service.build_report_status_request(&[]);
+        assert_eq!(request.failures.len(), 1);
+        assert_eq!(request.failures[0].task_id, "t-mismatch");
+        assert!(
+            request.failures[0]
+                .error_message
+                .contains("doc_mapping_uid")
+        );
         universe.assert_quit().await;
     }
 }

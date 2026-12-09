@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use quickwit_config::{IndexConfig, build_doc_mapper};
-use quickwit_doc_mapper::DocMapper;
+use quickwit_doc_mapper::DocMapping;
 use quickwit_indexing::merge_policy::{MergePolicy, merge_policy_from_settings};
 use quickwit_metastore::{IndexMetadataResponseExt, SplitMaturity, SplitMetadata};
 use quickwit_metrics::{counter, label_values};
@@ -26,12 +26,15 @@ use tracing::error;
 
 use crate::planner::metrics::{METASTORE_ERRORS, OPERATION};
 
+const MAX_UNKNOWN_DOC_MAPPING_UIDS: usize = 1024;
+
 /// Everything the planner needs to know about a single index.
 #[derive(Debug)]
 pub struct IndexEntry {
     config: IndexConfig,
     merge_policy: Arc<dyn MergePolicy>,
-    doc_mappers: HashMap<DocMappingUid, Arc<DocMapper>>,
+    doc_mappings: HashMap<DocMappingUid, DocMapping>,
+    unknown_doc_mapping_uids: HashSet<DocMappingUid>,
 }
 
 impl IndexEntry {
@@ -47,9 +50,10 @@ impl IndexEntry {
         &*self.merge_policy
     }
 
-    pub fn doc_mapping_json(&self) -> String {
-        serde_json::to_string(&self.config.doc_mapping)
-            .expect("doc mapping serialization should not fail")
+    pub fn doc_mapping_json_for(&self, doc_mapping_uid: &DocMappingUid) -> Option<String> {
+        self.doc_mappings.get(doc_mapping_uid).map(|doc_mapping| {
+            serde_json::to_string(doc_mapping).expect("doc mapping serialization should not fail")
+        })
     }
 
     pub fn search_settings_json(&self) -> String {
@@ -114,33 +118,52 @@ impl IndexConfigMetastore {
 
         let index_metadata = response.deserialize_index_metadata()?;
 
-        let doc_mapper = build_doc_mapper(
+        let _doc_mapper = build_doc_mapper(
             &index_metadata.index_config.doc_mapping,
             &index_metadata.index_config.search_settings,
         )?;
         let merge_policy =
             merge_policy_from_settings(&index_metadata.index_config.indexing_settings);
+        let fetched_doc_mapping = index_metadata.index_config.doc_mapping.clone();
+        let fetched_uid = fetched_doc_mapping.doc_mapping_uid;
 
-        let mut doc_mappers = HashMap::new();
-        doc_mappers.insert(*doc_mapping_uid, doc_mapper);
-        let entry = IndexEntry {
-            config: index_metadata.index_config,
-            merge_policy,
-            doc_mappers,
-        };
-        self.indexes.insert(index_uid.clone(), entry);
+        let entry = self
+            .indexes
+            .entry(index_uid.clone())
+            .or_insert_with(|| IndexEntry {
+                config: index_metadata.index_config.clone(),
+                merge_policy: merge_policy.clone(),
+                doc_mappings: HashMap::new(),
+                unknown_doc_mapping_uids: HashSet::new(),
+            });
+        entry.config = index_metadata.index_config;
+        entry.merge_policy = merge_policy;
+        entry.doc_mappings.insert(fetched_uid, fetched_doc_mapping);
+        entry.unknown_doc_mapping_uids.remove(&fetched_uid);
+        if !entry.doc_mappings.contains_key(doc_mapping_uid)
+            && entry.unknown_doc_mapping_uids.len() < MAX_UNKNOWN_DOC_MAPPING_UIDS
+        {
+            entry.unknown_doc_mapping_uids.insert(*doc_mapping_uid);
+        }
         Ok(())
     }
 
-    /// Gets the index entry, fetching from the metastore if not cached.
+    /// Gets the index entry, fetching from the metastore if `doc_mapping_uid`
+    /// has not been observed or marked unknown yet.
     pub async fn get_or_fetch(
         &mut self,
         index_uid: &IndexUid,
         doc_mapping_uid: &DocMappingUid,
     ) -> anyhow::Result<&IndexEntry> {
-        match self.indexes.get(index_uid) {
-            Some(entry) if entry.doc_mappers.contains_key(doc_mapping_uid) => {}
-            _ => self.fetch_index_config(index_uid, doc_mapping_uid).await?,
+        let should_fetch = match self.indexes.get(index_uid) {
+            Some(entry) => {
+                !entry.doc_mappings.contains_key(doc_mapping_uid)
+                    && !entry.unknown_doc_mapping_uids.contains(doc_mapping_uid)
+            }
+            None => true,
+        };
+        if should_fetch {
+            self.fetch_index_config(index_uid, doc_mapping_uid).await?;
         }
         Ok(&self.indexes[index_uid])
     }
@@ -190,7 +213,7 @@ mod tests {
             .get_or_fetch(&index_uid, &doc_mapping_uid)
             .await
             .unwrap();
-        assert!(!entry.doc_mapping_json().is_empty());
+        assert!(entry.doc_mapping_json_for(&doc_mapping_uid).is_some());
         assert!(!entry.search_settings_json().is_empty());
         assert!(!entry.indexing_settings_json().is_empty());
         assert!(!entry.index_storage_uri().is_empty());
@@ -315,5 +338,73 @@ mod tests {
 
         // Default test index has no retention policy.
         assert!(entry.retention_policy_json().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_preserves_previous_doc_mapping_versions_in_memory() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let uid_v1 = DocMappingUid::for_test(1);
+        let uid_v2 = DocMappingUid::for_test(2);
+
+        let mut meta_v1 = test_index_metadata();
+        meta_v1.index_config.doc_mapping.doc_mapping_uid = uid_v1;
+        let resp_v1 = test_index_metadata_response(&meta_v1);
+
+        let mut meta_v2 = test_index_metadata();
+        meta_v2.index_config.doc_mapping.doc_mapping_uid = uid_v2;
+        let resp_v2 = test_index_metadata_response(&meta_v2);
+
+        let index_uid = meta_v1.index_uid.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_index_metadata().times(2).returning(move |_| {
+            match calls_clone.fetch_add(1, Ordering::Relaxed) {
+                0 => Ok(resp_v1.clone()),
+                _ => Ok(resp_v2.clone()),
+            }
+        });
+
+        let mut store = IndexConfigMetastore::new(MetastoreServiceClient::from_mock(mock));
+
+        store.get_or_fetch(&index_uid, &uid_v1).await.unwrap();
+        store.get_or_fetch(&index_uid, &uid_v2).await.unwrap();
+
+        let entry = store.get(&index_uid).unwrap();
+        let dm_v1: DocMapping =
+            serde_json::from_str(&entry.doc_mapping_json_for(&uid_v1).unwrap()).unwrap();
+        let dm_v2: DocMapping =
+            serde_json::from_str(&entry.doc_mapping_json_for(&uid_v2).unwrap()).unwrap();
+        assert_eq!(dm_v1.doc_mapping_uid, uid_v1);
+        assert_eq!(dm_v2.doc_mapping_uid, uid_v2);
+    }
+
+    #[tokio::test]
+    async fn test_unknown_doc_mapping_uid_is_not_aliased_to_latest() {
+        let uid_latest = DocMappingUid::for_test(2);
+        let uid_missing = DocMappingUid::for_test(99);
+
+        let mut metadata = test_index_metadata();
+        metadata.index_config.doc_mapping.doc_mapping_uid = uid_latest;
+        let response = test_index_metadata_response(&metadata);
+        let index_uid = metadata.index_uid.clone();
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_index_metadata()
+            .times(1)
+            .returning(move |_| Ok(response.clone()));
+
+        let mut store = IndexConfigMetastore::new(MetastoreServiceClient::from_mock(mock));
+
+        let entry = store.get_or_fetch(&index_uid, &uid_missing).await.unwrap();
+        assert!(entry.doc_mapping_json_for(&uid_missing).is_none());
+        assert!(entry.doc_mapping_json_for(&uid_latest).is_some());
+
+        // Second lookup for the same missing UID does not re-query metastore.
+        let entry = store.get_or_fetch(&index_uid, &uid_missing).await.unwrap();
+        assert!(entry.doc_mapping_json_for(&uid_missing).is_none());
     }
 }

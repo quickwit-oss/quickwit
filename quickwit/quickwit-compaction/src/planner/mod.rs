@@ -23,7 +23,7 @@ use std::collections::BinaryHeap;
 pub use compaction_planner::CompactionPlanner;
 use quickwit_indexing::merge_policy::{MergeOperation, compute_merge_score};
 use quickwit_metrics::{gauge, label_values};
-use quickwit_proto::types::{IndexUid, SourceId};
+use quickwit_proto::types::{DocMappingUid, IndexUid, SourceId};
 
 use crate::planner::metrics::{PENDING_MERGE_OPERATIONS, SOURCE_UID_MERGE_LEVEL};
 use crate::source_uid_metrics_label;
@@ -34,6 +34,7 @@ pub(super) struct PendingMerge {
     pub(super) operation: MergeOperation,
     pub(super) index_uid: IndexUid,
     pub(super) source_id: SourceId,
+    pub(super) doc_mapping_uid: DocMappingUid,
     pub(super) priority_score: u64,
 }
 
@@ -45,6 +46,7 @@ impl PendingMerge {
             .expect("merge operation must have splits");
         let index_uid = first_split.index_uid.clone();
         let source_id = first_split.source_id.clone();
+        let doc_mapping_uid = first_split.doc_mapping_uid;
         let total_num_bytes: u64 = operation
             .splits
             .iter()
@@ -55,6 +57,7 @@ impl PendingMerge {
             operation,
             index_uid,
             source_id,
+            doc_mapping_uid,
             priority_score,
         }
     }

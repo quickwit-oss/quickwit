@@ -32,7 +32,7 @@ use quickwit_proto::compaction::{
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
 use quickwit_proto::types::NodeId;
 use time::OffsetDateTime;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use ulid::Ulid;
 
 use super::PendingMerge;
@@ -189,6 +189,18 @@ impl CompactionPlanner {
             if index_entry.is_split_mature(&split.split_metadata) {
                 continue;
             }
+            if index_entry
+                .doc_mapping_json_for(&split.split_metadata.doc_mapping_uid)
+                .is_none()
+            {
+                warn!(
+                    split_id=%split.split_metadata.split_id,
+                    index_uid=%split.split_metadata.index_uid,
+                    doc_mapping_uid=%split.split_metadata.doc_mapping_uid,
+                    "doc mapping version not found for split, skipping compaction scheduling"
+                );
+                continue;
+            }
             self.state.track_split(split.split_metadata);
         }
     }
@@ -249,7 +261,18 @@ impl CompactionPlanner {
                 error!(index_uid=%merge_op.index_uid, "index config not found for pending operation, skipping");
                 continue;
             };
-            let assignment = build_task_assignment(&task_id, index_entry, &merge_op);
+            let Some(doc_mapping_json) =
+                index_entry.doc_mapping_json_for(&merge_op.doc_mapping_uid)
+            else {
+                error!(
+                    index_uid=%merge_op.index_uid,
+                    doc_mapping_uid=%merge_op.doc_mapping_uid,
+                    "doc mapping version not found for pending operation, skipping"
+                );
+                continue;
+            };
+            let assignment =
+                build_task_assignment(&task_id, index_entry, doc_mapping_json, &merge_op);
 
             let split_ids = merge_op
                 .operation
@@ -282,6 +305,7 @@ fn emit_metastore_scan_metrics(new_splits: &[Split]) {
 fn build_task_assignment(
     task_id: &str,
     index_entry: &IndexEntry,
+    doc_mapping_json: String,
     merge_op: &PendingMerge,
 ) -> MergeTaskAssignment {
     let splits_metadata_json = merge_op
@@ -295,7 +319,7 @@ fn build_task_assignment(
     MergeTaskAssignment {
         task_id: task_id.to_string(),
         splits_metadata_json,
-        doc_mapping_json: index_entry.doc_mapping_json(),
+        doc_mapping_json,
         search_settings_json: index_entry.search_settings_json(),
         indexing_settings_json: index_entry.indexing_settings_json(),
         retention_policy_json: index_entry.retention_policy_json(),
@@ -792,5 +816,119 @@ mod tests {
 
         drop(new_indexer_1);
         drop(new_indexer_2);
+    }
+
+    #[tokio::test]
+    async fn test_assign_tasks_uses_partition_doc_mapping_after_schema_update() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use quickwit_doc_mapper::DocMapping;
+        use quickwit_proto::types::DocMappingUid;
+
+        let uid_v1 = DocMappingUid::for_test(1);
+        let uid_v2 = DocMappingUid::for_test(2);
+
+        let mut meta_v1 = test_index_metadata_with_merge_factor_2();
+        meta_v1.index_config.doc_mapping.doc_mapping_uid = uid_v1;
+        let resp_v1 = test_index_metadata_response(&meta_v1);
+
+        let mut meta_v2 = test_index_metadata_with_merge_factor_2();
+        meta_v2.index_config.doc_mapping.doc_mapping_uid = uid_v2;
+        let resp_v2 = test_index_metadata_response(&meta_v2);
+
+        let index_uid = meta_v1.index_uid.clone();
+
+        let mut s1_v1 = test_split("s1-v1", &index_uid, 1000);
+        s1_v1.split_metadata.doc_mapping_uid = uid_v1;
+        let mut s2_v1 = test_split("s2-v1", &index_uid, 2000);
+        s2_v1.split_metadata.doc_mapping_uid = uid_v1;
+
+        let mut s1_v2 = test_split("s1-v2", &index_uid, 3000);
+        s1_v2.split_metadata.doc_mapping_uid = uid_v2;
+        let mut s2_v2 = test_split("s2-v2", &index_uid, 4000);
+        s2_v2.split_metadata.doc_mapping_uid = uid_v2;
+
+        let tick = Arc::new(AtomicUsize::new(0));
+        let tick_lists = tick.clone();
+        let tick_meta = tick.clone();
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().times(2).returning(move |_| {
+            let batch = match tick_lists.fetch_add(1, Ordering::Relaxed) {
+                0 => vec![s1_v1.clone(), s2_v1.clone()],
+                _ => vec![s1_v2.clone(), s2_v2.clone()],
+            };
+            let response = ListSplitsResponse::try_from_splits(batch).unwrap();
+            Ok(ServiceStream::from(vec![Ok(response)]))
+        });
+        mock.expect_index_metadata().times(2).returning(move |_| {
+            let resp = match tick_meta.load(Ordering::Relaxed) {
+                1 => resp_v1.clone(),
+                _ => resp_v2.clone(),
+            };
+            Ok(resp)
+        });
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+
+        planner.scan_and_plan().await.unwrap();
+        planner.scan_and_plan().await.unwrap();
+
+        let assignments = planner.assign_tasks(&NodeId::from_str("worker-1"), 10);
+        assert_eq!(assignments.len(), 2);
+
+        for assignment in assignments {
+            let dm: DocMapping = serde_json::from_str(&assignment.doc_mapping_json).unwrap();
+            for split_json in &assignment.splits_metadata_json {
+                let split: SplitMetadata = serde_json::from_str(split_json).unwrap();
+                assert_eq!(dm.doc_mapping_uid, split.doc_mapping_uid);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ingest_splits_skips_splits_with_unknown_doc_mapping_uid() {
+        use quickwit_proto::types::DocMappingUid;
+
+        let uid_latest = DocMappingUid::for_test(2);
+        let uid_missing = DocMappingUid::for_test(99);
+
+        let mut metadata = test_index_metadata_with_merge_factor_2();
+        metadata.index_config.doc_mapping.doc_mapping_uid = uid_latest;
+        let response = test_index_metadata_response(&metadata);
+        let index_uid = metadata.index_uid.clone();
+
+        let mut s1 = test_split("old-1", &index_uid, 1000);
+        s1.split_metadata.doc_mapping_uid = uid_missing;
+        let mut s2 = test_split("old-2", &index_uid, 2000);
+        s2.split_metadata.doc_mapping_uid = uid_missing;
+        let splits = vec![s1, s2];
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().returning(move |_| {
+            let response = ListSplitsResponse::try_from_splits(splits.clone()).unwrap();
+            Ok(ServiceStream::from(vec![Ok(response)]))
+        });
+        mock.expect_index_metadata()
+            .times(1)
+            .returning(move |_| Ok(response.clone()));
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+
+        planner.scan_and_plan().await.unwrap();
+        assert!(!planner.state.is_split_tracked("old-1"));
+        assert!(!planner.state.is_split_tracked("old-2"));
+        assert!(
+            planner
+                .assign_tasks(&NodeId::from_str("worker-1"), 10)
+                .is_empty()
+        );
     }
 }
