@@ -158,29 +158,6 @@ impl RegistryOps for QuickwitMetricsRegistry {
     }
 }
 
-#[cfg(test)]
-static REGISTERED_KEYS: std::sync::Mutex<Vec<::metrics::Key>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-fn record_registered_key(
-    declaration: &'static Declaration,
-    cache_name: &'static str,
-    label_values: &[Cow<'static, str>],
-) {
-    let mut labels = Vec::with_capacity(declaration.label_names.len() + 1);
-    labels.push(::metrics::Label::new("cache", cache_name));
-    for (&name, value) in declaration.label_names.iter().zip(label_values.iter()) {
-        labels.push(::metrics::Label::new(name, value.clone().into_owned()));
-    }
-    REGISTERED_KEYS
-        .lock()
-        .unwrap()
-        .push(::metrics::Key::from_parts(
-            declaration.quickwit_name,
-            labels,
-        ));
-}
-
 #[derive(Debug)]
 struct MetricVec {
     declaration: &'static Declaration,
@@ -193,7 +170,7 @@ impl CounterVecOps for MetricVec {
             panic!("expected counter: {}", self.declaration.feuer_name);
         };
         #[cfg(test)]
-        record_registered_key(self.declaration, self.cache_name, label_values);
+        tests::record_registered_key(self.declaration, self.cache_name, label_values);
         create(self.cache_name, label_values)
     }
 }
@@ -204,7 +181,7 @@ impl GaugeVecOps for MetricVec {
             panic!("expected gauge: {}", self.declaration.feuer_name);
         };
         #[cfg(test)]
-        record_registered_key(self.declaration, self.cache_name, label_values);
+        tests::record_registered_key(self.declaration, self.cache_name, label_values);
         create(self.cache_name, label_values)
     }
 }
@@ -215,7 +192,7 @@ impl HistogramVecOps for MetricVec {
             panic!("expected histogram: {}", self.declaration.feuer_name);
         };
         #[cfg(test)]
-        record_registered_key(self.declaration, self.cache_name, label_values);
+        tests::record_registered_key(self.declaration, self.cache_name, label_values);
         create(self.cache_name, label_values)
     }
 }

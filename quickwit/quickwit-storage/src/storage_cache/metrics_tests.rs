@@ -106,6 +106,27 @@ fn cache_metrics(
     cache_metrics
 }
 
+static REGISTERED_KEYS: std::sync::Mutex<Vec<::metrics::Key>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn record_registered_key(
+    declaration: &'static Declaration,
+    cache_name: &'static str,
+    label_values: &[Cow<'static, str>],
+) {
+    let mut labels = Vec::with_capacity(declaration.label_names.len() + 1);
+    labels.push(::metrics::Label::new("cache", cache_name));
+    for (&name, value) in declaration.label_names.iter().zip(label_values.iter()) {
+        labels.push(::metrics::Label::new(name, value.clone().into_owned()));
+    }
+    REGISTERED_KEYS
+        .lock()
+        .unwrap()
+        .push(::metrics::Key::from_parts(
+            declaration.quickwit_name,
+            labels,
+        ));
+}
+
 fn registered_cache_keys(cache_name: &str) -> Vec<::metrics::Key> {
     REGISTERED_KEYS
         .lock()
