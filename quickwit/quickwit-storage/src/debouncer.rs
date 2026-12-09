@@ -18,7 +18,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use ahash::HashMap;
 use async_trait::async_trait;
@@ -48,8 +48,14 @@ struct DebouncerEntry<V> {
 
 type DebouncerShard<K, V> = Mutex<HashMap<K, DebouncerEntry<V>>>;
 
+struct AsyncDebouncerInner<K, V> {
+    hasher: ahash::RandomState,
+    shards: [DebouncerShard<K, V>; NUM_SHARDS],
+    next_id: AtomicU64,
+}
+
 struct RemoveOnDrop<K: Hash + Eq, V> {
-    shards: Arc<[DebouncerShard<K, V>; NUM_SHARDS]>,
+    inner: Weak<AsyncDebouncerInner<K, V>>,
     shard_idx: usize,
     key: Option<K>,
     id: u64,
@@ -60,7 +66,10 @@ impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
         let Some(key) = self.key.take() else {
             return;
         };
-        let Ok(mut shard) = self.shards[self.shard_idx].lock() else {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let Ok(mut shard) = inner.shards[self.shard_idx].lock() else {
             return;
         };
         if let HashMapEntry::Occupied(occupied) = shard.entry(key)
@@ -79,17 +88,25 @@ impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
 ///
 /// Since most Futures return an Result<V, Error>, this also encompasses the error.
 pub struct AsyncDebouncer<K, V: Clone> {
-    hasher: ahash::RandomState,
-    shards: Arc<[DebouncerShard<K, V>; NUM_SHARDS]>,
-    next_id: AtomicU64,
+    inner: Arc<AsyncDebouncerInner<K, V>>,
+}
+
+impl<K, V: Clone> Clone for AsyncDebouncer<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
     fn default() -> Self {
         Self {
-            hasher: ahash::RandomState::new(),
-            shards: Arc::new(std::array::from_fn(|_| Mutex::new(HashMap::default()))),
-            next_id: AtomicU64::new(0),
+            inner: Arc::new(AsyncDebouncerInner {
+                hasher: ahash::RandomState::new(),
+                shards: std::array::from_fn(|_| Mutex::new(HashMap::default())),
+                next_id: AtomicU64::new(0),
+            }),
         }
     }
 }
@@ -97,7 +114,8 @@ impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
 impl<K, V: Clone> AsyncDebouncer<K, V> {
     /// Returns the number of entries currently in the debouncing cache across all shards.
     pub fn len(&self) -> usize {
-        self.shards
+        self.inner
+            .shards
             .iter()
             .map(|shard| shard.lock().unwrap().len())
             .sum()
@@ -105,7 +123,8 @@ impl<K, V: Clone> AsyncDebouncer<K, V> {
 
     /// Returns `true` if there are no inflight entries in the debouncing cache.
     pub fn is_empty(&self) -> bool {
-        self.shards
+        self.inner
+            .shards
             .iter()
             .all(|shard| shard.lock().unwrap().is_empty())
     }
@@ -114,7 +133,7 @@ impl<K, V: Clone> AsyncDebouncer<K, V> {
 impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + Send + Sync + 'static> AsyncDebouncer<K, V> {
     #[inline]
     fn shard_idx(&self, key: &K) -> usize {
-        (self.hasher.hash_one(key) as usize) & (NUM_SHARDS - 1)
+        (self.inner.hasher.hash_one(key) as usize) & (NUM_SHARDS - 1)
     }
 
     /// Returns the inflight future for `key`, deduplicating concurrent calls: if a future for
@@ -143,7 +162,7 @@ impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + Send + Sync + 'static> As
         F: Future<Output = V> + Send + 'static,
     {
         let shard_idx = self.shard_idx(&key);
-        let mut shard_guard = self.shards[shard_idx].lock().unwrap();
+        let mut shard_guard = self.inner.shards[shard_idx].lock().unwrap();
 
         // A stale entry whose last `Shared` handle just dropped (before its `RemoveOnDrop` guard
         // acquires this shard lock) fails to upgrade and is safely overwritten with a fresh ID.
@@ -154,10 +173,10 @@ impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + Send + Sync + 'static> As
         // Note that we call build_a_future_fast WHILE holding the shard lock.
         // For this reason, it is crucial to only call this function with a cheap and simple future
         // builder.
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let inner_fut = build_a_future_fast();
         let drop_guard = RemoveOnDrop {
-            shards: Arc::clone(&self.shards),
+            inner: Arc::downgrade(&self.inner),
             shard_idx,
             key: Some(key.clone()),
             id,
@@ -188,10 +207,10 @@ type DebouncerKey = (PathBuf, Range<usize>);
 ///
 /// ==> R3 would return the cached result, although the resource has been deleted.
 pub(crate) struct DebouncedStorage<T> {
-    // wrap both in Arc, because the Future is stored in the cache, which has 'static lifetime
-    // associated
+    // Wrap underlying in Arc, because the Future is stored in the cache, which has 'static
+    // lifetime associated.
     underlying: Arc<T>,
-    slice_debouncer: Arc<AsyncDebouncer<DebouncerKey, StorageResult<OwnedBytes>>>,
+    slice_debouncer: AsyncDebouncer<DebouncerKey, StorageResult<OwnedBytes>>,
     stream_debouncer: StreamDebouncer,
 }
 
@@ -205,7 +224,7 @@ impl<T: Storage> DebouncedStorage<T> {
     pub(crate) fn new(underlying: T) -> Self {
         Self {
             underlying: Arc::new(underlying),
-            slice_debouncer: Arc::new(AsyncDebouncer::default()),
+            slice_debouncer: AsyncDebouncer::default(),
             stream_debouncer: StreamDebouncer::default(),
         }
     }
@@ -230,9 +249,9 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
     }
 
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
-        let (debouncer, underlying) = (self.slice_debouncer.clone(), self.underlying.clone());
+        let underlying = self.underlying.clone();
         let key = (path.to_owned(), range);
-        debouncer
+        self.slice_debouncer
             .get_or_create(key.clone(), || async move {
                 underlying.get_slice(&key.0, key.1).await
             })
@@ -272,9 +291,9 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
     }
 
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
-        let (debouncer, underlying) = (self.slice_debouncer.clone(), self.underlying.clone());
+        let underlying = self.underlying.clone();
         let key = (path.to_owned(), 0..usize::MAX);
-        debouncer
+        self.slice_debouncer
             .get_or_create(
                 key.clone(),
                 || async move { underlying.get_all(&key.0).await },
@@ -491,7 +510,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancellation_task() {
-        let debouncer = Arc::new(AsyncDebouncer::default());
+        let debouncer = AsyncDebouncer::default();
         let load = || async { load_via_fn2().await };
 
         let debouncer_clone = debouncer.clone();
@@ -530,7 +549,7 @@ mod tests {
 
         // Simulate a stale guard dropping after a newer entry already overwrote the same key.
         let stale_guard = RemoveOnDrop {
-            shards: Arc::clone(&debouncer.shards),
+            inner: Arc::downgrade(&debouncer.inner),
             shard_idx,
             key: Some("k".to_owned()),
             id: 0,
@@ -563,13 +582,13 @@ mod tests {
         const KEYS_PER_TASK: usize = 2_500;
         const TOTAL_KEYS: usize = NUM_TASKS * KEYS_PER_TASK;
 
-        let debouncer = Arc::new(AsyncDebouncer::<usize, usize>::default());
+        let debouncer = AsyncDebouncer::<usize, usize>::default();
         let (gate_tx, gate_rx) = watch::channel(false);
 
         // Insert 50,000 live futures concurrently while holding all of them open.
         let mut insert_handles = Vec::with_capacity(NUM_TASKS);
         for task_id in 0..NUM_TASKS {
-            let debouncer = Arc::clone(&debouncer);
+            let debouncer = debouncer.clone();
             let gate_rx = gate_rx.clone();
             insert_handles.push(tokio::spawn(async move {
                 let mut futs = Vec::with_capacity(KEYS_PER_TASK);
