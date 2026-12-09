@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -30,7 +31,7 @@ use quickwit_proto::compaction::{
     CompactionResult, MergeTaskAssignment, ReportStatusRequest, ReportStatusResponse,
 };
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
-use quickwit_proto::types::NodeId;
+use quickwit_proto::types::{NodeId, SplitId};
 use time::OffsetDateTime;
 use tracing::{error, info, warn};
 use ulid::Ulid;
@@ -50,12 +51,21 @@ const SCAN_PAGE_SIZE: usize = 5_000;
 /// It's a sanity max rather than some invariant.
 const MAX_EXCLUDED_SPLIT_IDS: usize = 50_000;
 
+/// Cap on sequential pages fetched in a single tick when skipped splits overflow
+/// `MAX_EXCLUDED_SPLIT_IDS` and fill the leading metastore page.
+const MAX_SCAN_OVERFLOW_PAGES: usize = 16;
+
+const MAX_UNAVAILABLE_MAPPING_SPLITS: usize = 50_000;
+pub(crate) const UNAVAILABLE_MAPPING_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 pub struct CompactionPlanner {
     state: CompactionState,
     index_config_metastore: IndexConfigMetastore,
     metastore: MetastoreServiceClient,
     cluster: Cluster,
+    unavailable_mapping_splits: HashMap<SplitId, Instant>,
+    unavailable_mapping_order: VecDeque<SplitId>,
 }
 
 const SCAN_AND_PLAN_INTERVAL: Duration = Duration::from_secs(5);
@@ -158,7 +168,52 @@ impl CompactionPlanner {
             index_config_metastore: IndexConfigMetastore::new(metastore.clone()),
             metastore,
             cluster,
+            unavailable_mapping_splits: HashMap::new(),
+            unavailable_mapping_order: VecDeque::new(),
         }
+    }
+
+    fn record_unavailable_mapping_split(&mut self, split_id: SplitId, now: Instant) {
+        let retry_at = now + UNAVAILABLE_MAPPING_RETRY_DELAY;
+        if self
+            .unavailable_mapping_splits
+            .insert(split_id.clone(), retry_at)
+            .is_none()
+        {
+            self.unavailable_mapping_order.push_back(split_id);
+            while self.unavailable_mapping_order.len() > MAX_UNAVAILABLE_MAPPING_SPLITS {
+                if let Some(evicted) = self.unavailable_mapping_order.pop_front() {
+                    self.unavailable_mapping_splits.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn release_expired_unavailable_mapping_splits_at(&mut self, now: Instant) {
+        self.unavailable_mapping_splits
+            .retain(|_, retry_at| now < *retry_at);
+        if self.unavailable_mapping_order.len() > self.unavailable_mapping_splits.len() * 2 {
+            self.unavailable_mapping_order
+                .retain(|id| self.unavailable_mapping_splits.contains_key(id));
+        }
+    }
+
+    fn is_split_excluded_from_scan(&self, split_id: &str) -> bool {
+        self.state.is_split_tracked(split_id)
+            || self.unavailable_mapping_splits.contains_key(split_id)
+    }
+
+    fn scan_excluded_split_ids(&self, max_size: usize) -> HashSet<SplitId> {
+        let mut excluded = self.state.tracked_split_ids(max_size);
+        if excluded.len() < max_size {
+            excluded.extend(
+                self.unavailable_mapping_splits
+                    .keys()
+                    .take(max_size - excluded.len())
+                    .cloned(),
+            );
+        }
+        excluded
     }
 
     async fn all_indexers_migrated(&self) -> bool {
@@ -170,17 +225,23 @@ impl CompactionPlanner {
             .all(|node| node.enable_standalone_compactors())
     }
 
+    #[cfg(test)]
     async fn ingest_splits(&mut self, splits: Vec<Split>) {
+        self.ingest_splits_at(splits, Instant::now()).await;
+    }
+
+    async fn ingest_splits_at(&mut self, splits: Vec<Split>, now: Instant) {
         for split in splits {
-            if self
-                .state
-                .is_split_tracked(split.split_metadata.split_id.as_str())
-            {
+            if self.is_split_excluded_from_scan(split.split_metadata.split_id.as_str()) {
                 continue;
             }
             let Ok(index_entry) = self
                 .index_config_metastore
-                .get_for_split(&split.split_metadata)
+                .get_or_fetch_at(
+                    &split.split_metadata.index_uid,
+                    &split.split_metadata.doc_mapping_uid,
+                    now,
+                )
                 .await
             else {
                 error!(split_id=%split.split_metadata.split_id, "failed to load index config, skipping split");
@@ -189,16 +250,14 @@ impl CompactionPlanner {
             if index_entry.is_split_mature(&split.split_metadata) {
                 continue;
             }
-            if index_entry
-                .doc_mapping_json_for(&split.split_metadata.doc_mapping_uid)
-                .is_none()
-            {
+            if !index_entry.has_doc_mapping(&split.split_metadata.doc_mapping_uid) {
                 warn!(
                     split_id=%split.split_metadata.split_id,
                     index_uid=%split.split_metadata.index_uid,
                     doc_mapping_uid=%split.split_metadata.doc_mapping_uid,
                     "doc mapping version not found for split, skipping compaction scheduling"
                 );
+                self.record_unavailable_mapping_split(split.split_metadata.split_id, now);
                 continue;
             }
             self.state.track_split(split.split_metadata);
@@ -206,37 +265,77 @@ impl CompactionPlanner {
     }
 
     async fn scan_metastore(&self) -> Result<Vec<Split>> {
-        let excluded_split_ids = self.state.tracked_split_ids(MAX_EXCLUDED_SPLIT_IDS);
-        let query = ListSplitsQuery::for_all_indexes()
-            .with_split_state(SplitState::Published)
-            .retain_immature(OffsetDateTime::now_utc())
-            .sort_by_maturity_timestamp()
-            .with_limit(SCAN_PAGE_SIZE)
-            .with_excluded_split_ids(excluded_split_ids);
-        let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
-        let splits = self
-            .metastore
-            .list_splits(request)
+        self.scan_metastore_with_limits(SCAN_PAGE_SIZE, MAX_EXCLUDED_SPLIT_IDS)
             .await
-            .inspect_err(|error| {
-                error!(%error, "failed to list splits from metastore");
-                let labels = label_values!(OPERATION => "scan");
-                counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-            })?
-            .collect_splits()
-            .await
-            .inspect_err(|error| {
-                error!(%error, "failed to deserialize splits from metastore");
-                let labels = label_values!(OPERATION => "collect_splits");
-                counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-            })?;
-        emit_metastore_scan_metrics(&splits);
-        Ok(splits)
+    }
+
+    async fn scan_metastore_with_limits(
+        &self,
+        page_size: usize,
+        max_excluded_split_ids: usize,
+    ) -> Result<Vec<Split>> {
+        let excluded_split_ids = self.scan_excluded_split_ids(max_excluded_split_ids);
+        let now = OffsetDateTime::now_utc();
+        let mut collected = Vec::new();
+        let mut seen_split_ids = HashSet::new();
+        let mut offset = 0;
+
+        for _ in 0..MAX_SCAN_OVERFLOW_PAGES {
+            let mut query = ListSplitsQuery::for_all_indexes()
+                .with_split_state(SplitState::Published)
+                .retain_immature(now)
+                .sort_by_maturity_timestamp()
+                .with_limit(page_size)
+                .with_excluded_split_ids(excluded_split_ids.clone());
+            if offset > 0 {
+                query = query.with_offset(offset);
+            }
+            let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
+            let page = self
+                .metastore
+                .list_splits(request)
+                .await
+                .inspect_err(|error| {
+                    error!(%error, "failed to list splits from metastore");
+                    let labels = label_values!(OPERATION => "scan");
+                    counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                })?
+                .collect_splits()
+                .await
+                .inspect_err(|error| {
+                    error!(%error, "failed to deserialize splits from metastore");
+                    let labels = label_values!(OPERATION => "collect_splits");
+                    counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                })?;
+            let page_len = page.len();
+            let mut saw_new_split = false;
+            for split in page {
+                if !seen_split_ids.insert(split.split_metadata.split_id.clone()) {
+                    continue;
+                }
+                saw_new_split = true;
+                if !self.is_split_excluded_from_scan(split.split_metadata.split_id.as_str()) {
+                    collected.push(split);
+                }
+            }
+            if page_len < page_size || collected.len() >= page_size || !saw_new_split {
+                break;
+            }
+            offset += page_len;
+        }
+        collected.truncate(page_size);
+        emit_metastore_scan_metrics(&collected);
+        Ok(collected)
     }
 
     async fn scan_and_plan(&mut self) -> Result<()> {
+        self.scan_and_plan_at(Instant::now()).await
+    }
+
+    pub(crate) async fn scan_and_plan_at(&mut self, now: Instant) -> Result<()> {
+        self.release_expired_unavailable_mapping_splits_at(now);
         let new_splits = self.scan_metastore().await?;
-        self.ingest_splits(new_splits).await;
+        self.ingest_splits_at(new_splits, now).await;
         self.run_merge_policies();
         self.state.emit_metrics();
         Ok(())
@@ -261,9 +360,10 @@ impl CompactionPlanner {
                 error!(index_uid=%merge_op.index_uid, "index config not found for pending operation, skipping");
                 continue;
             };
-            let Some(doc_mapping_json) =
-                index_entry.doc_mapping_json_for(&merge_op.doc_mapping_uid)
-            else {
+            let (Some(doc_mapping_json), Some(search_settings_json)) = (
+                index_entry.doc_mapping_json_for(&merge_op.doc_mapping_uid),
+                index_entry.search_settings_json_for(&merge_op.doc_mapping_uid),
+            ) else {
                 error!(
                     index_uid=%merge_op.index_uid,
                     doc_mapping_uid=%merge_op.doc_mapping_uid,
@@ -271,8 +371,13 @@ impl CompactionPlanner {
                 );
                 continue;
             };
-            let assignment =
-                build_task_assignment(&task_id, index_entry, doc_mapping_json, &merge_op);
+            let assignment = build_task_assignment(
+                &task_id,
+                index_entry,
+                doc_mapping_json,
+                search_settings_json,
+                &merge_op,
+            );
 
             let split_ids = merge_op
                 .operation
@@ -306,6 +411,7 @@ fn build_task_assignment(
     task_id: &str,
     index_entry: &IndexEntry,
     doc_mapping_json: String,
+    search_settings_json: String,
     merge_op: &PendingMerge,
 ) -> MergeTaskAssignment {
     let splits_metadata_json = merge_op
@@ -320,7 +426,7 @@ fn build_task_assignment(
         task_id: task_id.to_string(),
         splits_metadata_json,
         doc_mapping_json,
-        search_settings_json: index_entry.search_settings_json(),
+        search_settings_json,
         indexing_settings_json: index_entry.indexing_settings_json(),
         retention_policy_json: index_entry.retention_policy_json(),
         index_uid: Some(merge_op.index_uid.clone()),
@@ -929,6 +1035,96 @@ mod tests {
             planner
                 .assign_tasks(&NodeId::from_str("worker-1"), 10)
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_mapping_splits_excluded_until_retry_and_discover_other_splits() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use quickwit_proto::types::DocMappingUid;
+
+        let uid_v2 = DocMappingUid::for_test(2);
+        let uid_v1 = DocMappingUid::for_test(1);
+
+        let mut meta_v2 = test_index_metadata_with_merge_factor_2();
+        meta_v2.index_config.doc_mapping.doc_mapping_uid = uid_v2;
+        let resp_v2 = test_index_metadata_response(&meta_v2);
+
+        let mut meta_v1 = test_index_metadata_with_merge_factor_2();
+        meta_v1.index_config.doc_mapping.doc_mapping_uid = uid_v1;
+        let resp_v1 = test_index_metadata_response(&meta_v1);
+        let index_uid = meta_v2.index_uid.clone();
+
+        let mut old_1 = test_split("old-1", &index_uid, 100);
+        old_1.split_metadata.doc_mapping_uid = uid_v1;
+        let mut old_2 = test_split("old-2", &index_uid, 200);
+        old_2.split_metadata.doc_mapping_uid = uid_v1;
+        let mut cur_1 = test_split("cur-1", &index_uid, 300);
+        cur_1.split_metadata.doc_mapping_uid = uid_v2;
+        let mut cur_2 = test_split("cur-2", &index_uid, 400);
+        cur_2.split_metadata.doc_mapping_uid = uid_v2;
+        let all_splits = [old_1, old_2, cur_1, cur_2];
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            let filtered: Vec<Split> = all_splits
+                .iter()
+                .filter(|s| {
+                    !query
+                        .excluded_split_ids
+                        .contains(&s.split_metadata.split_id)
+                })
+                .take(2)
+                .cloned()
+                .collect();
+            let response = ListSplitsResponse::try_from_splits(filtered).unwrap();
+            Ok(ServiceStream::from(vec![Ok(response)]))
+        });
+        let meta_calls = Arc::new(AtomicUsize::new(0));
+        let meta_calls_clone = meta_calls.clone();
+        mock.expect_index_metadata().times(2).returning(move |_| {
+            match meta_calls_clone.fetch_add(1, Ordering::Relaxed) {
+                0 => Ok(resp_v2.clone()),
+                _ => Ok(resp_v1.clone()),
+            }
+        });
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+        let start = Instant::now();
+
+        // Tick 1 sees only [old-1, old-2] (limit 2) and skips them into temporary exclusion.
+        planner.scan_and_plan_at(start).await.unwrap();
+        assert!(planner.unavailable_mapping_splits.contains_key("old-1"));
+        assert!(planner.unavailable_mapping_splits.contains_key("old-2"));
+
+        // Tick 2 excludes old-1/old-2 so cur-1/cur-2 are discovered and scheduled.
+        planner
+            .scan_and_plan_at(start + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            planner
+                .assign_tasks(&NodeId::from_str("worker-1"), 10)
+                .len(),
+            1
+        );
+
+        // After retry delay elapses and schema rolls back to uid_v1, old-1/old-2 are revisited.
+        planner
+            .scan_and_plan_at(start + UNAVAILABLE_MAPPING_RETRY_DELAY)
+            .await
+            .unwrap();
+        assert_eq!(
+            planner
+                .assign_tasks(&NodeId::from_str("worker-1"), 10)
+                .len(),
+            1
         );
     }
 }

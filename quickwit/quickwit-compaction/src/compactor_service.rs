@@ -284,8 +284,11 @@ impl CompactorService {
                 doc_mapping.doc_mapping_uid,
             );
         }
-        let search_settings: SearchSettings =
+        let mut search_settings: SearchSettings =
             serde_json::from_str(&assignment.search_settings_json)?;
+        // Compaction merges splits without using query default fields, so newer search defaults
+        // cannot reject historical doc mapping versions.
+        search_settings.default_search_fields.clear();
         let indexing_settings: IndexingSettings =
             serde_json::from_str(&assignment.indexing_settings_json)?;
         let retention_policy: Option<RetentionPolicy> =
@@ -1104,5 +1107,26 @@ mod tests {
                 .contains("doc_mapping_uid")
         );
         universe.assert_quit().await;
+    }
+
+    #[tokio::test]
+    async fn test_build_compaction_pipeline_ignores_newer_default_search_fields() {
+        let compactor_service = test_compactor_service(4);
+        let scratch = TempDirectory::for_test;
+
+        let mut assignment = test_assignment("t-search-defaults", &["s1"]);
+        let mut search_settings: SearchSettings =
+            serde_json::from_str(&assignment.search_settings_json).unwrap();
+        search_settings.default_search_fields = vec!["new_field_from_v2".to_string()];
+        assignment.search_settings_json = serde_json::to_string(&search_settings).unwrap();
+
+        let mut pipeline = compactor_service
+            .build_compaction_pipeline(assignment, scratch())
+            .await
+            .expect("newer default_search_fields should not block historical merges");
+        assert_eq!(
+            pipeline.pipeline_status_update().task_id,
+            "t-search-defaults"
+        );
     }
 }
