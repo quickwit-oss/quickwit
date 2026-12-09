@@ -227,7 +227,7 @@ impl QuickwitServices {
 async fn balance_channel_for_service(
     cluster: &Cluster,
     service: QuickwitService,
-) -> BalanceChannel<SocketAddr> {
+) -> BalanceChannel {
     let cluster_change_stream = cluster.change_stream();
     let service_change_stream = cluster_change_stream.filter_map(move |cluster_change| {
         Box::pin(async move {
@@ -299,8 +299,8 @@ async fn get_compaction_planner_client_if_needed(
     // Compactor-only node: connect to the planner on a remote janitor.
     let balance_channel = balance_channel_for_service(cluster, QuickwitService::Janitor).await;
     let found = balance_channel
-        .wait_for(COMPACTION_SERVICE_DISCOVERY_TIMEOUT, |connections| {
-            !connections.is_empty()
+        .wait_for(COMPACTION_SERVICE_DISCOVERY_TIMEOUT, |num_connections| {
+            num_connections > 0
         })
         .await;
     if !found {
@@ -357,7 +357,7 @@ async fn start_ingest_client_if_needed(
 ) -> anyhow::Result<IngestServiceClient> {
     if disable_ingest_v1() {
         debug!("returning no-op ingest service because ingest v1 is disabled");
-        let (balance_channel, _change_tx) = BalanceChannel::new();
+        let (balance_channel, _change_tx) = BalanceChannel::new::<SocketAddr>();
         let ingest_service = IngestServiceClient::from_balance_channel(
             balance_channel,
             node_config.grpc_config.max_message_size,
@@ -455,8 +455,8 @@ async fn start_control_plane_if_needed(
             info!("connecting to control plane");
 
             if !balance_channel
-                .wait_for(Duration::from_mins(5), |connections| {
-                    !connections.is_empty()
+                .wait_for(Duration::from_mins(5), |num_connections| {
+                    num_connections > 0
                 })
                 .await
             {
@@ -1312,7 +1312,6 @@ fn build_ingester_service(
         .stack_layer(INGEST_GRPC_CLIENT_METRICS_LAYER.clone())
         .stack_layer(TimeoutLayer::new(GRPC_INGESTER_SERVICE_TIMEOUT))
         .build_from_channel(
-            node.grpc_advertise_addr,
             node.channel(),
             max_message_size,
             grpc_compression_encoding_opt,
@@ -1538,12 +1537,7 @@ fn build_indexing_service(
     IndexingServiceClient::tower()
         .stack_layer(INDEXING_GRPC_CLIENT_METRICS_LAYER.clone())
         .stack_layer(TimeoutLayer::new(GRPC_INDEXING_SERVICE_TIMEOUT))
-        .build_from_channel(
-            node.grpc_advertise_addr,
-            node.channel(),
-            max_message_size,
-            None,
-        )
+        .build_from_channel(node.channel(), max_message_size, None)
 }
 
 fn require<T: Clone + Send>(
