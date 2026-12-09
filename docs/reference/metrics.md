@@ -33,6 +33,7 @@ The `quickwit_feuer_*` metrics use a `cache` label to identify the instance: `st
 | `quickwit_feuer_lookup_total` | counter | `outcome`: `memory_hit`, `disk_hit`, `callback`, `callback_error`, `miss` | Completed lookups. Lookup-only misses use `miss`. |
 | `quickwit_feuer_lookup_bytes_total` | counter | `source`: `memory`, `disk`, `callback` | Payload bytes returned by successful lookups. |
 | `quickwit_feuer_lookup_duration_seconds` | histogram | `outcome`: `disk_hit`, `callback`; `size_range`: `lt_100kib`, `lt_1mib`, `lt_10mib`, `lt_32mib`, `gte_32mib` | Successful lookup duration after a memory miss, including callback work. Payload-size ranges are mutually exclusive. |
+| `quickwit_feuer_insert_size_bytes` | histogram | — | Payload bytes of objects submitted for insertion, before admission filters. |
 | `quickwit_feuer_admission_filter_total` | counter | `tier`: `memory`, `disk`; `outcome`: `accepted`, `rejected` | Completed caller-supplied admission filter decisions. |
 | `quickwit_feuer_memory_operations_total` | counter | `operation`: `insert`, `redundant`, `remove` | Internal memory-tier operations. |
 | `quickwit_feuer_memory_eviction_triggering_insertions_total` | counter | — | Insertion attempts that evicted at least one entry under capacity pressure. |
@@ -63,7 +64,7 @@ The `quickwit_feuer_*` metrics use a `cache` label to identify the instance: `st
 
 Concurrent lookups for the same exact key can share one fetch, so `quickwit_feuer_lookup_total{outcome="callback"}` counts completed callers. Use object-storage GET counters to measure remote requests. The eviction counters count insertion attempts that trigger eviction, rather than the number of evicted entries.
 
-See [Feuer's metric inventory](https://github.com/PSeitz/feuer/blob/main/metrics.md) for further interpretation and query examples.
+See [Feuer's metric inventory](https://github.com/feuer-rs/feuer/blob/main/docs/metrics.md) for further interpretation and query examples.
 
 ## CLI Metrics
 

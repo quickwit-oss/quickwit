@@ -286,6 +286,10 @@ quickwit_feuer_disk_written_entries_total:
   module: quickwit_storage::storage_cache::metrics::declarations
   kind: counter
   description: Entries in successfully written payload regions, whether published or discarded
+quickwit_feuer_insert_size_bytes:
+  module: quickwit_storage::storage_cache::metrics::declarations
+  kind: histogram
+  description: Payload bytes of objects submitted for Feuer cache insertion, before admission filters
 quickwit_feuer_io_buffer_pool_bytes:
   module: quickwit_storage::storage_cache::metrics::declarations
   kind: gauge
