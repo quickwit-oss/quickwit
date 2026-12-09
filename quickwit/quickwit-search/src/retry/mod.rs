@@ -117,8 +117,8 @@ mod tests {
         );
         let searcher_pool = SearcherPool::from_iter([searcher_client_1, searcher_client_2].map(
             |searcher_client| {
-                let searcher_node = crate::SearcherNode::for_test(searcher_client);
-                (searcher_node.node_id.clone(), searcher_node)
+                let node_id = crate::node_id_for_test(searcher_client.grpc_addr());
+                (node_id, searcher_client)
             },
         ));
         let search_job_placer = SearchJobPlacer::new(searcher_pool);

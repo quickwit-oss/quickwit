@@ -63,7 +63,7 @@ use tantivy::schema::NamedFieldDocument;
 /// Refer to this as `crate::Result<T>`.
 pub type Result<T> = std::result::Result<T, SearchError>;
 
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 
@@ -102,43 +102,17 @@ pub use crate::search_response_rest::{
 };
 pub use crate::service::{MockSearchService, SearchService, SearchServiceImpl};
 
-/// A searcher pool entry: stable cluster identity plus the client used to dial it.
+/// A pool of search clients keyed by node ID.
 ///
-/// Rendezvous hashing uses [`Self::node_id`] (`node_id` / `QW_NODE_ID`) so a restart that
-/// keeps the same node ID keeps the same split affinity even if the listen address changes.
-#[derive(Clone, Debug)]
-pub struct SearcherNode {
-    /// Cluster node ID used for split affinity. Must stay unique and stable
-    /// across restarts.
-    pub node_id: NodeId,
-    /// Client used to send search RPCs to this node.
-    pub client: SearchServiceClient,
-}
+/// Rendezvous hashing uses the node ID (`node_id` / `QW_NODE_ID`), so a restart that keeps the
+/// same node ID keeps the same split affinity even if the listen address changes.
+pub type SearcherPool = Pool<NodeId, SearchServiceClient>;
 
-impl Hash for SearcherNode {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.node_id.hash(state);
-    }
-}
-
+/// Returns a deterministic test node ID derived from the gRPC port: `node-{port}`.
 #[cfg(any(test, feature = "testsuite"))]
-impl SearcherNode {
-    /// Wraps a client with a deterministic test node ID derived from its gRPC
-    /// port (`node-{port}`).
-    pub fn for_test(client: SearchServiceClient) -> Self {
-        let grpc_addr = client.grpc_addr();
-        Self {
-            node_id: NodeId::from_str(&format!("node-{}", grpc_addr.port())),
-            client,
-        }
-    }
+pub(crate) fn node_id_for_test(grpc_addr: SocketAddr) -> NodeId {
+    NodeId::from_str(&format!("node-{}", grpc_addr.port()))
 }
-
-/// A pool of searchers keyed by node ID.
-///
-/// Keys must match [`SearcherNode::node_id`]. Keying by node ID rather than by gRPC address
-/// prevents a dead node's late removal from evicting a live node that reuses its address.
-pub type SearcherPool = Pool<NodeId, SearcherNode>;
 
 fn search_thread_pool() -> &'static ThreadPoolWithPriority {
     static SEARCH_THREAD_POOL: LazyLock<ThreadPoolWithPriority> =
@@ -342,14 +316,7 @@ pub async fn single_node_search(
     ));
     let search_service_client =
         SearchServiceClient::from_service(search_service.clone(), socket_addr);
-    let node_id = NodeId::from_str("single-node");
-    searcher_pool.insert(
-        node_id.clone(),
-        SearcherNode {
-            node_id,
-            client: search_service_client,
-        },
-    );
+    searcher_pool.insert(NodeId::from_str("single-node"), search_service_client);
     root_search(
         &searcher_context,
         search_request,
@@ -380,7 +347,7 @@ macro_rules! encode_term_for_test {
 }
 
 /// Creates a `SearcherPool` for tests from an iterator of socket addresses and mock search
-/// services. Node IDs are derived from the ports (see [`SearcherNode::for_test`]).
+/// services. Node IDs are derived from the ports (see [`node_id_for_test`]).
 #[cfg(any(test, feature = "testsuite"))]
 pub fn searcher_pool_for_test(
     iter: impl IntoIterator<Item = (&'static str, MockSearchService)>,
@@ -393,8 +360,7 @@ pub fn searcher_pool_for_test(
                     .expect("The gRPC address should be valid socket address.");
                 let client =
                     SearchServiceClient::from_service(Arc::new(mock_search_service), grpc_addr);
-                let searcher_node = SearcherNode::for_test(client);
-                (searcher_node.node_id.clone(), searcher_node)
+                (node_id_for_test(grpc_addr), client)
             }),
     )
 }

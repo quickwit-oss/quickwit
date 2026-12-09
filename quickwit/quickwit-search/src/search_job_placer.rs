@@ -15,7 +15,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -31,7 +30,7 @@ use quickwit_proto::types::NodeId;
 use tracing::{info, warn};
 
 use crate::metrics::JOB_ASSIGNED_TOTAL;
-use crate::{SearchJob, SearchServiceClient, SearcherNode, SearcherPool};
+use crate::{SearchJob, SearchServiceClient, SearcherPool};
 
 /// Job.
 /// The unit in which distributed search is performed.
@@ -68,7 +67,7 @@ pub struct SearchJobPlacer {
 #[async_trait]
 impl EventSubscriber<ReportSplitsRequest> for SearchJobPlacer {
     async fn handle_event(&mut self, evt: ReportSplitsRequest) {
-        let mut nodes: HashMap<NodeId, SearcherNode> =
+        let mut nodes: HashMap<NodeId, SearchServiceClient> =
             self.searcher_pool.pairs().into_iter().collect();
         if nodes.is_empty() {
             return;
@@ -77,11 +76,11 @@ impl EventSubscriber<ReportSplitsRequest> for SearchJobPlacer {
             HashMap::with_capacity(nodes.len().min(evt.report_splits.len()));
         for report_split in evt.report_splits {
             let node_id = nodes
-                .iter()
-                .max_by_key(|(_node_id, node)| node_affinity(&node.node_id, &report_split.split_id))
+                .keys()
+                .max_by_key(|node_id| node_affinity(node_id, &report_split.split_id))
                 // This actually never happens thanks to the if-condition at the
                 // top of this function.
-                .map(|(node_id, _node)| node_id.clone())
+                .cloned()
                 .expect("`nodes` should not be empty");
             splits_per_node
                 .entry(node_id)
@@ -89,9 +88,9 @@ impl EventSubscriber<ReportSplitsRequest> for SearchJobPlacer {
                 .push(report_split);
         }
         for (node_id, report_splits) in splits_per_node {
-            if let Some(searcher_node) = nodes.get_mut(&node_id) {
+            if let Some(client) = nodes.get_mut(&node_id) {
                 let report_splits_req = ReportSplitsRequest { report_splits };
-                let _ = searcher_node.client.report_splits(report_splits_req).await;
+                let _ = client.report_splits(report_splits_req).await;
             }
         }
     }
@@ -114,17 +113,6 @@ impl SearchJobPlacer {
     }
 }
 
-struct NodeIdAndClient {
-    node_id: NodeId,
-    client: SearchServiceClient,
-}
-
-impl Hash for NodeIdAndClient {
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        self.node_id.hash(hasher);
-    }
-}
-
 impl SearchJobPlacer {
     /// Returns an iterator over the search nodes, ordered by their affinity
     /// with the `affinity_key`, as defined by rendez-vous hashing.
@@ -132,30 +120,17 @@ impl SearchJobPlacer {
         &self,
         affinity_key: &[u8],
     ) -> impl Iterator<Item = SearchServiceClient> {
-        let mut nodes: Vec<NodeIdAndClient> = self
-            .searcher_pool
-            .values()
-            .into_iter()
-            .map(|searcher_node| NodeIdAndClient {
-                node_id: searcher_node.node_id,
-                client: searcher_node.client,
-            })
-            .collect();
-        sort_by_rendez_vous_hash(&mut nodes[..], affinity_key);
-        nodes
-            .into_iter()
-            .map(|node_id_and_client| node_id_and_client.client)
+        let mut nodes: Vec<(NodeId, SearchServiceClient)> = self.searcher_pool.pairs();
+        sort_by_rendez_vous_hash(&mut nodes, affinity_key, |(node_id, _client)| node_id);
+        nodes.into_iter().map(|(_node_id, client)| client)
     }
 
     /// Returns searcher node IDs ordered by decreasing affinity with `affinity_key`.
     #[cfg(test)]
     async fn best_node_ids_per_affinity(&self, affinity_key: &[u8]) -> Vec<NodeId> {
-        let mut nodes: Vec<SearcherNode> = self.searcher_pool.values();
-        sort_by_rendez_vous_hash(&mut nodes[..], affinity_key);
-        nodes
-            .into_iter()
-            .map(|searcher_node| searcher_node.node_id)
-            .collect()
+        let mut node_ids: Vec<NodeId> = self.searcher_pool.keys();
+        sort_by_rendez_vous_hash(&mut node_ids, affinity_key, |node_id| node_id);
+        node_ids
     }
 
     /// Assign the given job to the clients
@@ -189,7 +164,7 @@ impl SearchJobPlacer {
         excluded_addrs: &HashSet<SocketAddr>,
         load_aware: bool,
     ) -> anyhow::Result<impl Iterator<Item = (SearchServiceClient, Vec<J>)> + use<J>> {
-        let mut all_nodes: Vec<SearcherNode> = self.searcher_pool.values();
+        let mut all_nodes: Vec<(NodeId, SearchServiceClient)> = self.searcher_pool.pairs();
 
         if all_nodes.is_empty() {
             bail!(
@@ -200,10 +175,9 @@ impl SearchJobPlacer {
         if !excluded_addrs.is_empty() {
             // Several nodes can share an address while a dead node awaits removal, so we
             // filter by address and only apply the exclusion if some nodes remain.
-            let (excluded_nodes, remaining_nodes): (Vec<SearcherNode>, Vec<SearcherNode>) =
-                all_nodes.into_iter().partition(|searcher_node| {
-                    excluded_addrs.contains(&searcher_node.client.grpc_addr())
-                });
+            let (excluded_nodes, remaining_nodes): (Vec<_>, Vec<_>) = all_nodes
+                .into_iter()
+                .partition(|(_node_id, client)| excluded_addrs.contains(&client.grpc_addr()));
             if remaining_nodes.is_empty() {
                 all_nodes = excluded_nodes;
             } else {
@@ -217,10 +191,9 @@ impl SearchJobPlacer {
         }
         let mut candidate_nodes: Vec<CandidateNode> = all_nodes
             .into_iter()
-            .map(|searcher_node| CandidateNode {
-                grpc_addr: searcher_node.client.grpc_addr(),
-                affinity_id: searcher_node.node_id,
-                client: searcher_node.client,
+            .map(|(node_id, client)| CandidateNode {
+                node_id,
+                client,
                 load: None,
             })
             .collect();
@@ -246,14 +219,14 @@ impl SearchJobPlacer {
                     Ok(Ok(load)) => node.load = Some(load),
                     Ok(Err(err)) => {
                         warn!(
-                            grpc_addr=%node.grpc_addr,
+                            grpc_addr=%node.client.grpc_addr(),
                             err=%err,
                             "failed to get load from searcher node; node will only be used as last resort"
                         );
                     }
                     Err(_timeout) => {
                         warn!(
-                            grpc_addr=%node.grpc_addr,
+                            grpc_addr=%node.client.grpc_addr(),
                             "timed out getting load from searcher node; node will only be used as last resort"
                         );
                     }
@@ -317,7 +290,9 @@ impl SearchJobPlacer {
             }
         };
         for job in jobs {
-            sort_by_rendez_vous_hash(&mut candidate_nodes, job.split_id());
+            sort_by_rendez_vous_hash(&mut candidate_nodes, job.split_id(), |candidate_node| {
+                &candidate_node.node_id
+            });
 
             let (chosen_node_idx, chosen_node) = if let Some((idx, node)) = candidate_nodes
                 .iter_mut()
@@ -340,7 +315,7 @@ impl SearchJobPlacer {
             }
 
             job_assignments
-                .entry(chosen_node.affinity_id.clone())
+                .entry(chosen_node.node_id.clone())
                 .or_insert_with(|| (chosen_node.client.clone(), Vec::new()))
                 .1
                 .push(job);
@@ -364,29 +339,13 @@ impl SearchJobPlacer {
     }
 }
 
-#[derive(Debug, Clone)]
 struct CandidateNode {
-    affinity_id: NodeId,
-    pub grpc_addr: SocketAddr,
-    pub client: SearchServiceClient,
+    node_id: NodeId,
+    client: SearchServiceClient,
     /// Current load of this node in job-cost units. `None` means the node
     /// could not be reached and should only be used as a last resort.
-    pub load: Option<usize>,
+    load: Option<usize>,
 }
-
-impl Hash for CandidateNode {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.affinity_id.hash(state);
-    }
-}
-
-impl PartialEq for CandidateNode {
-    fn eq(&self, other: &Self) -> bool {
-        self.affinity_id == other.affinity_id
-    }
-}
-
-impl Eq for CandidateNode {}
 
 /// Groups jobs by index id and returns a list of `SearchJob` per index
 pub fn group_jobs_by_index_id(
@@ -431,7 +390,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        MockSearchService, SearchJob, SearchServiceClient, SearcherNode, searcher_pool_for_test,
+        MockSearchService, SearchJob, SearchServiceClient, node_id_for_test, searcher_pool_for_test,
     };
 
     fn searcher_pool_with_loads_for_test(
@@ -444,8 +403,7 @@ mod tests {
             let client =
                 SearchServiceClient::from_service(Arc::new(MockSearchService::new()), grpc_addr)
                     .with_test_load(load);
-            let searcher_node = SearcherNode::for_test(client);
-            (searcher_node.node_id.clone(), searcher_node)
+            (node_id_for_test(grpc_addr), client)
         }))
     }
 
@@ -459,8 +417,7 @@ mod tests {
             let client =
                 SearchServiceClient::from_service(Arc::new(MockSearchService::new()), grpc_addr)
                     .with_test_load(load);
-            let node_id = NodeId::from_str(node_id);
-            (node_id.clone(), SearcherNode { node_id, client })
+            (NodeId::from_str(node_id), client)
         }))
     }
 

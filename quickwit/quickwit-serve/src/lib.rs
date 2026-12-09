@@ -116,8 +116,8 @@ use quickwit_proto::metastore::{
 use quickwit_proto::search::ReportSplitsRequest;
 use quickwit_proto::types::NodeId;
 use quickwit_search::{
-    SearchJobPlacer, SearchService, SearchServiceClient, SearcherContext, SearcherNode,
-    SearcherPool, create_search_client_from_channel, start_searcher_service,
+    SearchJobPlacer, SearchService, SearchServiceClient, SearcherContext, SearcherPool,
+    create_search_client_from_channel, start_searcher_service,
 };
 use quickwit_storage::{SearchSplitCache, StorageResolver};
 pub use quickwit_telemetry_exporters::{EnvFilterReloadFn, do_nothing_env_filter_reload_fn};
@@ -1369,11 +1369,7 @@ fn setup_searcher_pool(
                     let timeout_channel = Timeout::new(node.channel(), request_timeout);
                     create_search_client_from_channel(grpc_addr, timeout_channel, max_message_size)
                 };
-                let searcher_node = SearcherNode {
-                    node_id: node.node_id.clone(),
-                    client,
-                };
-                Some(Change::Insert(node.node_id.clone(), searcher_node))
+                Some(Change::Insert(node.node_id.clone(), client))
             }
             ClusterChange::Remove(node) if node.is_searcher() => {
                 let chitchat_id = node.chitchat_id();
@@ -2044,12 +2040,8 @@ mod tests {
                 NodeId::from_str("sentinel-node")
             ]
         );
-        let searcher_node = searcher_pool.get("live-node").unwrap();
-        assert_eq!(searcher_node.node_id, "live-node");
-        assert_eq!(
-            searcher_node.client.grpc_addr(),
-            live_node.grpc_advertise_addr
-        );
+        let live_client = searcher_pool.get("live-node").unwrap();
+        assert_eq!(live_client.grpc_addr(), live_node.grpc_advertise_addr);
 
         change_stream_tx
             .send(ClusterChange::Remove(live_node))
