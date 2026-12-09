@@ -194,10 +194,6 @@ quickwit_control_plane_restart_total:
   module: quickwit_control_plane::metrics
   kind: counter
   description: Number of control plane restarts.
-quickwit_control_plane_scale_ups_denied_total:
-  module: quickwit_control_plane::metrics
-  kind: counter
-  description: Number of shard scale ups denied because the cluster shard budget is exhausted.
 quickwit_control_plane_schedule_total:
   module: quickwit_control_plane::metrics
   kind: counter
