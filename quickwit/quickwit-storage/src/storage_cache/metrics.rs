@@ -84,9 +84,9 @@ impl Declaration {
 
 /// Forward Feuer metrics through Quickwit's metric declarations with the `quickwit_` prefix.
 ///
-/// Install the recorder and global labels before the first observation. Parents do not emit
-/// untagged series. Children register on first observation with Feuer's labels, global labels,
-/// and the caller-provided `cache` label.
+/// Install the recorder and global labels before the first registration. Parents register
+/// series with global labels. Children receive observations with Feuer's labels and the
+/// caller-provided `cache` label.
 #[derive(Debug)]
 pub(crate) struct QuickwitMetricsRegistry {
     pub(crate) cache_name: &'static str,
@@ -169,8 +169,6 @@ impl CounterVecOps for MetricVec {
         let CreateMetric::Counter(create) = self.declaration.create_metric else {
             panic!("expected counter: {}", self.declaration.feuer_name);
         };
-        #[cfg(test)]
-        tests::record_registered_key(self.declaration, self.cache_name, label_values);
         create(self.cache_name, label_values)
     }
 }
@@ -180,8 +178,6 @@ impl GaugeVecOps for MetricVec {
         let CreateMetric::Gauge(create) = self.declaration.create_metric else {
             panic!("expected gauge: {}", self.declaration.feuer_name);
         };
-        #[cfg(test)]
-        tests::record_registered_key(self.declaration, self.cache_name, label_values);
         create(self.cache_name, label_values)
     }
 }
@@ -191,8 +187,6 @@ impl HistogramVecOps for MetricVec {
         let CreateMetric::Histogram(create) = self.declaration.create_metric else {
             panic!("expected histogram: {}", self.declaration.feuer_name);
         };
-        #[cfg(test)]
-        tests::record_registered_key(self.declaration, self.cache_name, label_values);
         create(self.cache_name, label_values)
     }
 }

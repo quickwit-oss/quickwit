@@ -106,40 +106,6 @@ fn cache_metrics(
     cache_metrics
 }
 
-static REGISTERED_KEYS: std::sync::Mutex<Vec<::metrics::Key>> = std::sync::Mutex::new(Vec::new());
-
-pub(super) fn record_registered_key(
-    declaration: &'static Declaration,
-    cache_name: &'static str,
-    label_values: &[Cow<'static, str>],
-) {
-    let mut labels = Vec::with_capacity(declaration.label_names.len() + 1);
-    labels.push(::metrics::Label::new("cache", cache_name));
-    for (&name, value) in declaration.label_names.iter().zip(label_values.iter()) {
-        labels.push(::metrics::Label::new(name, value.clone().into_owned()));
-    }
-    REGISTERED_KEYS
-        .lock()
-        .unwrap()
-        .push(::metrics::Key::from_parts(
-            declaration.quickwit_name,
-            labels,
-        ));
-}
-
-fn registered_cache_keys(cache_name: &str) -> Vec<::metrics::Key> {
-    REGISTERED_KEYS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|key| {
-            key.labels()
-                .any(|label| label.key() == "cache" && label.value() == cache_name)
-        })
-        .cloned()
-        .collect()
-}
-
 #[test]
 fn test_all_typed_metrics_preserve_values_and_cache_isolation() {
     let recorder = DebuggingRecorder::new();
@@ -385,23 +351,20 @@ fn test_native_memory_registration_and_values_without_runtime() {
         cache.put("key", crate::OwnedBytes::new(&b"value"[..]));
         assert_eq!(cache.get("key").await.unwrap().as_slice(), b"value");
     });
-    let registered = registered_cache_keys(cache_name);
-    let names: HashSet<_> = registered.iter().map(|key| key.name()).collect();
-    let expected: HashSet<_> = DECLARATIONS
-        .iter()
-        .filter(|declaration| {
-            declaration.feuer_name.starts_with("feuer_memory_")
-                || declaration.feuer_name.starts_with("feuer_lookup_")
-                || declaration.feuer_name == "feuer_insert_size_bytes"
-                || declaration.feuer_name == "feuer_io_buffer_pool_bytes"
-                || declaration.feuer_name == "feuer_admission_filter_total"
-                || (cfg!(target_os = "linux")
-                    && declaration.feuer_name == "feuer_disk_write_queue_total")
-        })
-        .map(|declaration| declaration.quickwit_name)
-        .collect();
-    assert_eq!(names, expected);
     let values = cache_metrics(&snapshotter, &[cache_name]);
+    let names: HashSet<_> = values.keys().map(|key| key.name()).collect();
+    let expected: HashSet<_> = [
+        "quickwit_feuer_memory_capacity_bytes",
+        "quickwit_feuer_memory_entries",
+        "quickwit_feuer_memory_used_bytes",
+        "quickwit_feuer_memory_operations_total",
+        "quickwit_feuer_lookup_total",
+        "quickwit_feuer_lookup_bytes_total",
+        "quickwit_feuer_insert_size_bytes",
+        "quickwit_feuer_admission_filter_total",
+    ]
+    .into();
+    assert_eq!(names, expected);
     let hit = ::metrics::Key::from_parts(
         "quickwit_feuer_lookup_total",
         vec![
@@ -418,21 +381,6 @@ fn test_native_memory_registration_and_values_without_runtime() {
         values[&capacity],
         DebugValue::Gauge(((1 << 20) as f64).into())
     );
-    let statuses: HashSet<_> = registered
-        .iter()
-        .filter(|key| key.name() == "quickwit_feuer_io_buffer_pool_bytes")
-        .map(|key| {
-            assert!(
-                key.labels()
-                    .any(|label| label.key() == "bucket" && !label.value().is_empty())
-            );
-            key.labels()
-                .find(|label| label.key() == "status")
-                .unwrap()
-                .value()
-        })
-        .collect();
-    assert_eq!(statuses, ["idle", "used"].into());
 }
 
 #[cfg(target_os = "linux")]
@@ -443,6 +391,8 @@ async fn test_native_disk_registration_matches_complete_inventory() {
     let _guard = ::metrics::set_default_local_recorder(&recorder);
     let directory = tempfile::tempdir().unwrap();
     let cache_name = "metrics_native_disk";
+    // Opening validates every Feuer metric name, description, kind, labels, and buckets against
+    // `DECLARATIONS`.
     let _cache = crate::FeuerIoQueues::default()
         .open(
             &super::super::config_for_test(directory.path()),
@@ -453,15 +403,7 @@ async fn test_native_disk_registration_matches_complete_inventory() {
             1024 * 1024,
         )
         .unwrap();
-    // Ensure no untagged parent metrics were emitted on startup.
-    let _ = cache_metrics(&snapshotter, &[cache_name]);
-    let registered = registered_cache_keys(cache_name);
-    let names: HashSet<_> = registered.iter().map(|key| key.name()).collect();
-    assert_eq!(
-        names,
-        DECLARATIONS
-            .iter()
-            .map(|declaration| declaration.quickwit_name)
-            .collect()
-    );
+    // Ensure all emitted series belong to `cache_name` and no untagged parents were emitted.
+    let values = cache_metrics(&snapshotter, &[cache_name]);
+    assert!(!values.is_empty());
 }
