@@ -1024,7 +1024,6 @@ pub trait MetastoreService: std::fmt::Debug + Send + Sync + 'static {
         request: GetClusterIdentityRequest,
     ) -> crate::metastore::MetastoreResult<GetClusterIdentityResponse>;
     async fn check_connectivity(&self) -> anyhow::Result<()>;
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri>;
 }
 #[derive(Debug, Clone)]
 pub struct MetastoreServiceClient {
@@ -1367,9 +1366,6 @@ impl MetastoreService for MetastoreServiceClient {
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         self.inner.0.check_connectivity().await
     }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        self.inner.0.endpoints()
-    }
 }
 #[cfg(any(test, feature = "testsuite"))]
 pub mod mock_metastore_service {
@@ -1584,9 +1580,6 @@ pub mod mock_metastore_service {
         }
         async fn check_connectivity(&self) -> anyhow::Result<()> {
             self.inner.lock().await.check_connectivity().await
-        }
-        fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-            futures::executor::block_on(self.inner.lock()).endpoints()
         }
     }
 }
@@ -2494,9 +2487,6 @@ impl MetastoreService for MetastoreServiceTowerServiceStack {
     }
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         self.inner.0.check_connectivity().await
-    }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        self.inner.0.endpoints()
     }
 }
 type CreateIndexLayer = quickwit_common::tower::BoxLayer<
@@ -5299,12 +5289,6 @@ where
         }
         Ok(())
     }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        vec![
-            quickwit_common::uri::Uri::from_str(& format!("actor://localhost/{}", self
-            .inner.actor_instance_id())).expect("URI should be valid")
-        ]
-    }
 }
 #[derive(Debug, Clone)]
 pub struct MetastoreServiceGrpcClientAdapter<T> {
@@ -5947,15 +5931,6 @@ where
             anyhow::bail!("no server currently available")
         }
         Ok(())
-    }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        self.connection_addrs_rx
-            .borrow()
-            .iter()
-            .flat_map(|addr| quickwit_common::uri::Uri::from_str(
-                &format!("grpc://{addr}/{}.{}", "quickwit.metastore", "MetastoreService"),
-            ))
-            .collect()
     }
 }
 #[derive(Debug)]

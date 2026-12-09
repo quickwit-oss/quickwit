@@ -548,7 +548,6 @@ fn generate_service_trait(context: &CodegenContext) -> TokenStream {
     let extra_trait_methods = if context.generate_extra_service_methods {
         quote! {
             async fn check_connectivity(&self) -> anyhow::Result<()>;
-            fn endpoints(&self) -> Vec<quickwit_common::uri::Uri>;
         }
     } else {
         TokenStream::new()
@@ -588,10 +587,6 @@ fn generate_extra_methods_calling_inner() -> TokenStream {
         async fn check_connectivity(&self) -> anyhow::Result<()> {
             self.inner.0.check_connectivity().await
         }
-
-        fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-            self.inner.0.endpoints()
-        }
     }
 }
 
@@ -628,10 +623,6 @@ fn generate_client(context: &CodegenContext) -> TokenStream {
         quote! {
             async fn check_connectivity(&self) -> anyhow::Result<()> {
                 self.inner.lock().await.check_connectivity().await
-            }
-
-            fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-                futures::executor::block_on(self.inner.lock()).endpoints()
             }
         }
     } else {
@@ -1112,10 +1103,6 @@ fn generate_tower_mailbox(context: &CodegenContext) -> TokenStream {
                 }
                 Ok(())
             }
-
-            fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-                vec![quickwit_common::uri::Uri::from_str(&format!("actor://localhost/{}", self.inner.actor_instance_id())).expect("URI should be valid")]
-            }
         }
     } else {
         TokenStream::new()
@@ -1239,9 +1226,7 @@ fn generate_mailbox_bounds_and_methods(
 
 fn generate_grpc_client_adapter(context: &CodegenContext) -> TokenStream {
     let service_name = &context.service_name;
-    let service_name_string = service_name.to_string();
     let grpc_client_package_name = &context.grpc_client_package_name;
-    let grpc_client_package_name_string = &context.package_name.to_string();
     let grpc_client_name = &context.grpc_client_name;
     let grpc_client_adapter_name = &context.grpc_client_adapter_name;
     let grpc_server_adapter_methods = generate_grpc_client_adapter_methods(context);
@@ -1252,14 +1237,6 @@ fn generate_grpc_client_adapter(context: &CodegenContext) -> TokenStream {
                     anyhow::bail!("no server currently available")
                 }
                 Ok(())
-            }
-
-            fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-                self.connection_addrs_rx
-                    .borrow()
-                    .iter()
-                    .flat_map(|addr| quickwit_common::uri::Uri::from_str(&format!("grpc://{addr}/{}.{}", #grpc_client_package_name_string, #service_name_string)))
-                    .collect()
             }
         }
     } else {
