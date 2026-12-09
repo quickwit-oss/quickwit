@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::hash_map::Entry as HashMapEntry;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ahash::HashMap;
 use bytes::Bytes;
+use dashmap::DashMap;
+use dashmap::mapref::entry::Entry as DashMapEntry;
 use futures::StreamExt;
 use tokio::io::AsyncRead;
 use tokio::sync::{mpsc, oneshot};
@@ -30,7 +30,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
-use super::{DebouncerKey, NUM_SHARDS};
+use super::DebouncerKey;
 use crate::{Storage, StorageErrorKind, StorageResult};
 
 const JOIN_WINDOW: Duration = Duration::from_millis(5);
@@ -44,11 +44,13 @@ struct StreamEntry {
     group: Weak<StreamGroup>,
 }
 
-type StreamShard = Mutex<HashMap<DebouncerKey, StreamEntry>>;
+struct StreamDebouncerInner {
+    groups: DashMap<DebouncerKey, StreamEntry, ahash::RandomState>,
+    next_id: AtomicU64,
+}
 
 struct StreamRemoveOnDrop {
-    shards: Arc<[StreamShard; NUM_SHARDS]>,
-    shard_idx: usize,
+    inner: Weak<StreamDebouncerInner>,
     key: Option<DebouncerKey>,
     id: u64,
 }
@@ -58,32 +60,28 @@ impl Drop for StreamRemoveOnDrop {
         let Some(key) = self.key.take() else {
             return;
         };
-        let Ok(mut shard) = self.shards[self.shard_idx].lock() else {
+        let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        if let HashMapEntry::Occupied(occupied) = shard.entry(key)
-            && occupied.get().id == self.id
-        {
-            occupied.remove();
-        }
+        inner.groups.remove_if(&key, |_, entry| entry.id == self.id);
     }
 }
 
 /// Collects concurrent reads for the same path and byte range for 5 ms, then shares one storage
 /// stream across those readers. Each reader buffers up to [`READER_CHANNEL_CAPACITY`] chunks. A
 /// slow reader pauses the producer once its buffer fills, and dropping the last reader cancels it.
+#[derive(Clone)]
 pub(super) struct StreamDebouncer {
-    hasher: ahash::RandomState,
-    shards: Arc<[StreamShard; NUM_SHARDS]>,
-    next_id: AtomicU64,
+    inner: Arc<StreamDebouncerInner>,
 }
 
 impl Default for StreamDebouncer {
     fn default() -> Self {
         Self {
-            hasher: ahash::RandomState::new(),
-            shards: Arc::new(std::array::from_fn(|_| Mutex::new(HashMap::default()))),
-            next_id: AtomicU64::new(0),
+            inner: Arc::new(StreamDebouncerInner {
+                groups: DashMap::with_hasher(ahash::RandomState::new()),
+                next_id: AtomicU64::new(0),
+            }),
         }
     }
 }
@@ -108,17 +106,9 @@ struct StreamGroup {
 }
 
 impl StreamDebouncer {
-    #[inline]
-    fn shard_idx(&self, key: &DebouncerKey) -> usize {
-        (self.hasher.hash_one(key) as usize) & (NUM_SHARDS - 1)
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| shard.lock().unwrap().len())
-            .sum()
+        self.inner.groups.len()
     }
 
     pub(super) async fn get_slice_stream<T: Storage>(
@@ -146,30 +136,13 @@ impl StreamDebouncer {
         Ok(Box::new(StreamReader::new(chunks.boxed())))
     }
 
-    fn join_or_start_group<T: Storage>(
+    fn start_group<T: Storage>(
         &self,
         storage: Arc<T>,
         key: DebouncerKey,
-        mut reader: OpenSender,
-    ) -> Arc<StreamGroup> {
-        let shard_idx = self.shard_idx(&key);
-        // Declared before the shard guard so that if `group` turns out to be the last strong
-        // reference after `joining_readers.send` fails, its `Drop` (which locks the same shard)
-        // runs strictly after `groups` is unlocked.
-        let mut _stale_group: Option<Arc<StreamGroup>> = None;
-
-        let mut groups = self.shards[shard_idx].lock().unwrap();
-        if let Some(group) = groups.get(&key).and_then(|entry| entry.group.upgrade()) {
-            match group.joining_readers.send(reader) {
-                Ok(()) => return group,
-                // The producer closed registration.
-                Err(error) => {
-                    reader = error.0;
-                    _stale_group = Some(group);
-                }
-            }
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        reader: OpenSender,
+    ) -> (Arc<StreamGroup>, StreamEntry) {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let join_deadline = Instant::now() + JOIN_WINDOW;
         let (joining_readers_sender, joining_readers_receiver) = mpsc::unbounded_channel();
         joining_readers_sender
@@ -188,19 +161,52 @@ impl StreamDebouncer {
             _producer_task: AbortOnDropHandle::new(task),
             joining_readers: joining_readers_sender,
             _remove_on_drop: StreamRemoveOnDrop {
-                shards: Arc::clone(&self.shards),
-                shard_idx,
-                key: Some(key.clone()),
+                inner: Arc::downgrade(&self.inner),
+                key: Some(key),
                 id,
             },
         });
-        groups.insert(
-            key,
-            StreamEntry {
-                id,
-                group: Arc::downgrade(&group),
-            },
-        );
+        let entry = StreamEntry {
+            id,
+            group: Arc::downgrade(&group),
+        };
+        (group, entry)
+    }
+
+    fn join_or_start_group<T: Storage>(
+        &self,
+        storage: Arc<T>,
+        key: DebouncerKey,
+        mut reader: OpenSender,
+    ) -> Arc<StreamGroup> {
+        // Declared before the shard guard so that both `_stale_group` (on closed registration) and
+        // `group` (if `insert` unwinds) drop strictly after the `DashMap` guard unlocks.
+        let mut _stale_group: Option<Arc<StreamGroup>> = None;
+        let group;
+        {
+            match self.inner.groups.entry(key.clone()) {
+                DashMapEntry::Occupied(mut occupied) => {
+                    if let Some(existing_group) = occupied.get().group.upgrade() {
+                        match existing_group.joining_readers.send(reader) {
+                            Ok(()) => return existing_group,
+                            // The producer closed registration.
+                            Err(error) => {
+                                reader = error.0;
+                                _stale_group = Some(existing_group);
+                            }
+                        }
+                    }
+                    let (new_group, entry) = self.start_group(storage, key, reader);
+                    group = new_group;
+                    occupied.insert(entry);
+                }
+                DashMapEntry::Vacant(vacant) => {
+                    let (new_group, entry) = self.start_group(storage, key, reader);
+                    group = new_group;
+                    vacant.insert(entry);
+                }
+            }
+        }
         group
     }
 }
