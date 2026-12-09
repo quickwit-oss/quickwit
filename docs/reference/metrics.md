@@ -64,8 +64,6 @@ The `quickwit_feuer_*` metrics use a `cache` label to identify the instance: `st
 
 Concurrent lookups for the same exact key can share one fetch, so `quickwit_feuer_lookup_total{outcome="callback"}` counts completed callers. Use object-storage GET counters to measure remote requests. The eviction counters count insertion attempts that trigger eviction, rather than the number of evicted entries.
 
-See [Feuer's metric inventory](https://github.com/feuer-rs/feuer/blob/main/docs/metrics.md) for further interpretation and query examples.
-
 ## CLI Metrics
 
 | Namespace | Metric Name | Description | Type |

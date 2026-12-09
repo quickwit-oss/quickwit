@@ -17,6 +17,6 @@ trace queue is full, so slow uploads never delay cache lookups. Traces can conta
 unmatched start and completion events. Keep exports private: object hashes are not
 anonymized.
 
-See the [Feuer repository](https://github.com/feuer-rs/feuer) for the decoder and
+See the [Feuer repository](https://github.com/PSeitz/feuer) for the decoder and
 access-trace format. Each exact split byte range is a separate cache key;
 traces cannot reconstruct the original split bounds or count remote GETs.

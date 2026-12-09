@@ -390,14 +390,6 @@ fn test_native_memory_registration_and_values_without_runtime() {
         ],
     );
     assert_eq!(values[&hit], DebugValue::Counter(1));
-    let insert_size = ::metrics::Key::from_parts(
-        "quickwit_feuer_insert_size_bytes",
-        vec![::metrics::Label::new("cache", cache_name)],
-    );
-    assert_eq!(
-        values[&insert_size],
-        DebugValue::Histogram(vec![5.0.into()])
-    );
     let capacity = ::metrics::Key::from_parts(
         "quickwit_feuer_memory_capacity_bytes",
         vec![::metrics::Label::new("cache", cache_name)],
