@@ -407,7 +407,8 @@ macro_rules! histogram {
         @impl $eager:expr;
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
-    ) => {
+    ) => {{
+        use $crate::__LabelSet as _;
         $crate::__metric_extension!(
             metric_type: $crate::Histogram,
             register_fn: $crate::__histogram_get_or_register,
@@ -416,12 +417,12 @@ macro_rules! histogram {
             eager: $eager,
             hash: $crate::__key_hash(
                 $parent.__hash(),
-                std::iter::empty()$(.chain($crate::__LabelSet::__iter_pairs(&$labels)))+,
+                std::iter::empty()$(.chain($labels.__iter_pairs()))+,
             ),
-            label_count: 0usize $(+ $crate::__LabelSet::__len(&$labels))+,
-            labels_iter: std::iter::empty()$(.chain($crate::__LabelSet::__to_labels(&$labels)))+
+            label_count: 0usize $(+ $labels.__len())+,
+            labels_iter: std::iter::empty()$(.chain($labels.__to_labels()))+
         )
-    };
+    }};
 
     // Public entry point: runtime `histogram!` registers eagerly on creation.
     ($($arg:tt)*) => {

@@ -108,6 +108,35 @@ fn lazy_chained_parents_not_registered() {
 }
 
 #[test]
+fn labels_arm_preserves_auto_deref() {
+    let entries = with_recorder(|| {
+        static BASE: quickwit_metrics::LazyCounter = quickwit_metrics::lazy_counter!(
+            name: "c_labels_autoderef",
+            description: "labels autoderef counter",
+            subsystem: "test",
+        );
+        let arc_labels = std::sync::Arc::new(labels!("a" => "1"));
+        let mut owned_labels = labels!("b" => "2");
+        let mut_ref = &mut owned_labels;
+        let boxed_slice: Box<[metrics::Label]> = vec![metrics::Label::new("c", "3")].into();
+        let slice_ref: &[metrics::Label] = &boxed_slice;
+        counter!(parent: BASE, labels: [arc_labels, mut_ref, slice_ref]).inc();
+    });
+
+    assert_eq!(entries.len(), 1);
+    let (_, labels, value) = &entries[0];
+    assert_eq!(
+        labels,
+        &[
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+            ("c".to_string(), "3".to_string()),
+        ]
+    );
+    assert_eq!(*value, DebugValue::Counter(1));
+}
+
+#[test]
 fn absolute_sets_value() {
     let entries = with_recorder(|| {
         let c = counter!(
