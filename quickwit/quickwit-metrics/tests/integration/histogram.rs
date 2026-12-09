@@ -83,15 +83,40 @@ fn parent_extends_labels() {
         child.observe(0.1);
     });
 
-    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
-    assert!(child_entry.is_some(), "child metric not found");
-    let (name, labels, _) = child_entry.unwrap();
+    assert_eq!(entries.len(), 1, "unused parent should not be registered");
+    let (name, labels, _) = &entries[0];
     assert_eq!(name, "quickwit_test_h_parent");
     assert_eq!(
         labels,
         &[
             ("env".to_string(), "prod".to_string()),
             ("region".to_string(), "eu".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn chained_parents_not_registered() {
+    let entries = with_recorder(|| {
+        static ROOT: quickwit_metrics::LazyHistogram = quickwit_metrics::lazy_histogram!(
+            name: "h_chained_root",
+            description: "chained root histogram",
+            subsystem: "test",
+            buckets: vec![1.0],
+        );
+        static MID: quickwit_metrics::LazyHistogram =
+            quickwit_metrics::lazy_histogram!(parent: ROOT, "tier" => "mid");
+        histogram!(parent: MID, "leaf" => "a").observe(0.5);
+    });
+
+    assert_eq!(entries.len(), 1);
+    let (name, labels, _) = &entries[0];
+    assert_eq!(name, "quickwit_test_h_chained_root");
+    assert_eq!(
+        labels,
+        &[
+            ("tier".to_string(), "mid".to_string()),
+            ("leaf".to_string(), "a".to_string()),
         ]
     );
 }

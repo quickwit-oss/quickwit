@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use atomic_float::AtomicF64;
 use dashmap::DashMap;
@@ -50,19 +50,13 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 #[doc(hidden)]
 pub fn __gauge_get_or_register(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static MetricInfo,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Gauge {
     let gauge_arc = GAUGES
         .entry(hash)
         .or_insert_with(|| {
-            let (info, key, metadata) = build();
-            let recorder_gauge =
-                metrics::with_recorder(|recorder| recorder.register_gauge(&key, &metadata));
-            Arc::new(GaugeInner::new(hash, info, key, recorder_gauge))
+            let (info, key) = build();
+            Arc::new(GaugeInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -78,8 +72,9 @@ struct GaugeInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided gauge handle for the actual recording backend.
-    inner: metrics::Gauge,
+    /// Recorder-provided gauge handle, lazily registered on first mutation
+    /// so parent-only handles never emit phantom zero series.
+    inner: OnceLock<metrics::Gauge>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicF64,
@@ -89,7 +84,12 @@ struct GaugeInner {
 }
 
 impl GaugeInner {
-    fn new(hash: u64, info: &'static MetricInfo, key: metrics::Key, inner: metrics::Gauge) -> Self {
+    fn new(
+        hash: u64,
+        info: &'static MetricInfo,
+        key: metrics::Key,
+        inner: OnceLock<metrics::Gauge>,
+    ) -> Self {
         Self {
             info,
             key,
@@ -149,7 +149,12 @@ impl Gauge {
         key: metrics::Key,
         inner: metrics::Gauge,
     ) -> Self {
-        Self(Arc::new(GaugeInner::new(hash, info, key, inner)))
+        Self(Arc::new(GaugeInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -168,10 +173,19 @@ impl Gauge {
         &self.0.key
     }
 
+    #[inline]
+    fn recorder_handle(&self) -> &metrics::Gauge {
+        self.0.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_gauge(&self.0.key, self.0.info.metadata)
+            })
+        })
+    }
+
     /// Adds `value` to the current gauge reading and its shadow atomic.
     pub fn inc_by(&self, value: f64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.recorder_handle().increment(value);
     }
 
     /// Increments the gauge by 1 and its shadow atomic.
@@ -182,7 +196,7 @@ impl Gauge {
     /// Subtracts `value` from the current gauge reading and its shadow atomic.
     pub fn dec_by(&self, value: f64) {
         self.0.shadow.fetch_sub(value, Ordering::Relaxed);
-        self.0.inner.decrement(value);
+        self.recorder_handle().decrement(value);
     }
 
     /// Decrements the gauge by 1 and its shadow atomic.
@@ -193,7 +207,7 @@ impl Gauge {
     /// Replaces the current gauge reading and its shadow atomic with `value`.
     pub fn set(&self, value: f64) {
         self.0.shadow.store(value, Ordering::Relaxed);
-        self.0.inner.set(value);
+        self.recorder_handle().set(value);
     }
 
     /// Returns the current gauge value from the shadow atomic.
@@ -234,7 +248,12 @@ impl Gauge {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local gauges never enter the DashMap.
-        let inner = GaugeInner::new(0, &INFO, KEY.clone(), metrics::Gauge::noop());
+        let inner = GaugeInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Gauge::noop()),
+        );
         Gauge(Arc::new(inner))
     }
 }
@@ -298,7 +317,10 @@ impl GaugeGuard {
 
 impl Drop for GaugeGuard {
     fn drop(&mut self) {
-        self.gauge.dec_by(self.delta.load(Ordering::Relaxed));
+        let delta = self.delta.load(Ordering::Relaxed);
+        if delta != 0.0 {
+            self.gauge.dec_by(delta);
+        }
     }
 }
 

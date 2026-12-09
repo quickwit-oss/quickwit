@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::CounterFn;
@@ -49,19 +49,13 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 #[doc(hidden)]
 pub fn __counter_get_or_register(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static MetricInfo,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Counter {
     let counter_arc = COUNTERS
         .entry(hash)
         .or_insert_with(|| {
-            let (info, key, metadata) = build();
-            let recorder_counter =
-                metrics::with_recorder(|recorder| recorder.register_counter(&key, &metadata));
-            Arc::new(CounterInner::new(hash, info, key, recorder_counter))
+            let (info, key) = build();
+            Arc::new(CounterInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -77,8 +71,9 @@ struct CounterInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided counter handle for the actual recording backend.
-    inner: metrics::Counter,
+    /// Recorder-provided counter handle, lazily registered on first mutation
+    /// so parent-only handles never emit phantom zero series.
+    inner: OnceLock<metrics::Counter>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicU64,
@@ -92,7 +87,7 @@ impl CounterInner {
         hash: u64,
         info: &'static MetricInfo,
         key: metrics::Key,
-        inner: metrics::Counter,
+        inner: OnceLock<metrics::Counter>,
     ) -> Self {
         Self {
             info,
@@ -153,7 +148,12 @@ impl Counter {
         key: metrics::Key,
         inner: metrics::Counter,
     ) -> Self {
-        Self(Arc::new(CounterInner::new(hash, info, key, inner)))
+        Self(Arc::new(CounterInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -172,10 +172,19 @@ impl Counter {
         &self.0.key
     }
 
+    #[inline]
+    fn recorder_handle(&self) -> &metrics::Counter {
+        self.0.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_counter(&self.0.key, self.0.info.metadata)
+            })
+        })
+    }
+
     /// Adds `value` to the counter and its shadow atomic.
     pub fn inc_by(&self, value: u64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.recorder_handle().increment(value);
     }
 
     /// Increments the counter by 1 and its shadow atomic.
@@ -190,7 +199,7 @@ impl Counter {
     /// the current one, preserving counter monotonicity.
     pub fn absolute(&self, value: u64) {
         self.0.shadow.fetch_max(value, Ordering::Relaxed);
-        self.0.inner.absolute(value);
+        self.recorder_handle().absolute(value);
     }
 
     /// Returns the current counter value from the shadow atomic.
@@ -213,7 +222,12 @@ impl Counter {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local counters never enter the DashMap.
-        let inner = CounterInner::new(0, &INFO, KEY.clone(), metrics::Counter::noop());
+        let inner = CounterInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Counter::noop()),
+        );
         Counter(Arc::new(inner))
     }
 }

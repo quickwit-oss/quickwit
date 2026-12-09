@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::HistogramFn;
@@ -64,19 +64,13 @@ static HISTOGRAMS: LazyLock<DashMap<u64, Arc<HistogramInner>>> = LazyLock::new(D
 #[doc(hidden)]
 pub fn __histogram_get_or_register(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static HistogramConfig,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static HistogramConfig, metrics::Key),
 ) -> Histogram {
     let histogram_arc = HISTOGRAMS
         .entry(hash)
         .or_insert_with(|| {
-            let (config, key, metadata) = build();
-            let recorder_histogram =
-                metrics::with_recorder(|recorder| recorder.register_histogram(&key, &metadata));
-            Arc::new(HistogramInner::new(hash, config, key, recorder_histogram))
+            let (config, key) = build();
+            Arc::new(HistogramInner::new(hash, config, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -92,8 +86,9 @@ struct HistogramInner {
     info: &'static HistogramConfig,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided histogram handle for the actual recording backend.
-    inner: metrics::Histogram,
+    /// Recorder-provided histogram handle, lazily registered on first observation
+    /// so parent-only handles never emit phantom empty series.
+    inner: OnceLock<metrics::Histogram>,
     /// Pre-computed cache key used for DashMap lookups, thread-local
     /// comparisons, and the `Hash` / `Eq` impls on `Histogram`.
     hash: u64,
@@ -104,7 +99,7 @@ impl HistogramInner {
         hash: u64,
         info: &'static HistogramConfig,
         key: metrics::Key,
-        inner: metrics::Histogram,
+        inner: OnceLock<metrics::Histogram>,
     ) -> Self {
         Self {
             info,
@@ -162,7 +157,12 @@ impl Histogram {
         key: metrics::Key,
         inner: metrics::Histogram,
     ) -> Self {
-        Self(Arc::new(HistogramInner::new(hash, info, key, inner)))
+        Self(Arc::new(HistogramInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -181,9 +181,18 @@ impl Histogram {
         &self.0.key
     }
 
+    #[inline]
+    fn recorder_handle(&self) -> &metrics::Histogram {
+        self.0.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_histogram(&self.0.key, self.0.info.info.metadata)
+            })
+        })
+    }
+
     /// Records a single observation.
     pub fn observe(&self, value: f64) {
-        self.0.inner.record(value);
+        self.recorder_handle().record(value);
     }
 }
 
