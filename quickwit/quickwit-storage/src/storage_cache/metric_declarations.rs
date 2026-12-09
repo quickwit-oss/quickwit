@@ -33,7 +33,6 @@ macro_rules! declare_metrics {
             static $id: quickwit_metrics::$lazy_type = quickwit_metrics::$lazy!(
                 name: $name,
                 description: $description,
-                system: "",
                 subsystem: "",
                 $(buckets: $buckets,)?
             );
@@ -41,7 +40,9 @@ macro_rules! declare_metrics {
 
         pub(super) static DECLARATIONS: &[Declaration] = &[$($(
             Declaration {
-                name: $name,
+                feuer_name: $name,
+                #[cfg(test)]
+                quickwit_name: concat!("quickwit_", $name),
                 description: $description,
                 kind: MetricKind::$kind,
                 label_names: &[$($label),*],
@@ -166,6 +167,10 @@ declare_metrics! {
         LOOKUP_DURATION: "feuer_lookup_duration_seconds",
         "Successful Feuer lookup duration after a memory miss, including callback work",
         ["outcome" => outcome, "size_range" => size_range], buckets: Buckets::exponential(0.000_001, 2.0, 30);
+
+        INSERT_SIZE: "feuer_insert_size_bytes",
+        "Payload bytes of objects submitted for Feuer cache insertion, before admission filters",
+        [], buckets: Buckets::exponential(1024.0, 2.0, 21);
 
         DISK_IO_DURATION: "feuer_disk_io_duration_seconds",
         "Successful Feuer data-file operation duration in seconds",

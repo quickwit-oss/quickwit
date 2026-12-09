@@ -24,8 +24,12 @@ use super::*;
 fn test_complete_inventory_and_buckets() {
     // Inventory is available before any lazy parent or native cache is initialized.
     let inventory: Vec<_> = quickwit_metrics::metrics_info()
-        .filter(|info| info.key_name.starts_with("feuer_"))
+        .filter(|info| info.key_name.starts_with("quickwit_feuer_"))
         .collect();
+    assert!(
+        !quickwit_metrics::metrics_info().any(|info| info.key_name.starts_with("feuer_")),
+        "unprefixed Feuer metrics must not be registered"
+    );
     assert_eq!(inventory.len(), DECLARATIONS.len());
     let inventory: HashMap<_, _> = inventory
         .into_iter()
@@ -37,11 +41,11 @@ fn test_complete_inventory_and_buckets() {
         "duplicate inventory entries"
     );
     let buckets: HashMap<_, _> = quickwit_metrics::histogram_buckets()
-        .filter(|(name, _)| name.starts_with("feuer_"))
+        .filter(|(name, _)| name.starts_with("quickwit_feuer_"))
         .collect();
     let mut counts = [0; 3];
     for declaration in DECLARATIONS {
-        let info = inventory[declaration.name];
+        let info = inventory[declaration.quickwit_name];
         assert_eq!(info.kind, declaration.kind);
         assert_eq!(info.description, declaration.description);
         assert!(info.static_labels.is_empty());
@@ -51,12 +55,12 @@ fn test_complete_inventory_and_buckets() {
             MetricKind::Histogram => counts[2] += 1,
         }
         if let Some(expected) = declaration.buckets {
-            assert_eq!(buckets[declaration.name], expected());
+            assert_eq!(buckets[declaration.quickwit_name], expected());
         } else {
-            assert!(!buckets.contains_key(declaration.name));
+            assert!(!buckets.contains_key(declaration.quickwit_name));
         }
     }
-    assert_eq!(counts, [13, 11, 6]);
+    assert_eq!(counts, [13, 11, 7]);
     assert_eq!(buckets.len(), counts[2]);
 }
 
@@ -81,7 +85,7 @@ fn cache_metrics(
             );
             continue;
         }
-        let declaration = Declaration::lookup(key.name());
+        let declaration = Declaration::lookup_quickwit(key.name());
         let labels: HashMap<_, _> = key
             .labels()
             .map(|label| (label.key(), label.value()))
@@ -131,7 +135,7 @@ fn test_all_typed_metrics_preserve_values_and_cache_isolation() {
                     .iter()
                     .map(|_| "native_value".into())
                     .collect();
-                let name = declaration.name.into();
+                let name = declaration.feuer_name.into();
                 let desc = declaration.description.into();
                 match declaration.kind {
                     MetricKind::Counter => {
@@ -180,7 +184,7 @@ fn test_all_typed_metrics_preserve_values_and_cache_isolation() {
                 MetricKind::Histogram => DebugValue::Histogram(vec![(value as f64).into()]),
             };
             assert_eq!(
-                values[&::metrics::Key::from_parts(declaration.name, labels)],
+                values[&::metrics::Key::from_parts(declaration.quickwit_name, labels)],
                 expected
             );
         }
@@ -215,8 +219,13 @@ fn test_rejects_native_schema_changes() {
             ),
         ] {
             assert!(
-                catch_unwind(|| registry.register(declaration.name, description, labels, kind))
-                    .is_err()
+                catch_unwind(|| registry.register(
+                    declaration.feuer_name,
+                    description,
+                    labels,
+                    kind
+                ))
+                .is_err()
             );
         }
         if declaration.label_names.len() > 1 {
@@ -232,7 +241,7 @@ fn test_rejects_native_schema_changes() {
             );
         }
         let vector = registry.register(
-            declaration.name,
+            declaration.feuer_name,
             declaration.description,
             declaration.label_names,
             declaration.kind,
@@ -260,7 +269,7 @@ fn test_rejects_native_schema_changes() {
         if let Some(buckets) = declaration.buckets {
             assert!(
                 catch_unwind(|| registry.register_histogram_vec(
-                    declaration.name.into(),
+                    declaration.feuer_name.into(),
                     declaration.description.into(),
                     declaration.label_names,
                 ))
@@ -270,7 +279,7 @@ fn test_rejects_native_schema_changes() {
             changed[0] *= 2.0;
             assert!(
                 catch_unwind(|| registry.register_histogram_vec_with_buckets(
-                    declaration.name.into(),
+                    declaration.feuer_name.into(),
                     declaration.description.into(),
                     declaration.label_names,
                     changed,
@@ -311,7 +320,7 @@ fn test_global_labels_are_inherited() {
             cache_name: "metrics_global_labels",
         }
         .register_counter_vec(
-            declaration.name.into(),
+            declaration.feuer_name.into(),
             declaration.description.into(),
             declaration.label_names,
         )
@@ -325,6 +334,7 @@ fn test_global_labels_are_inherited() {
         "one typed parent and one cache-labeled child"
     );
     for (key, _, _, value) in series {
+        assert_eq!(key.key().name(), "quickwit_feuer_lookup_total");
         let labels: HashMap<_, _> = key
             .key()
             .labels()
@@ -361,17 +371,19 @@ fn test_native_memory_registration_and_values_without_runtime() {
     let expected: HashSet<_> = DECLARATIONS
         .iter()
         .filter(|declaration| {
-            declaration.name.starts_with("feuer_memory_")
-                || declaration.name.starts_with("feuer_lookup_")
-                || declaration.name == "feuer_io_buffer_pool_bytes"
-                || declaration.name == "feuer_admission_filter_total"
-                || (cfg!(target_os = "linux") && declaration.name == "feuer_disk_write_queue_total")
+            declaration.feuer_name.starts_with("feuer_memory_")
+                || declaration.feuer_name.starts_with("feuer_lookup_")
+                || declaration.feuer_name == "feuer_insert_size_bytes"
+                || declaration.feuer_name == "feuer_io_buffer_pool_bytes"
+                || declaration.feuer_name == "feuer_admission_filter_total"
+                || (cfg!(target_os = "linux")
+                    && declaration.feuer_name == "feuer_disk_write_queue_total")
         })
-        .map(|declaration| declaration.name)
+        .map(|declaration| declaration.quickwit_name)
         .collect();
     assert_eq!(names, expected);
     let hit = ::metrics::Key::from_parts(
-        "feuer_lookup_total",
+        "quickwit_feuer_lookup_total",
         vec![
             ::metrics::Label::new("cache", cache_name),
             ::metrics::Label::new("outcome", "memory_hit"),
@@ -379,7 +391,7 @@ fn test_native_memory_registration_and_values_without_runtime() {
     );
     assert_eq!(values[&hit], DebugValue::Counter(1));
     let capacity = ::metrics::Key::from_parts(
-        "feuer_memory_capacity_bytes",
+        "quickwit_feuer_memory_capacity_bytes",
         vec![::metrics::Label::new("cache", cache_name)],
     );
     assert_eq!(
@@ -388,7 +400,7 @@ fn test_native_memory_registration_and_values_without_runtime() {
     );
     let statuses: HashSet<_> = values
         .keys()
-        .filter(|key| key.name() == "feuer_io_buffer_pool_bytes")
+        .filter(|key| key.name() == "quickwit_feuer_io_buffer_pool_bytes")
         .map(|key| {
             assert!(
                 key.labels()
@@ -427,7 +439,7 @@ async fn test_native_disk_registration_matches_complete_inventory() {
         names,
         DECLARATIONS
             .iter()
-            .map(|declaration| declaration.name)
+            .map(|declaration| declaration.quickwit_name)
             .collect()
     );
 }

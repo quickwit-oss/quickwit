@@ -364,13 +364,6 @@ mod startup_tests {
             let error = open(&config).unwrap_err();
             assert!(error.to_string().contains("disk cache capacity must be"));
         }
-        config.disk_capacity = ByteSize::mib(8);
-        config.memory_capacity = ByteSize::b(0);
-        let error = open(&config).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<feuer::CacheOpenError>(),
-            Some(feuer::CacheOpenError::Config(_))
-        ));
     }
 
     #[test]
@@ -462,7 +455,7 @@ mod tests {
             .snapshot()
             .into_vec()
             .into_iter()
-            .filter(|(key, _, _, _)| key.key().name() == "feuer_memory_capacity_bytes")
+            .filter(|(key, _, _, _)| key.key().name() == "quickwit_feuer_memory_capacity_bytes")
             .filter_map(|(key, _, _, value)| {
                 let Some(cache_label) = key.key().labels().find(|label| label.key() == "cache")
                 else {

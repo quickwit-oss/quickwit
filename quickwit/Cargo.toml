@@ -89,7 +89,7 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 fail = "0.5"
 flate2 = "1.1"
 flume = "0.12"
-feuer = { git = "https://github.com/PSeitz/feuer", rev = "cff661183a34a0522350e1928da862d32b41a87c" }
+feuer = "0.2.0"
 fnv = "1"
 futures = "0.3"
 futures-util = { version = "0.3", default-features = false }
@@ -190,7 +190,7 @@ quote = "1.0"
 rand = "0.10"
 rand_distr = "0.6"
 rayon = "1.12"
-rdkafka = { version = "0.39", default-features = false, features = [
+rdkafka = { version = "0.40", default-features = false, features = [
   "cmake-build",
   "libz",
   "ssl",
@@ -384,7 +384,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "c005b68425675a1a022f5c28c872d932260e454b", default-features = false, features = [
+tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -393,7 +393,7 @@ tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "c005b684256
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "c005b68425675a1a022f5c28c872d932260e454b" }
+tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version

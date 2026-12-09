@@ -37,7 +37,9 @@ enum CreateMetric {
 
 #[derive(Debug)]
 struct Declaration {
-    name: &'static str,
+    feuer_name: &'static str,
+    #[cfg(test)]
+    quickwit_name: &'static str,
     description: &'static str,
     kind: MetricKind,
     label_names: &'static [&'static str],
@@ -46,29 +48,41 @@ struct Declaration {
 }
 
 impl Declaration {
-    fn lookup(name: &str) -> &'static Self {
+    fn lookup(feuer_name: &str) -> &'static Self {
         declarations::DECLARATIONS
             .iter()
-            .find(|declaration| declaration.name == name)
-            .unwrap_or_else(|| panic!("unregistered Feuer metric: {name}"))
+            .find(|declaration| declaration.feuer_name == feuer_name)
+            .unwrap_or_else(|| panic!("unregistered Feuer metric: {feuer_name}"))
+    }
+
+    #[cfg(test)]
+    fn lookup_quickwit(quickwit_name: &str) -> &'static Self {
+        declarations::DECLARATIONS
+            .iter()
+            .find(|declaration| declaration.quickwit_name == quickwit_name)
+            .unwrap_or_else(|| panic!("unregistered Quickwit Feuer metric: {quickwit_name}"))
     }
 
     fn validate(&self, kind: MetricKind, description: &str, label_names: &[&str]) {
-        assert_eq!(self.kind, kind, "Feuer metric type changed: {}", self.name);
+        assert_eq!(
+            self.kind, kind,
+            "Feuer metric type changed: {}",
+            self.feuer_name
+        );
         assert_eq!(
             self.label_names, label_names,
             "Feuer label schema changed: {}",
-            self.name
+            self.feuer_name
         );
         assert_eq!(
             self.description, description,
             "Feuer description changed: {}",
-            self.name
+            self.feuer_name
         );
     }
 }
 
-/// Forward Feuer metrics through Quickwit's metric declarations.
+/// Forward Feuer metrics through Quickwit's metric declarations with the `quickwit_` prefix.
 ///
 /// Install the recorder and global labels before the first registration. Parents register
 /// series with global labels. Children receive observations with Feuer's labels and the
@@ -153,7 +167,7 @@ struct MetricVec {
 impl CounterVecOps for MetricVec {
     fn counter(&self, label_values: &[Cow<'static, str>]) -> BoxedCounter {
         let CreateMetric::Counter(create) = self.declaration.create_metric else {
-            panic!("expected counter: {}", self.declaration.name);
+            panic!("expected counter: {}", self.declaration.feuer_name);
         };
         create(self.cache_name, label_values)
     }
@@ -162,7 +176,7 @@ impl CounterVecOps for MetricVec {
 impl GaugeVecOps for MetricVec {
     fn gauge(&self, label_values: &[Cow<'static, str>]) -> BoxedGauge {
         let CreateMetric::Gauge(create) = self.declaration.create_metric else {
-            panic!("expected gauge: {}", self.declaration.name);
+            panic!("expected gauge: {}", self.declaration.feuer_name);
         };
         create(self.cache_name, label_values)
     }
@@ -171,7 +185,7 @@ impl GaugeVecOps for MetricVec {
 impl HistogramVecOps for MetricVec {
     fn histogram(&self, label_values: &[Cow<'static, str>]) -> BoxedHistogram {
         let CreateMetric::Histogram(create) = self.declaration.create_metric else {
-            panic!("expected histogram: {}", self.declaration.name);
+            panic!("expected histogram: {}", self.declaration.feuer_name);
         };
         create(self.cache_name, label_values)
     }
