@@ -455,10 +455,6 @@ impl MetastoreService for PostgresqlMetastore {
         Ok(())
     }
 
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        vec![self.uri.clone()]
-    }
-
     // Index API:
     // - `create_index`
     // - `update_index`
@@ -2037,7 +2033,6 @@ mod tests {
     use std::collections::HashSet;
 
     use async_trait::async_trait;
-    use quickwit_common::uri::Protocol;
     use quickwit_doc_mapper::tag_pruning::TagFilterAst;
     use quickwit_proto::ingest::Shard;
     use quickwit_proto::metastore::MetastoreService;
@@ -2126,10 +2121,9 @@ mod tests {
     metastore_test_suite!(crate::PostgresqlMetastore);
 
     #[tokio::test]
-    async fn test_metastore_connectivity_and_endpoints() {
+    async fn test_metastore_connectivity() {
         let metastore = PostgresqlMetastore::default_for_test().await;
         metastore.check_connectivity().await.unwrap();
-        assert_eq!(metastore.endpoints()[0].protocol(), Protocol::PostgreSQL);
     }
 
     #[test]

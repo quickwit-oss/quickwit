@@ -8026,7 +8026,6 @@ dependencies = [
  "bytes",
  "bytesize",
  "bytestring",
- "futures",
  "glob",
  "hex",
  "http 1.5.0",

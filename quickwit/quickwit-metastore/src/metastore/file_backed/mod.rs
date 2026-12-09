@@ -462,10 +462,6 @@ impl MetastoreService for FileBackedMetastore {
         Ok(())
     }
 
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        vec![self.storage.uri().clone()]
-    }
-
     // -------------------------------------------------------------------------------
     // Mutations over the high-level index.
 
@@ -1369,7 +1365,7 @@ mod tests {
     use std::sync::Arc;
 
     use futures::executor::block_on;
-    use quickwit_common::uri::{Protocol, Uri};
+    use quickwit_common::uri::Uri;
     use quickwit_config::IndexConfig;
     use quickwit_proto::ingest::Shard;
     use quickwit_proto::metastore::{DeleteQuery, MetastoreError};
@@ -1417,10 +1413,9 @@ mod tests {
     metastore_test_suite!(crate::FileBackedMetastore);
 
     #[tokio::test]
-    async fn test_metastore_connectivity_and_endpoints() {
+    async fn test_metastore_connectivity() {
         let metastore = FileBackedMetastore::default_for_test().await;
         metastore.check_connectivity().await.unwrap();
-        assert_eq!(metastore.endpoints()[0].protocol(), Protocol::Ram);
     }
 
     #[tokio::test]

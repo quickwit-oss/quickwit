@@ -415,6 +415,7 @@ async fn start_control_plane_if_needed(
         check_cluster_configuration(
             &node_config.enabled_services,
             &node_config.peer_seeds,
+            &node_config.metastore_uri,
             primary_metastore_client.clone(),
         )
         .await?;
@@ -1601,18 +1602,15 @@ async fn advertise_node_readiness(
 async fn check_cluster_configuration(
     services: &HashSet<QuickwitService>,
     peer_seeds: &[String],
+    metastore_uri: &Uri,
     metastore: MetastoreServiceClient,
 ) -> anyhow::Result<()> {
     if !services.contains(&QuickwitService::Metastore) || peer_seeds.is_empty() {
         return Ok(());
     }
-    if metastore
-        .endpoints()
-        .iter()
-        .any(|uri| !uri.protocol().is_database())
-    {
+    if !metastore_uri.protocol().is_database() {
         warn!(
-            metastore_endpoints=?metastore.endpoints(),
+            %metastore_uri,
             "Using a file-backed metastore in cluster mode is not recommended for production use.
             Running multiple file-backed metastores simultaneously can lead to data loss.");
     }
@@ -1666,11 +1664,8 @@ mod tests {
     async fn test_check_cluster_configuration() {
         let services = HashSet::from_iter([QuickwitService::Metastore]);
         let peer_seeds = ["192.168.0.12:7280".to_string()];
+        let metastore_uri = Uri::for_test("file:///qwdata/indexes");
         let mut mock_metastore = MockMetastoreService::new();
-
-        mock_metastore
-            .expect_endpoints()
-            .return_const(vec![Uri::for_test("file:///qwdata/indexes")]);
         mock_metastore
             .expect_list_indexes_metadata()
             .return_once(|_| {
@@ -1682,6 +1677,7 @@ mod tests {
         check_cluster_configuration(
             &services,
             &peer_seeds,
+            &metastore_uri,
             MetastoreServiceClient::from_mock(mock_metastore),
         )
         .await
