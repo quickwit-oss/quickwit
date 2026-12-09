@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -20,7 +19,7 @@ use atomic_float::AtomicF64;
 use dashmap::DashMap;
 use metrics::GaugeFn;
 
-use crate::{MetricDescriptor, MetricInfo};
+use crate::MetricInfo;
 
 /// Global deduplication map: cache-key hash → shared gauge handle.
 ///
@@ -45,25 +44,35 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any [`LazyGauge`] is dereferenced.
+/// `init_telemetry()` running before any `LazyLock<Gauge>` is forced.
 ///
 /// Prefer the `gauge!` macro over calling this directly.
 #[doc(hidden)]
 pub fn __gauge_get_or_register(
     hash: u64,
+    eager: bool,
     build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Gauge {
     let gauge_arc = GAUGES
         .entry(hash)
         .or_insert_with(|| {
             let (info, key) = build();
-            let recorder_gauge =
-                metrics::with_recorder(|recorder| recorder.register_gauge(&key, info.metadata));
-            Arc::new(GaugeInner::new(hash, info, key, recorder_gauge))
+            let inner = if eager {
+                let recorder_gauge =
+                    metrics::with_recorder(|recorder| recorder.register_gauge(&key, info.metadata));
+                OnceLock::from(recorder_gauge)
+            } else {
+                OnceLock::new()
+            };
+            Arc::new(GaugeInner::new(hash, info, key, inner))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
-    Gauge(gauge_arc)
+    let gauge = Gauge(gauge_arc);
+    if eager {
+        let _ = gauge.recorder_handle();
+    }
+    gauge
 }
 
 /// Internal storage for a single gauge metric.
@@ -75,8 +84,10 @@ struct GaugeInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided gauge handle for the actual recording backend.
-    inner: metrics::Gauge,
+    /// Recorder-provided gauge handle. Eagerly initialized for runtime
+    /// `gauge!` calls; lazily initialized on first write for `lazy_gauge!`
+    /// so parent-only statics never emit phantom zero series.
+    inner: OnceLock<metrics::Gauge>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicF64,
@@ -86,7 +97,12 @@ struct GaugeInner {
 }
 
 impl GaugeInner {
-    fn new(hash: u64, info: &'static MetricInfo, key: metrics::Key, inner: metrics::Gauge) -> Self {
+    fn new(
+        hash: u64,
+        info: &'static MetricInfo,
+        key: metrics::Key,
+        inner: OnceLock<metrics::Gauge>,
+    ) -> Self {
         Self {
             info,
             key,
@@ -146,7 +162,12 @@ impl Gauge {
         key: metrics::Key,
         inner: metrics::Gauge,
     ) -> Self {
-        Self(Arc::new(GaugeInner::new(hash, info, key, inner)))
+        Self(Arc::new(GaugeInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -159,34 +180,25 @@ impl Gauge {
         self.0.hash
     }
 
-    #[doc(hidden)]
-    #[inline]
-    pub fn __parent_info(&self) -> &'static MetricInfo {
-        self.0.info
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn __parent_hash(&self) -> u64 {
-        self.0.hash
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn __parent_key(&self) -> &metrics::Key {
-        &self.0.key
-    }
-
     /// Returns the [`metrics::Key`] (name + labels) this gauge was
     /// registered with.
     pub fn key(&self) -> &metrics::Key {
         &self.0.key
     }
 
+    #[inline]
+    fn recorder_handle(&self) -> &metrics::Gauge {
+        self.0.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_gauge(&self.0.key, self.0.info.metadata)
+            })
+        })
+    }
+
     /// Adds `value` to the current gauge reading and its shadow atomic.
     pub fn inc_by(&self, value: f64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.recorder_handle().increment(value);
     }
 
     /// Increments the gauge by 1 and its shadow atomic.
@@ -197,7 +209,7 @@ impl Gauge {
     /// Subtracts `value` from the current gauge reading and its shadow atomic.
     pub fn dec_by(&self, value: f64) {
         self.0.shadow.fetch_sub(value, Ordering::Relaxed);
-        self.0.inner.decrement(value);
+        self.recorder_handle().decrement(value);
     }
 
     /// Decrements the gauge by 1 and its shadow atomic.
@@ -208,7 +220,7 @@ impl Gauge {
     /// Replaces the current gauge reading and its shadow atomic with `value`.
     pub fn set(&self, value: f64) {
         self.0.shadow.store(value, Ordering::Relaxed);
-        self.0.inner.set(value);
+        self.recorder_handle().set(value);
     }
 
     /// Returns the current gauge value from the shadow atomic.
@@ -249,7 +261,12 @@ impl Gauge {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local gauges never enter the DashMap.
-        let inner = GaugeInner::new(0, &INFO, KEY.clone(), metrics::Gauge::noop());
+        let inner = GaugeInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Gauge::noop()),
+        );
         Gauge(Arc::new(inner))
     }
 }
@@ -313,7 +330,10 @@ impl GaugeGuard {
 
 impl Drop for GaugeGuard {
     fn drop(&mut self) {
-        self.gauge.dec_by(self.delta.load(Ordering::Relaxed));
+        let delta = self.delta.load(Ordering::Relaxed);
+        if delta != 0.0 {
+            self.gauge.dec_by(delta);
+        }
     }
 }
 
@@ -346,8 +366,10 @@ impl Drop for GaugeGuard {
 /// ```
 #[macro_export]
 macro_rules! gauge {
-    // Base declaration with explicit separator, system, and subsystem prefix - zero allocations.
+    // Internal implementation parameterized by `$eager` (true for runtime `gauge!`,
+    // false for static `lazy_gauge!`).
     (
+        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         system: $system:expr,
@@ -367,13 +389,14 @@ macro_rules! gauge {
         $crate::__metric_declaration!(
             metric_type: $crate::Gauge,
             register_fn: $crate::__gauge_get_or_register,
-            metric_info: &INFO
+            metric_info: &INFO,
+            eager: $eager
             $(, $label => $value)*
         )
     }};
 
-    // Base declaration with explicit system and subsystem prefix - zero allocations.
     (
+        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         system: $system:expr,
@@ -381,6 +404,7 @@ macro_rules! gauge {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::gauge!(
+            @impl $eager;
             name: $name,
             description: $description,
             system: $system,
@@ -390,8 +414,8 @@ macro_rules! gauge {
         )
     }};
 
-    // Base declaration with subsystem only — system defaults to SYSTEM.
     (
+        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         subsystem: $subsystem:expr,
@@ -399,6 +423,7 @@ macro_rules! gauge {
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::gauge!(
+            @impl $eager;
             name: $name,
             description: $description,
             system: $crate::SYSTEM,
@@ -408,14 +433,15 @@ macro_rules! gauge {
         )
     }};
 
-    // Base declaration with subsystem only — system defaults to SYSTEM.
     (
+        @impl $eager:expr;
         name: $name:literal,
         description: $description:literal,
         subsystem: $subsystem:expr
         $(, $label:literal => $value:literal)* $(,)?
     ) => {{
         $crate::gauge!(
+            @impl $eager;
             name: $name,
             description: $description,
             system: $crate::SYSTEM,
@@ -424,10 +450,8 @@ macro_rules! gauge {
         )
     }};
 
-    // Parent extension with inline dynamic labels.
-    // Derives a child gauge by inheriting the parent's name and labels,
-    // appending new (possibly dynamic) key => value pairs.
     (
+        @impl $eager:expr;
         parent: $parent:expr,
         $($label:literal => $value:expr),+ $(,)?
     ) => {
@@ -435,16 +459,17 @@ macro_rules! gauge {
             metric_type: $crate::Gauge,
             register_fn: $crate::__gauge_get_or_register,
             parent: $parent,
-            metric_info: $parent.__parent_info(),
+            metric_info: $parent.__info(),
+            eager: $eager,
             // Seed with parent hash, fold in each (name, value) pair.
-            hash: $crate::__key_hash!($parent.__parent_hash(), $(($label, $value)),+),
+            hash: $crate::__key_hash!($parent.__hash(), $(($label, $value)),+),
             label_count: $crate::__count!($($label)*),
             labels_iter: [$($crate::__metrics::Label::new($label, $value)),+].into_iter()
         )
     };
 
-    // Parent extension via one or more pre-built Labels<N> bundles.
     (
+        @impl $eager:expr;
         parent: $parent:expr,
         labels: [$($labels:expr),+ $(,)?] $(,)?
     ) => {
@@ -452,217 +477,40 @@ macro_rules! gauge {
             metric_type: $crate::Gauge,
             register_fn: $crate::__gauge_get_or_register,
             parent: $parent,
-            metric_info: $parent.__parent_info(),
+            metric_info: $parent.__info(),
+            eager: $eager,
             hash: $crate::__key_hash(
-                $parent.__parent_hash(),
+                $parent.__hash(),
                 std::iter::empty()$(.chain($labels.iter()))+,
             ),
             label_count: 0usize $(+ $labels.len())+,
             labels_iter: std::iter::empty()$(.chain($labels.__to_labels()))+
         )
     };
-}
 
-enum LazyGaugeInner {
-    Descriptor {
-        descriptor: LazyLock<MetricDescriptor<MetricInfo>>,
-        metric: OnceLock<Gauge>,
-    },
-    Direct(LazyLock<Gauge>),
+    // Public entry point: runtime `gauge!` registers eagerly on creation.
+    ($($arg:tt)*) => {
+        $crate::gauge!(@impl true; $($arg)*)
+    };
 }
 
 /// A lazily-initialized [`Gauge`].
 ///
-/// Separates parent metadata (`descriptor`) from recorder registration (`metric`)
-/// so that using a `LazyGauge` as a `parent:` in `gauge!` or `lazy_gauge!`
-/// does not register an untagged parent series with the recorder. Dereferencing
-/// the `LazyGauge` (e.g. calling `.set()`) registers it with the recorder once.
+/// Static gauges created with [`lazy_gauge!`] defer recorder registration
+/// until first write, so parent-only statics never emit phantom zero series.
+pub type LazyGauge = LazyLock<Gauge>;
+
+/// Wraps a [`gauge!`] invocation in a [`LazyGauge`].
 ///
-/// Note: `LazyGauge` is a wrapper struct (not a `std::sync::LazyLock<Gauge>`
-/// type alias). Construct it with [`lazy_gauge!`] or [`LazyGauge::new`].
-pub struct LazyGauge(LazyGaugeInner);
-
-impl LazyGauge {
-    /// Creates a [`LazyGauge`] from an arbitrary initializer function.
-    pub const fn new(init: fn() -> Gauge) -> Self {
-        Self(LazyGaugeInner::Direct(LazyLock::new(init)))
-    }
-
-    #[doc(hidden)]
-    pub const fn __new(init: fn() -> MetricDescriptor<MetricInfo>) -> Self {
-        Self(LazyGaugeInner::Descriptor {
-            descriptor: LazyLock::new(init),
-            metric: OnceLock::new(),
-        })
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn __parent_info(&self) -> &'static MetricInfo {
-        match &self.0 {
-            LazyGaugeInner::Descriptor { descriptor, .. } => descriptor.info,
-            LazyGaugeInner::Direct(metric) => metric.__parent_info(),
-        }
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn __parent_hash(&self) -> u64 {
-        match &self.0 {
-            LazyGaugeInner::Descriptor { descriptor, .. } => descriptor.hash,
-            LazyGaugeInner::Direct(metric) => metric.__parent_hash(),
-        }
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn __parent_key(&self) -> &metrics::Key {
-        match &self.0 {
-            LazyGaugeInner::Descriptor { descriptor, .. } => &descriptor.key,
-            LazyGaugeInner::Direct(metric) => metric.__parent_key(),
-        }
-    }
-}
-
-impl Deref for LazyGauge {
-    type Target = Gauge;
-
-    #[inline]
-    fn deref(&self) -> &Gauge {
-        match &self.0 {
-            LazyGaugeInner::Descriptor { descriptor, metric } => metric.get_or_init(|| {
-                let desc = &**descriptor;
-                __gauge_get_or_register(desc.hash, || (desc.info, desc.key.clone()))
-            }),
-            LazyGaugeInner::Direct(metric) => metric,
-        }
-    }
-}
-
-/// Declares a lazily-initialized static [`LazyGauge`].
-///
-/// Accepts the same arguments as [`gauge!`], but defers recorder registration
-/// until the `LazyGauge` is dereferenced (e.g. `.set()`). Using it as a
-/// `parent:` only builds its descriptor and never registers an unused parent
-/// series with the recorder.
+/// Accepts the same arguments as [`gauge!`] and produces a
+/// `LazyGauge` (`LazyLock<Gauge>`). Recorder registration is deferred until
+/// the first write so using the static as a `parent:` never registers an
+/// untagged zero series.
 #[macro_export]
 macro_rules! lazy_gauge {
-    (
-        name: $name:literal,
-        description: $description:literal,
-        system: $system:expr,
-        subsystem: $subsystem:expr,
-        separator: $separator:expr
-        $(, $label:literal => $value:literal)* $(,)?
-    ) => {
-        $crate::LazyGauge::__new(|| {
-            $crate::__key_info_metadata!(
-                kind: $crate::MetricKind::Gauge,
-                name: $name,
-                description: $description,
-                system: $system,
-                subsystem: $subsystem,
-                separator: $separator
-                $(, $label => $value)*
-            );
-            let hash = $crate::__key_hash!(0, ("", KEY_NAME) $(, ($label, $value))*);
-            $crate::MetricDescriptor {
-                info: &INFO,
-                key: KEY.clone(),
-                hash,
-            }
-        })
-    };
-
-    (
-        name: $name:literal,
-        description: $description:literal,
-        system: $system:expr,
-        subsystem: $subsystem:expr
-        $(, $label:literal => $value:literal)* $(,)?
-    ) => {
-        $crate::lazy_gauge!(
-            name: $name,
-            description: $description,
-            system: $system,
-            subsystem: $subsystem,
-            separator: $crate::SEPARATOR
-            $(, $label => $value)*
-        )
-    };
-
-    (
-        name: $name:literal,
-        description: $description:literal,
-        subsystem: $subsystem:expr,
-        separator: $separator:expr
-        $(, $label:literal => $value:literal)* $(,)?
-    ) => {
-        $crate::lazy_gauge!(
-            name: $name,
-            description: $description,
-            system: $crate::SYSTEM,
-            subsystem: $subsystem,
-            separator: $separator
-            $(, $label => $value)*
-        )
-    };
-
-    (
-        name: $name:literal,
-        description: $description:literal,
-        subsystem: $subsystem:expr
-        $(, $label:literal => $value:literal)* $(,)?
-    ) => {
-        $crate::lazy_gauge!(
-            name: $name,
-            description: $description,
-            system: $crate::SYSTEM,
-            subsystem: $subsystem
-            $(, $label => $value)*
-        )
-    };
-
-    (
-        parent: $parent:expr,
-        $($label:literal => $value:expr),+ $(,)?
-    ) => {
-        $crate::LazyGauge::__new(|| {
-            let parent_key = $parent.__parent_key();
-            let mut all_labels =
-                Vec::with_capacity(parent_key.labels().len() + $crate::__count!($($label)*));
-            all_labels.extend(parent_key.labels().cloned());
-            all_labels.extend([$($crate::__metrics::Label::new($label, $value)),+]);
-            let info = $parent.__parent_info();
-            let hash = $crate::__key_hash!($parent.__parent_hash(), $(($label, $value)),+);
-            $crate::MetricDescriptor {
-                info,
-                key: $crate::__metrics::Key::from_parts(info.key_name, all_labels),
-                hash,
-            }
-        })
-    };
-
-    (
-        parent: $parent:expr,
-        labels: [$($labels:expr),+ $(,)?] $(,)?
-    ) => {
-        $crate::LazyGauge::__new(|| {
-            let parent_key = $parent.__parent_key();
-            let extra_len = 0usize $(+ $labels.len())+;
-            let mut all_labels = Vec::with_capacity(parent_key.labels().len() + extra_len);
-            all_labels.extend(parent_key.labels().cloned());
-            all_labels.extend(std::iter::empty()$(.chain($labels.__to_labels()))+);
-            let info = $parent.__parent_info();
-            let hash = $crate::__key_hash(
-                $parent.__parent_hash(),
-                std::iter::empty()$(.chain($labels.iter()))+,
-            );
-            $crate::MetricDescriptor {
-                info,
-                key: $crate::__metrics::Key::from_parts(info.key_name, all_labels),
-                hash,
-            }
+    ($($arg:tt)*) => {
+        $crate::LazyGauge::new(|| {
+            $crate::gauge!(@impl false; $($arg)*)
         })
     };
 }

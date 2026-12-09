@@ -33,13 +33,15 @@
 //!
 //! ### 1. Declare metrics as lazy statics
 //!
-//! Each metric is defined once, typically at module level, via [`lazy_counter!`],
-//! [`lazy_gauge!`], or [`lazy_histogram!`]. The resulting `Lazy*` wrapper
-//! defers recorder registration until it is dereferenced (e.g. `.inc()`), so
-//! using a static as a `parent:` never registers an untagged parent series.
+//! Each metric is defined once, typically at module level, wrapped in a
+//! [`LazyLock`](std::sync::LazyLock). Static `lazy_*!` metrics defer
+//! recorder registration until first write (so parent-only statics never emit
+//! untagged zero series), while runtime `counter!`/`gauge!`/`histogram!` calls
+//! register eagerly on creation.
 //!
 //! ```rust,ignore
 //! use quickwit_metrics::*;
+//! use std::sync::LazyLock;
 //!
 //! static HTTP_REQUESTS: LazyCounter = lazy_counter!(
 //!     name: "requests_total",
@@ -294,7 +296,7 @@ pub use gauge::__gauge_get_or_register;
 #[doc(hidden)]
 pub use histogram::__histogram_get_or_register;
 #[doc(hidden)]
-pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep, MetricDescriptor};
+pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep};
 
 // Re-exports of `metrics` and `inventory` used inside macro expansions.
 #[doc(hidden)]
