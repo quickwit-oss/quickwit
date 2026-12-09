@@ -422,6 +422,10 @@ quickwit_ingest_docs_total:
   module: quickwit_ingest::metrics
   kind: counter
   description: Total number of docs ingested, measured after validation and before persistence
+quickwit_ingest_fetch_tasks:
+  module: quickwit_ingest::ingest_v2::metrics
+  kind: gauge
+  description: Number of fetch stream tasks running on the ingester.
 quickwit_ingest_ingest_attempts:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter
@@ -430,6 +434,10 @@ quickwit_ingest_ingest_result_total:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter
   description: Number of ingest requests by result
+quickwit_ingest_persist_subrequests_total:
+  module: quickwit_ingest::ingest_v2::metrics
+  kind: counter
+  description: Number of persist subrequests processed by the ingester, by result and failure reason.
 quickwit_ingest_queue_count:
   module: quickwit_ingest::metrics
   kind: gauge
@@ -458,6 +466,10 @@ quickwit_ingest_skipped_mrecords_total:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter
   description: Number of mrecords skipped during decoding, by reason (e.g. an unknown header version or record type written by a newer binary).
+quickwit_ingest_time_to_fetch_secs:
+  module: quickwit_ingest::ingest_v2::metrics
+  kind: histogram
+  description: Time from a fetch stream task starting to wait for new data on its shard to reading the next batch, in seconds.
 quickwit_ingest_wal_acquire_lock_request_duration_secs:
   module: quickwit_ingest::ingest_v2::metrics
   kind: histogram
