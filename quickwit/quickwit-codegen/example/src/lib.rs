@@ -275,7 +275,7 @@ mod tests {
             }
         });
         let channel = BalanceChannel::from_channel(
-            "127.0.0.1:6666".parse().unwrap(),
+            "127.0.0.1:6666".parse::<SocketAddr>().unwrap(),
             Endpoint::from_static("http://127.0.0.1:6666").connect_lazy(),
         );
         let grpc_client = HelloClient::from_balance_channel(channel, MAX_GRPC_MESSAGE_SIZE, None);
@@ -332,7 +332,7 @@ mod tests {
         grpc_client.check_connectivity().await.unwrap();
 
         // The connectivity check fails if there is no client behind the channel.
-        let (balance_channel, _): (BalanceChannel<SocketAddr>, _) = BalanceChannel::new();
+        let (balance_channel, _change_tx) = BalanceChannel::new::<SocketAddr>();
         let grpc_client =
             HelloClient::from_balance_channel(balance_channel, MAX_GRPC_MESSAGE_SIZE, None);
         assert_eq!(
@@ -426,7 +426,7 @@ mod tests {
             }
         });
         let channel = BalanceChannel::from_channel(
-            "127.0.0.1:33333".parse().unwrap(),
+            "127.0.0.1:33333".parse::<SocketAddr>().unwrap(),
             Endpoint::from_static("http://127.0.0.1:33333").connect_lazy(),
         );
         let grpc_client = HelloClient::from_balance_channel(
@@ -767,7 +767,7 @@ mod tests {
     #[tokio::test]
     async fn test_from_channel() {
         let balance_channed = BalanceChannel::from_channel(
-            "127.0.0.1:7777".parse().unwrap(),
+            "127.0.0.1:7777".parse::<SocketAddr>().unwrap(),
             Endpoint::from_static("http://127.0.0.1:7777").connect_lazy(),
         );
         HelloClient::from_balance_channel(balance_channed, MAX_GRPC_MESSAGE_SIZE, None);
@@ -853,12 +853,11 @@ mod tests {
     async fn test_transport_errors_handling() {
         quickwit_common::setup_logging_for_tests();
 
-        let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let channel = Endpoint::from_static("http://127.0.0.1:9999")
             .timeout(Duration::from_millis(100))
             .connect_lazy();
         let max_message_size = ByteSize::mib(1);
-        let grpc_client = HelloClient::from_channel(addr, channel, max_message_size, None);
+        let grpc_client = HelloClient::from_channel(channel, max_message_size, None);
 
         let error = grpc_client
             .hello(HelloRequest {
