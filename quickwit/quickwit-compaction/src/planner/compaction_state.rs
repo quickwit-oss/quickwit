@@ -33,6 +33,7 @@ pub(crate) const MAX_COMPACTION_FAILURES: u32 = 3;
 pub(crate) const INITIAL_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_QUARANTINED_SPLIT_IDS: usize = 10_000;
 const MAX_FAILED_SPLITS: usize = 50_000;
+const MAX_TIMED_OUT_TASK_IDS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompactionPartitionKey {
@@ -83,6 +84,8 @@ pub struct CompactionState {
     next_failed_seq: u64,
     quarantined_split_ids: HashSet<SplitId>,
     quarantined_order: VecDeque<SplitId>,
+    timed_out_task_ids: HashSet<TaskId>,
+    timed_out_tasks_order: VecDeque<TaskId>,
 }
 
 impl CompactionState {
@@ -234,6 +237,20 @@ impl CompactionState {
         }
     }
 
+    fn record_timed_out_task(&mut self, task_id: TaskId) -> bool {
+        if self.timed_out_task_ids.insert(task_id.clone()) {
+            self.timed_out_tasks_order.push_back(task_id);
+            while self.timed_out_tasks_order.len() > MAX_TIMED_OUT_TASK_IDS {
+                if let Some(evicted) = self.timed_out_tasks_order.pop_front() {
+                    self.timed_out_task_ids.remove(&evicted);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Adds a split to the needs_compaction set.
     pub fn track_split(&mut self, split: SplitMetadata) {
         let split_id = split.split_id.clone();
@@ -278,11 +295,13 @@ impl CompactionState {
 
     pub fn process_successes(&mut self, successes: &[CompactionSuccess]) {
         for success in successes {
+            self.timed_out_task_ids.remove(&success.task_id);
             if let Some(inflight) = self.in_flight.remove(&success.task_id) {
                 info!(task_id=%success.task_id, "compaction task completed");
                 for split_id in &inflight.split_ids {
                     self.in_flight_split_ids.remove(split_id.as_str());
                     self.failed_splits.remove(split_id.as_str());
+                    self.quarantined_split_ids.remove(split_id.as_str());
                 }
             }
         }
@@ -291,11 +310,14 @@ impl CompactionState {
     pub fn process_failures(&mut self, failures: &[CompactionFailure]) {
         let now = Instant::now();
         for failure in failures {
+            let already_timed_out = self.timed_out_task_ids.remove(&failure.task_id);
             if let Some(inflight) = self.in_flight.remove(&failure.task_id) {
                 warn!(task_id=%failure.task_id, error=%failure.error_message, "compaction task failed");
                 for split_id in inflight.split_ids {
                     self.in_flight_split_ids.remove(&split_id);
-                    self.record_split_failure(split_id, now);
+                    if !already_timed_out {
+                        self.record_split_failure(split_id, now);
+                    }
                 }
             }
         }
@@ -339,9 +361,12 @@ impl CompactionState {
             if let Some(inflight) = self.in_flight.remove(&task_id) {
                 error!(%task_id, remote_node_id=%inflight.node_id, "compaction task timed out");
                 TIMED_OUT_OPERATIONS.inc();
+                let first_timeout_for_task = self.record_timed_out_task(task_id);
                 for split_id in inflight.split_ids {
                     self.in_flight_split_ids.remove(&split_id);
-                    self.record_split_failure(split_id, now);
+                    if first_timeout_for_task {
+                        self.record_split_failure(split_id, now);
+                    }
                 }
             }
         }
@@ -760,5 +785,54 @@ mod tests {
         assert!(!state.failed_splits.contains_key("split-0"));
         assert!(!state.failed_splits.contains_key("split-255"));
         assert!(state.is_split_tracked(&format!("split-{}", MAX_FAILED_SPLITS + 255)));
+    }
+
+    #[test]
+    fn test_timeout_followed_by_adopted_failure_counts_once() {
+        let node_id = NodeId::from_str("worker-1");
+        let mut state = CompactionState::default();
+
+        // First attempt fails normally so split has 1 prior failure.
+        state.in_flight_split_ids.insert(SplitId::from("s1"));
+        state.record_assignment(
+            "task-1".to_string(),
+            HashSet::from([SplitId::from("s1")]),
+            node_id.clone(),
+        );
+        state.process_failures(&[CompactionFailure {
+            task_id: "task-1".to_string(),
+            error_message: "boom".to_string(),
+        }]);
+        state.release_expired_backoffs_at(Instant::now() + INITIAL_FAILURE_BACKOFF);
+
+        // Second attempt times out, then worker resumes heartbeats and later reports failure.
+        state.in_flight_split_ids.insert(SplitId::from("s1"));
+        state.in_flight.insert(
+            "task-2".to_string(),
+            InFlightCompaction {
+                split_ids: HashSet::from([SplitId::from("s1")]),
+                node_id: node_id.clone(),
+                last_heartbeat: Instant::now() - HEARTBEAT_TIMEOUT - Duration::from_secs(1),
+            },
+        );
+        state.check_heartbeat_timeouts();
+        assert_eq!(state.failed_splits.get("s1").map(|s| s.attempts), Some(2));
+        assert!(!state.quarantined_split_ids.contains("s1"));
+
+        state.update_heartbeats(
+            &node_id,
+            &[CompactionInProgress {
+                task_id: "task-2".to_string(),
+                index_uid: Some(IndexUid::for_test("test-index", 0)),
+                source_id: "test-source".to_string(),
+                split_ids: vec!["s1".to_string()],
+            }],
+        );
+        state.process_failures(&[CompactionFailure {
+            task_id: "task-2".to_string(),
+            error_message: "late failure".to_string(),
+        }]);
+        assert_eq!(state.failed_splits.get("s1").map(|s| s.attempts), Some(2));
+        assert!(!state.quarantined_split_ids.contains("s1"));
     }
 }
