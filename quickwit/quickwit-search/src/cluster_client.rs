@@ -314,7 +314,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use quickwit_common::rendezvous_hasher::node_affinity;
+    use quickwit_common::rendezvous_hasher::sort_by_rdv_affinity;
     use quickwit_proto::search::{
         LeafRequestRef, PartialHit, SearchRequest, SortValue, SplitIdAndFooterOffsets,
         SplitSearchError,
@@ -335,8 +335,7 @@ mod tests {
             .copied()
             .map(|port| (NodeId::from_str(&format!("node-{port}")), port))
             .collect();
-        nodes
-            .sort_by_cached_key(|(node_id, _port)| std::cmp::Reverse(node_affinity(node_id, &key)));
+        sort_by_rdv_affinity(&mut nodes, key, |(node_id, _port)| node_id);
         nodes.into_iter().map(|(_node_id, port)| port).collect()
     }
 

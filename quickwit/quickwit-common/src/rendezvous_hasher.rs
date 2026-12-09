@@ -29,7 +29,7 @@ pub fn node_affinity<T: Hash, U: Hash>(node: T, key: &U) -> u64 {
 
 /// Sorts the nodes by decreasing affinity with `key`, identifying each node by `node_id_fn`.
 /// This is called rendezvous hashing.
-pub fn sort_by_rendez_vous_hash<T, N, U>(nodes: &mut [T], key: U, node_id_fn: impl Fn(&T) -> &N)
+pub fn sort_by_rdv_affinity<T, N, U>(nodes: &mut [T], key: U, node_id_fn: impl Fn(&T) -> &N)
 where
     N: Hash + ?Sized,
     U: Hash,
@@ -42,12 +42,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_utils_sort_by_rendez_vous_hash() {
+    fn test_utils_sort_by_rdv_affinity() {
         let mut nodes_four = vec!["node-4", "node-3", "node-1", "node-2"];
-        sort_by_rendez_vous_hash(&mut nodes_four, "key", |node| node);
+        sort_by_rdv_affinity(&mut nodes_four, "key", |node| node);
 
         let mut nodes_three = vec!["node-1", "node-2", "node-4"];
-        sort_by_rendez_vous_hash(&mut nodes_three, "key", |node| node);
+        sort_by_rdv_affinity(&mut nodes_three, "key", |node| node);
         let expected_three: Vec<&str> = nodes_four
             .iter()
             .copied()
@@ -56,7 +56,7 @@ mod tests {
         assert_eq!(nodes_three, expected_three);
 
         let mut nodes_two = vec!["node-1", "node-4"];
-        sort_by_rendez_vous_hash(&mut nodes_two, "key", |node| node);
+        sort_by_rdv_affinity(&mut nodes_two, "key", |node| node);
         let expected_two: Vec<&str> = nodes_four
             .iter()
             .copied()

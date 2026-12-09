@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use quickwit_common::get_bool_from_env_cached;
 use quickwit_common::pubsub::EventSubscriber;
-use quickwit_common::rendezvous_hasher::{node_affinity, sort_by_rendez_vous_hash};
+use quickwit_common::rendezvous_hasher::{node_affinity, sort_by_rdv_affinity};
 use quickwit_metrics::counter;
 use quickwit_proto::search::{ReportSplit, ReportSplitsRequest};
 use quickwit_proto::types::NodeId;
@@ -121,7 +121,7 @@ impl SearchJobPlacer {
         affinity_key: &[u8],
     ) -> impl Iterator<Item = SearchServiceClient> {
         let mut nodes: Vec<(NodeId, SearchServiceClient)> = self.searcher_pool.pairs();
-        sort_by_rendez_vous_hash(&mut nodes, affinity_key, |(node_id, _client)| node_id);
+        sort_by_rdv_affinity(&mut nodes, affinity_key, |(node_id, _client)| node_id);
         nodes.into_iter().map(|(_node_id, client)| client)
     }
 
@@ -129,7 +129,7 @@ impl SearchJobPlacer {
     #[cfg(test)]
     async fn best_node_ids_per_affinity(&self, affinity_key: &[u8]) -> Vec<NodeId> {
         let mut node_ids: Vec<NodeId> = self.searcher_pool.keys();
-        sort_by_rendez_vous_hash(&mut node_ids, affinity_key, |node_id| node_id);
+        sort_by_rdv_affinity(&mut node_ids, affinity_key, |node_id| node_id);
         node_ids
     }
 
@@ -217,16 +217,16 @@ impl SearchJobPlacer {
             for (node, load_result) in candidate_nodes.iter_mut().zip(loads) {
                 match load_result {
                     Ok(Ok(load)) => node.load = Some(load),
-                    Ok(Err(err)) => {
+                    Ok(Err(error)) => {
                         warn!(
-                            grpc_addr=%node.client.grpc_addr(),
-                            err=%err,
+                            node_id=%node.node_id,
+                            %error,
                             "failed to get load from searcher node; node will only be used as last resort"
                         );
                     }
                     Err(_timeout) => {
                         warn!(
-                            grpc_addr=%node.client.grpc_addr(),
+                            node_id=%node.node_id,
                             "timed out getting load from searcher node; node will only be used as last resort"
                         );
                     }
@@ -290,7 +290,7 @@ impl SearchJobPlacer {
             }
         };
         for job in jobs {
-            sort_by_rendez_vous_hash(&mut candidate_nodes, job.split_id(), |candidate_node| {
+            sort_by_rdv_affinity(&mut candidate_nodes, job.split_id(), |candidate_node| {
                 &candidate_node.node_id
             });
 
