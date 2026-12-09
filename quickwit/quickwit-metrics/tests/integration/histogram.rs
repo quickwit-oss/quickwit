@@ -127,14 +127,13 @@ fn timer_outliving_local_recorder_scope_records_to_local_recorder() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let timer = with_local_recorder(&recorder, || {
-        static BASE: quickwit_metrics::LazyHistogram = quickwit_metrics::lazy_histogram!(
+        static LAZY_HIST: quickwit_metrics::LazyHistogram = quickwit_metrics::lazy_histogram!(
             name: "h_timer_scoped",
             description: "scoped timer histogram",
             subsystem: "test",
             buckets: vec![1.0],
         );
-        let h = histogram!(parent: BASE, "op" => "read");
-        HistogramTimer::new(&h)
+        HistogramTimer::new(&LAZY_HIST)
     });
     // Drop outside `with_local_recorder`: observation must still land in `recorder`.
     drop(timer);

@@ -496,8 +496,9 @@ macro_rules! gauge {
 
 /// A lazily-initialized [`Gauge`].
 ///
-/// Static gauges created with [`lazy_gauge!`] defer recorder registration
-/// until first write, so parent-only statics never emit phantom zero series.
+/// Static gauges created with [`crate::lazy_gauge!`] defer recorder
+/// registration until first write, so parent-only statics never emit phantom
+/// zero series.
 pub type LazyGauge = LazyLock<Gauge>;
 
 /// Wraps a [`gauge!`] invocation in a [`LazyGauge`].

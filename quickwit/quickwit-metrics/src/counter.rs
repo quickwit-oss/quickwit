@@ -418,8 +418,9 @@ macro_rules! counter {
 
 /// A lazily-initialized [`Counter`].
 ///
-/// Static counters created with [`lazy_counter!`] defer recorder registration
-/// until first write, so parent-only statics never emit phantom zero series.
+/// Static counters created with [`crate::lazy_counter!`] defer recorder
+/// registration until first write, so parent-only statics never emit phantom
+/// zero series.
 pub type LazyCounter = LazyLock<Counter>;
 
 /// Wraps a [`counter!`] invocation in a [`LazyCounter`].

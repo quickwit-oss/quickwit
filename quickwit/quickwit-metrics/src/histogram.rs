@@ -229,6 +229,10 @@ pub struct HistogramTimer {
 impl HistogramTimer {
     /// Starts a timer that records the elapsed time in seconds when dropped.
     pub fn new(histogram: &Histogram) -> Self {
+        // Bind to the currently active recorder when the timer starts so that
+        // lazy histograms created inside `with_local_recorder` still report to
+        // that recorder if the timer is dropped after the scope exits.
+        let _ = histogram.recorder_handle();
         Self {
             histogram: histogram.clone(),
             start: Instant::now(),
@@ -427,7 +431,7 @@ macro_rules! histogram {
 
 /// A lazily-initialized [`Histogram`].
 ///
-/// Static histograms created with [`lazy_histogram!`] defer recorder
+/// Static histograms created with [`crate::lazy_histogram!`] defer recorder
 /// registration until first observation, so parent-only statics never emit
 /// phantom empty series.
 pub type LazyHistogram = LazyLock<Histogram>;
