@@ -19,8 +19,8 @@ use std::time::Instant;
 use futures::{Future, ready};
 use pin_project::{pin_project, pinned_drop};
 use quickwit_metrics::{
-    Labels, LazyCounter, LazyGauge, LazyHistogram, SharedLabels, counter, gauge, histogram, labels,
-    lazy_counter, lazy_gauge, lazy_histogram,
+    Labels, LazyCounter, LazyGauge, LazyHistogram, counter, gauge, histogram, labels, lazy_counter,
+    lazy_gauge, lazy_histogram,
 };
 use tower::retry::Policy;
 use tower::{Layer, Service};
@@ -90,12 +90,13 @@ static GRPC_REQUEST_DURATION_SECONDS: LazyHistogram = lazy_histogram!(
 );
 
 #[derive(Clone)]
-pub struct GrpcMetrics<S> {
+pub struct GrpcMetrics<S, const N: usize = 0> {
     inner: S,
-    base_labels: SharedLabels,
+    default_labels: Labels<3>,
+    extra_labels: Labels<N>,
 }
 
-impl<S, R> Service<R> for GrpcMetrics<S>
+impl<S, R, const N: usize> Service<R> for GrpcMetrics<S, N>
 where
     S: Service<R>,
     S::Error: GrpcStatusCode,
@@ -103,7 +104,7 @@ where
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = ResponseFuture<S::Future>;
+    type Future = ResponseFuture<S::Future, N>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -116,7 +117,7 @@ where
 
         gauge!(
             parent: GRPC_REQUESTS_IN_FLIGHT,
-            labels: [self.base_labels, labels!("rpc" => rpc_name)],
+            labels: [self.default_labels, self.extra_labels, labels!("rpc" => rpc_name)],
         )
         .inc();
 
@@ -126,24 +127,26 @@ where
             rpc_name,
             status: "cancelled",
             code: "cancelled",
-            base_labels: self.base_labels.clone(),
+            default_labels: self.default_labels.clone(),
+            extra_labels: self.extra_labels.clone(),
         }
     }
 }
 
 #[derive(Clone)]
-pub struct GrpcMetricsLayer {
-    base_labels: SharedLabels,
+pub struct GrpcMetricsLayer<const N: usize = 0> {
+    default_labels: Labels<3>,
+    extra_labels: Labels<N>,
 }
 
 /// Retry policy that records each failed attempt which will be retried.
 #[derive(Clone)]
-pub struct GrpcRetryPolicy<P> {
+pub struct GrpcRetryPolicy<P, const N: usize = 0> {
     inner: P,
-    metrics_layer: GrpcMetricsLayer,
+    metrics_layer: GrpcMetricsLayer<N>,
 }
 
-impl<R, T, E, P> Policy<R, T, E> for GrpcRetryPolicy<P>
+impl<R, T, E, P, const N: usize> Policy<R, T, E> for GrpcRetryPolicy<P, N>
 where
     P: Policy<R, T, E>,
     R: RpcName,
@@ -167,10 +170,11 @@ where
     }
 }
 
-impl GrpcMetricsLayer {
+impl GrpcMetricsLayer<0> {
     pub fn new(subsystem: &'static str, kind: &'static str) -> Self {
         Self {
-            base_labels: SharedLabels::from_labels(Self::default_labels(subsystem, kind)),
+            default_labels: Self::default_labels(subsystem, kind),
+            extra_labels: Labels::empty(),
         }
     }
 
@@ -178,33 +182,11 @@ impl GrpcMetricsLayer {
         subsystem: &'static str,
         kind: &'static str,
         extra_labels: Labels<N>,
-    ) -> Self {
-        Self {
-            base_labels: SharedLabels::concat(Self::default_labels(subsystem, kind), extra_labels),
+    ) -> GrpcMetricsLayer<N> {
+        GrpcMetricsLayer {
+            default_labels: Self::default_labels(subsystem, kind),
+            extra_labels,
         }
-    }
-
-    /// Wraps a retry policy to record failed attempts that it retries.
-    pub fn from_retry_policy<P>(&self, inner: P) -> GrpcRetryPolicy<P> {
-        GrpcRetryPolicy {
-            inner,
-            metrics_layer: self.clone(),
-        }
-    }
-
-    fn record_request(&self, rpc_name: &'static str, status: &'static str, code: tonic::Code) {
-        counter!(
-            parent: GRPC_REQUESTS_TOTAL,
-            labels: [
-                self.base_labels,
-                labels!(
-                    "rpc" => rpc_name,
-                    "status" => status,
-                    "code" => grpc_code_label(code),
-                ),
-            ],
-        )
-        .inc();
     }
 
     fn default_labels(subsystem: &'static str, kind: &'static str) -> Labels<3> {
@@ -215,20 +197,47 @@ impl GrpcMetricsLayer {
     }
 }
 
-impl<S> Layer<S> for GrpcMetricsLayer {
-    type Service = GrpcMetrics<S>;
+impl<const N: usize> GrpcMetricsLayer<N> {
+    /// Wraps a retry policy to record failed attempts that it retries.
+    pub fn from_retry_policy<P>(&self, inner: P) -> GrpcRetryPolicy<P, N> {
+        GrpcRetryPolicy {
+            inner,
+            metrics_layer: self.clone(),
+        }
+    }
+
+    fn record_request(&self, rpc_name: &'static str, status: &'static str, code: tonic::Code) {
+        counter!(
+            parent: GRPC_REQUESTS_TOTAL,
+            labels: [
+                self.default_labels,
+                self.extra_labels,
+                labels!(
+                    "rpc" => rpc_name,
+                    "status" => status,
+                    "code" => grpc_code_label(code),
+                ),
+            ],
+        )
+        .inc();
+    }
+}
+
+impl<S, const N: usize> Layer<S> for GrpcMetricsLayer<N> {
+    type Service = GrpcMetrics<S, N>;
 
     fn layer(&self, inner: S) -> Self::Service {
         GrpcMetrics {
             inner,
-            base_labels: self.base_labels.clone(),
+            default_labels: self.default_labels.clone(),
+            extra_labels: self.extra_labels.clone(),
         }
     }
 }
 
 /// Response future for [`GrpcMetrics`].
 #[pin_project(PinnedDrop)]
-pub struct ResponseFuture<F> {
+pub struct ResponseFuture<F, const N: usize = 0> {
     #[pin]
     inner: F,
     start: Instant,
@@ -236,11 +245,12 @@ pub struct ResponseFuture<F> {
     // Should have been called `result` or `outcome` but here we are.
     status: &'static str,
     code: &'static str,
-    base_labels: SharedLabels,
+    default_labels: Labels<3>,
+    extra_labels: Labels<N>,
 }
 
 #[pinned_drop]
-impl<F> PinnedDrop for ResponseFuture<F> {
+impl<F, const N: usize> PinnedDrop for ResponseFuture<F, N> {
     fn drop(self: Pin<&mut Self>) {
         let elapsed = self.start.elapsed().as_secs_f64();
         let rpc_label = labels!("rpc" => self.rpc_name);
@@ -248,23 +258,23 @@ impl<F> PinnedDrop for ResponseFuture<F> {
         let code_label = labels!("code" => self.code);
         counter!(
             parent: GRPC_REQUESTS_TOTAL,
-            labels: [self.base_labels, rpc_label, status_label, code_label],
+            labels: [self.default_labels, self.extra_labels, rpc_label, status_label, code_label],
         )
         .inc();
         histogram!(
             parent: GRPC_REQUEST_DURATION_SECONDS,
-            labels: [self.base_labels, rpc_label, status_label, code_label],
+            labels: [self.default_labels, self.extra_labels, rpc_label, status_label, code_label],
         )
         .observe(elapsed);
         gauge!(
             parent: GRPC_REQUESTS_IN_FLIGHT,
-            labels: [self.base_labels, rpc_label],
+            labels: [self.default_labels, self.extra_labels, rpc_label],
         )
         .dec();
     }
 }
 
-impl<F, T, E> Future for ResponseFuture<F>
+impl<F, T, E, const N: usize> Future for ResponseFuture<F, N>
 where
     F: Future<Output = Result<T, E>>,
     E: GrpcStatusCode,

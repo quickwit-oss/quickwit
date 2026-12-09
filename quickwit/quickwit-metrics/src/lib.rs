@@ -310,7 +310,7 @@ pub mod __inventory {
 pub use counter::{Counter, LazyCounter};
 pub use gauge::{Gauge, GaugeGuard, LazyGauge};
 pub use histogram::{Histogram, HistogramConfig, HistogramTimer, LazyHistogram};
-pub use labels::{LabelNames, Labels, SharedLabels};
+pub use labels::{LabelNames, Labels};
 use metrics::Label;
 // ─── metrics-rs re-exports ───
 pub use metrics::{CounterFn, GaugeFn, HistogramFn};
