@@ -33,13 +33,13 @@
 //!
 //! ### 1. Declare metrics as lazy statics
 //!
-//! Each metric is defined once, typically at module level, wrapped in a
-//! [`LazyLock`](std::sync::LazyLock). The macro registers the metric with
-//! the current recorder on first access and returns a typed handle.
+//! Each metric is defined once, typically at module level, via [`lazy_counter!`],
+//! [`lazy_gauge!`], or [`lazy_histogram!`]. The resulting `Lazy*` wrapper
+//! defers recorder registration until it is dereferenced (e.g. `.inc()`), so
+//! using a static as a `parent:` never registers an untagged parent series.
 //!
 //! ```rust,ignore
 //! use quickwit_metrics::*;
-//! use std::sync::LazyLock;
 //!
 //! static HTTP_REQUESTS: LazyCounter = lazy_counter!(
 //!     name: "requests_total",

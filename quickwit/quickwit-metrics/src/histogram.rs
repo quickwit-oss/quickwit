@@ -59,7 +59,7 @@ static HISTOGRAMS: LazyLock<DashMap<u64, Arc<HistogramInner>>> = LazyLock::new(D
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Histogram>` is forced.
+/// `init_telemetry()` running before any [`LazyHistogram`] is dereferenced.
 ///
 /// Prefer the `histogram!` macro over calling this directly.
 #[doc(hidden)]
@@ -422,6 +422,9 @@ enum LazyHistogramInner {
 /// `lazy_histogram!` does not register an untagged parent series with the
 /// recorder. Dereferencing the `LazyHistogram` (e.g. calling `.observe()`)
 /// registers it with the recorder once.
+///
+/// Note: `LazyHistogram` is a wrapper struct (not a `std::sync::LazyLock<Histogram>`
+/// type alias). Construct it with [`lazy_histogram!`] or [`LazyHistogram::new`].
 pub struct LazyHistogram(LazyHistogramInner);
 
 impl LazyHistogram {

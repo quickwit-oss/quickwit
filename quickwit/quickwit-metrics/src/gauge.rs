@@ -45,7 +45,7 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Gauge>` is forced.
+/// `init_telemetry()` running before any [`LazyGauge`] is dereferenced.
 ///
 /// Prefer the `gauge!` macro over calling this directly.
 #[doc(hidden)]
@@ -477,6 +477,9 @@ enum LazyGaugeInner {
 /// so that using a `LazyGauge` as a `parent:` in `gauge!` or `lazy_gauge!`
 /// does not register an untagged parent series with the recorder. Dereferencing
 /// the `LazyGauge` (e.g. calling `.set()`) registers it with the recorder once.
+///
+/// Note: `LazyGauge` is a wrapper struct (not a `std::sync::LazyLock<Gauge>`
+/// type alias). Construct it with [`lazy_gauge!`] or [`LazyGauge::new`].
 pub struct LazyGauge(LazyGaugeInner);
 
 impl LazyGauge {

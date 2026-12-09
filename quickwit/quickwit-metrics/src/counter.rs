@@ -44,7 +44,7 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 ///
 /// **Callers must ensure that the global recorder is installed before
 /// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Counter>` is forced.
+/// `init_telemetry()` running before any [`LazyCounter`] is dereferenced.
 ///
 /// Prefer the `counter!` macro over calling this directly.
 #[doc(hidden)]
@@ -406,6 +406,9 @@ enum LazyCounterInner {
 /// so that using a `LazyCounter` as a `parent:` in `counter!` or `lazy_counter!`
 /// does not register an untagged parent series with the recorder. Dereferencing
 /// the `LazyCounter` (e.g. calling `.inc()`) registers it with the recorder once.
+///
+/// Note: `LazyCounter` is a wrapper struct (not a `std::sync::LazyLock<Counter>`
+/// type alias). Construct it with [`lazy_counter!`] or [`LazyCounter::new`].
 pub struct LazyCounter(LazyCounterInner);
 
 impl LazyCounter {
