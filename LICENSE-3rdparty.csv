@@ -258,11 +258,11 @@ fail,https://github.com/tikv/fail-rs,Apache-2.0,The TiKV Project Developers
 fancy-regex,https://github.com/fancy-regex/fancy-regex,MIT,"Raph Levien <raph@google.com>, Robin Stocker <robin@nibor.org>, Keith Hall <keith.hall@available.systems>"
 fastdivide,https://github.com/fulmicoton/fastdivide,zlib-acknowledgement OR MIT,Paul Masurel <paul.masurel@gmail.com>
 fastrand,https://github.com/smol-rs/fastrand,Apache-2.0 OR MIT,Stjepan Glavina <stjepang@gmail.com>
-feuer,https://github.com/PSeitz/feuer,MIT,Feuer Project Authors
-feuer-historian,https://github.com/PSeitz/feuer,MIT,Feuer Project Authors
-feuer-memory,https://github.com/PSeitz/feuer,MIT,Feuer Project Authors
-feuer-storage,https://github.com/PSeitz/feuer,MIT,Feuer Project Authors
-feuer-utils,https://github.com/PSeitz/feuer,MIT,Feuer Project Authors
+feuer,https://github.com/feuer-rs/feuer,MIT,Pascal Seitz <pascal.seitz@gmail.com>
+feuer-historian,https://github.com/feuer-rs/feuer,MIT,Pascal Seitz <pascal.seitz@gmail.com>
+feuer-memory,https://github.com/feuer-rs/feuer,MIT,Pascal Seitz <pascal.seitz@gmail.com>
+feuer-storage,https://github.com/feuer-rs/feuer,MIT,Pascal Seitz <pascal.seitz@gmail.com>
+feuer-utils,https://github.com/feuer-rs/feuer,MIT,Pascal Seitz <pascal.seitz@gmail.com>
 ff,https://github.com/zkcrypto/ff,MIT OR Apache-2.0,"Sean Bowe <ewillbefull@gmail.com>, Jack Grigg <thestr4d@gmail.com>"
 fiat-crypto,https://github.com/mit-plv/fiat-crypto,MIT OR Apache-2.0 OR BSD-1-Clause,Fiat Crypto library authors <jgross@mit.edu>
 find-msvc-tools,https://github.com/rust-lang/cc-rs,MIT OR Apache-2.0,The find-msvc-tools Authors

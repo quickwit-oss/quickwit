@@ -60,7 +60,7 @@ fn test_complete_inventory_and_buckets() {
             assert!(!buckets.contains_key(declaration.quickwit_name));
         }
     }
-    assert_eq!(counts, [13, 11, 6]);
+    assert_eq!(counts, [13, 11, 7]);
     assert_eq!(buckets.len(), counts[2]);
 }
 
@@ -373,6 +373,7 @@ fn test_native_memory_registration_and_values_without_runtime() {
         .filter(|declaration| {
             declaration.feuer_name.starts_with("feuer_memory_")
                 || declaration.feuer_name.starts_with("feuer_lookup_")
+                || declaration.feuer_name == "feuer_insert_size_bytes"
                 || declaration.feuer_name == "feuer_io_buffer_pool_bytes"
                 || declaration.feuer_name == "feuer_admission_filter_total"
                 || (cfg!(target_os = "linux")
