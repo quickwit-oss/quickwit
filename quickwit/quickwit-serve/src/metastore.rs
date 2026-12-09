@@ -38,7 +38,7 @@ const METASTORE_CLIENT_MAX_CONCURRENCY_ENV_KEY: &str = "QW_METASTORE_CLIENT_MAX_
 const DEFAULT_METASTORE_CLIENT_MAX_CONCURRENCY: usize = 6;
 const GRPC_METASTORE_SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
 
-static PRIMARY_METASTORE_GRPC_CLIENT_METRICS_LAYER: LazyLock<GrpcMetricsLayer<1>> =
+static PRIMARY_METASTORE_GRPC_CLIENT_METRICS_LAYER: LazyLock<GrpcMetricsLayer> =
     LazyLock::new(|| {
         GrpcMetricsLayer::new_with_labels(
             "metastore",
@@ -46,7 +46,7 @@ static PRIMARY_METASTORE_GRPC_CLIENT_METRICS_LAYER: LazyLock<GrpcMetricsLayer<1>
             labels!("metastore_kind" => "primary"),
         )
     });
-static READ_REPLICA_METASTORE_GRPC_CLIENT_METRICS_LAYER: LazyLock<GrpcMetricsLayer<1>> =
+static READ_REPLICA_METASTORE_GRPC_CLIENT_METRICS_LAYER: LazyLock<GrpcMetricsLayer> =
     LazyLock::new(|| {
         GrpcMetricsLayer::new_with_labels(
             "metastore",
@@ -54,7 +54,7 @@ static READ_REPLICA_METASTORE_GRPC_CLIENT_METRICS_LAYER: LazyLock<GrpcMetricsLay
             labels!("metastore_kind" => "read_replica"),
         )
     });
-static PRIMARY_METASTORE_GRPC_SERVER_METRICS_LAYER: LazyLock<GrpcMetricsLayer<1>> =
+static PRIMARY_METASTORE_GRPC_SERVER_METRICS_LAYER: LazyLock<GrpcMetricsLayer> =
     LazyLock::new(|| {
         GrpcMetricsLayer::new_with_labels(
             "metastore",
@@ -62,7 +62,7 @@ static PRIMARY_METASTORE_GRPC_SERVER_METRICS_LAYER: LazyLock<GrpcMetricsLayer<1>
             labels!("metastore_kind" => "primary"),
         )
     });
-static READ_REPLICA_METASTORE_GRPC_SERVER_METRICS_LAYER: LazyLock<GrpcMetricsLayer<1>> =
+static READ_REPLICA_METASTORE_GRPC_SERVER_METRICS_LAYER: LazyLock<GrpcMetricsLayer> =
     LazyLock::new(|| {
         GrpcMetricsLayer::new_with_labels(
             "metastore",

@@ -297,6 +297,8 @@ pub use gauge::__gauge_get_or_register;
 pub use histogram::__histogram_get_or_register;
 #[doc(hidden)]
 pub use inner::{__concatcp, __key_hash, __labels_env_var, __sep};
+#[doc(hidden)]
+pub use labels::__LabelSet;
 
 // Re-exports of `metrics` and `inventory` used inside macro expansions.
 #[doc(hidden)]

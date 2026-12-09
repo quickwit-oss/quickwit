@@ -403,10 +403,10 @@ macro_rules! counter {
             eager: $eager,
             hash: $crate::__key_hash(
                 $parent.__hash(),
-                std::iter::empty()$(.chain($labels.iter()))+,
+                std::iter::empty()$(.chain($crate::__LabelSet::__iter_pairs(&$labels)))+,
             ),
-            label_count: 0usize $(+ $labels.len())+,
-            labels_iter: std::iter::empty()$(.chain($labels.__to_labels()))+
+            label_count: 0usize $(+ $crate::__LabelSet::__len(&$labels))+,
+            labels_iter: std::iter::empty()$(.chain($crate::__LabelSet::__to_labels(&$labels)))+
         )
     };
 
