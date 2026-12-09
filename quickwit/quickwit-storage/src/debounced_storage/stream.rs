@@ -51,19 +51,18 @@ struct StreamDebouncerInner {
 
 struct StreamRemoveOnDrop {
     inner: Weak<StreamDebouncerInner>,
-    key: Option<DebouncerKey>,
+    key: DebouncerKey,
     id: u64,
 }
 
 impl Drop for StreamRemoveOnDrop {
     fn drop(&mut self) {
-        let Some(key) = self.key.take() else {
-            return;
-        };
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        inner.groups.remove_if(&key, |_, entry| entry.id == self.id);
+        inner
+            .groups
+            .remove_if(&self.key, |_, entry| entry.id == self.id);
     }
 }
 
@@ -165,7 +164,7 @@ impl StreamDebouncer {
             joining_readers: joining_readers_sender,
             _remove_on_drop: StreamRemoveOnDrop {
                 inner: Arc::downgrade(&self.inner),
-                key: Some(key),
+                key,
                 id,
             },
         });
@@ -182,10 +181,10 @@ impl StreamDebouncer {
         key: DebouncerKey,
         mut reader: OpenSender,
     ) -> Arc<StreamGroup> {
-        // Declared before the `match` so that both `_stale_group` (on closed registration) and
-        // `group` (if `insert` unwinds) drop strictly after the `DashMap` guard unlocks.
+        // Declared before the `match` so that if `existing_group` is the last strong reference
+        // after `joining_readers.send` fails, its `Drop` runs strictly after the `DashMap` guard
+        // unlocks.
         let mut _stale_group: Option<Arc<StreamGroup>> = None;
-        let group;
         match self.inner.groups.entry(key.clone()) {
             DashMapEntry::Occupied(mut occupied) => {
                 if let Some(existing_group) = occupied.get().group.upgrade() {
@@ -199,16 +198,15 @@ impl StreamDebouncer {
                     }
                 }
                 let (new_group, entry) = self.start_group(storage, key, reader);
-                group = new_group;
                 occupied.insert(entry);
+                new_group
             }
             DashMapEntry::Vacant(vacant) => {
                 let (new_group, entry) = self.start_group(storage, key, reader);
-                group = new_group;
                 vacant.insert(entry);
+                new_group
             }
         }
-        group
     }
 }
 

@@ -31,7 +31,7 @@ mod stream;
 use async_debouncer::AsyncDebouncer;
 use stream::StreamDebouncer;
 
-const NUM_DEBOUNCER_SHARDS: usize = 16;
+const NUM_DEBOUNCER_SHARDS: usize = 64;
 
 type DebouncerKey = (PathBuf, Range<usize>);
 

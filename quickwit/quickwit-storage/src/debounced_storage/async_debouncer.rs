@@ -32,25 +32,24 @@ struct DebouncerEntry<V> {
 }
 
 struct AsyncDebouncerInner<K, V> {
-    cache: DashMap<K, DebouncerEntry<V>, ahash::RandomState>,
+    in_flight: DashMap<K, DebouncerEntry<V>, ahash::RandomState>,
     next_id: AtomicU64,
 }
 
 struct RemoveOnDrop<K: Hash + Eq, V> {
     inner: Weak<AsyncDebouncerInner<K, V>>,
-    key: Option<K>,
+    key: K,
     id: u64,
 }
 
 impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
     fn drop(&mut self) {
-        let Some(key) = self.key.take() else {
-            return;
-        };
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        inner.cache.remove_if(&key, |_, entry| entry.id == self.id);
+        inner
+            .in_flight
+            .remove_if(&self.key, |_, entry| entry.id == self.id);
     }
 }
 
@@ -70,7 +69,7 @@ impl<K: Hash + Eq, V: Clone> Default for AsyncDebouncer<K, V> {
     fn default() -> Self {
         Self {
             inner: Arc::new(AsyncDebouncerInner {
-                cache: DashMap::with_hasher_and_shard_amount(
+                in_flight: DashMap::with_hasher_and_shard_amount(
                     ahash::RandomState::new(),
                     NUM_DEBOUNCER_SHARDS,
                 ),
@@ -83,7 +82,7 @@ impl<K: Hash + Eq, V: Clone> Default for AsyncDebouncer<K, V> {
 #[cfg(test)]
 impl<K: Hash + Eq, V: Clone> AsyncDebouncer<K, V> {
     fn len(&self) -> usize {
-        self.inner.cache.len()
+        self.inner.in_flight.len()
     }
 }
 
@@ -103,7 +102,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
         let inner_fut = build_a_future_fast();
         let drop_guard = RemoveOnDrop {
             inner: Arc::downgrade(&self.inner),
-            key: Some(key),
+            key,
             id,
         };
         let boxed_fut = Box::pin(async move {
@@ -145,10 +144,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
         T: FnOnce() -> F,
         F: Future<Output = V> + Send + 'static,
     {
-        // Declared before the `match` so even if `insert` unwinds while the shard write guard is
-        // held, the `DashMap` entry guard unlocks before `fut` (and its `RemoveOnDrop`) drops.
-        let fut;
-        match self.inner.cache.entry(key.clone()) {
+        match self.inner.in_flight.entry(key.clone()) {
             DashMapEntry::Occupied(mut occupied) => {
                 // A stale entry whose last `Shared` handle just dropped (before its
                 // `RemoveOnDrop` guard acquires this shard lock) fails to upgrade and is
@@ -157,16 +153,15 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
                     return existing_fut;
                 }
                 let (new_fut, entry) = self.build_shared_entry(key, build_a_future_fast);
-                fut = new_fut;
                 occupied.insert(entry);
+                new_fut
             }
             DashMapEntry::Vacant(vacant) => {
                 let (new_fut, entry) = self.build_shared_entry(key, build_a_future_fast);
-                fut = new_fut;
                 vacant.insert(entry);
+                new_fut
             }
         }
-        fut
     }
 }
 
@@ -387,7 +382,7 @@ mod tests {
         // Simulate a stale guard dropping after a newer entry already overwrote the same key.
         let stale_guard = RemoveOnDrop {
             inner: Arc::downgrade(&debouncer.inner),
-            key: Some("k".to_owned()),
+            key: "k".to_string(),
             id: 0,
         };
         drop(fut1);
