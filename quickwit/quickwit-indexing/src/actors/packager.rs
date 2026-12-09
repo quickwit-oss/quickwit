@@ -43,7 +43,7 @@ const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")
 
 use crate::actors::Uploader;
 use crate::models::{
-    EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch,
+    EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch, SplitStats,
 };
 
 /// The role of the packager is to get an index writer and
@@ -312,6 +312,18 @@ fn create_packaged_split(
 
     let serialized_split_fields = serialize_fields_metadata(&fields_metadata);
 
+    let searcher = index_reader.searcher();
+    let split_stats = match searcher.segment_readers().first() {
+        Some(segment_reader) => SplitStats::compute(
+            segment_reader,
+            &fields_metadata,
+            &split_files,
+            serialized_split_fields.len() as u64,
+            hotcache_bytes.len() as u64,
+        )?,
+        None => SplitStats::default(),
+    };
+
     let packaged_split = PackagedSplit {
         serialized_split_fields,
         split_attrs: split.split_attrs,
@@ -319,6 +331,7 @@ fn create_packaged_split(
         tags,
         split_files,
         hotcache_bytes,
+        split_stats,
     };
     Ok(packaged_split)
 }

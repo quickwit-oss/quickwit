@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use fnv::{FnvHashMap, FnvHashSet};
-use quickwit_common::rate_limited_debug;
+use quickwit_common::{rate_limited_debug, rate_limited_warn};
 use quickwit_proto::indexing::{CpuCapacity, IndexingTask};
 use quickwit_proto::types::{AvailabilityZone, NodeId, PipelineUid, ShardId, SourceUid};
 pub use scheduling_logic_model::Eligibility;
@@ -62,6 +62,8 @@ fn populate_problem(
             // TODO ingest v1 is scheduled differently
             None
         }
+        // Local sources are placed outside of the solver.
+        SourceToScheduleType::Local { .. } => None,
         SourceToScheduleType::Sharded {
             shard_ids,
             load_per_shard,
@@ -164,8 +166,9 @@ fn convert_physical_plan_to_solution(
                             // solutions
                             indexer_assignment.add_shards(source_ord, 1);
                         }
-                        SourceToScheduleType::IngestV1 => {
-                            // Ingest V1 is not part of the logical placement algorithm.
+                        SourceToScheduleType::IngestV1 | SourceToScheduleType::Local { .. } => {
+                            // Ingest V1 and local sources are not part of the logical placement
+                            // algorithm.
                         }
                     }
                 }
@@ -198,6 +201,11 @@ pub enum SourceToScheduleType {
         num_pipelines: u32,
         load_per_pipeline: NonZeroU32,
     },
+    /// Each shard gets a dedicated pipeline on the indexer hosting it. These are technically
+    /// sharded, but are do not need to be scheduled, only physically placed.
+    Local {
+        shard_ids: Vec<ShardId>,
+    },
     // deprecated
     IngestV1,
 }
@@ -213,26 +221,33 @@ pub(super) fn compute_max_num_shards_per_pipeline(
 ) -> NonZeroU32 {
     match &source_type {
         SourceToScheduleType::Sharded { load_per_shard, .. } => {
-            NonZeroU32::new(MAX_LOAD_PER_PIPELINE.cpu_millis() / load_per_shard.get())
-                .unwrap_or_else(|| {
-                    // We throttle shard at ingestion to ensure that a shard does not
-                    // exceed 5MB/s.
-                    //
-                    // This value has been chosen to make sure that one full pipeline
-                    // should always be able to handle the load of one shard.
-                    //
-                    // However it is possible for the system to take more than this
-                    // when it is playing catch up.
-                    //
-                    // This is a transitory state, and not a problem per se.
-                    warn!("load per shard is higher than `MAX_LOAD_PER_PIPELINE`");
-                    NonZeroU32::MIN // also colloquially known as `1`
-                })
+            compute_max_num_shards_per_pipeline_for_load(*load_per_shard)
         }
-        SourceToScheduleType::IngestV1 | SourceToScheduleType::NonSharded { .. } => {
-            NonZeroU32::new(1u32).unwrap()
-        }
+        SourceToScheduleType::IngestV1
+        | SourceToScheduleType::NonSharded { .. }
+        | SourceToScheduleType::Local { .. } => NonZeroU32::new(1u32).unwrap(),
     }
+}
+
+pub(super) fn compute_max_num_shards_per_pipeline_for_load(
+    load_per_shard: NonZeroU32,
+) -> NonZeroU32 {
+    NonZeroU32::new(MAX_LOAD_PER_PIPELINE.cpu_millis() / load_per_shard.get()).unwrap_or_else(
+        || {
+            // We throttle shard at ingestion to ensure that a shard does not
+            // exceed 5MB/s.
+            //
+            // This value has been chosen to make sure that one full pipeline
+            // should always be able to handle the load of one shard.
+            //
+            // However it is possible for the system to take more than this
+            // when it is playing catch up.
+            //
+            // This is a transitory state, and not a problem per se.
+            warn!("load per shard is higher than `MAX_LOAD_PER_PIPELINE`");
+            NonZeroU32::MIN // also colloquially known as `1`
+        },
+    )
 }
 
 // This converts a scheduling solution for a given node and a given source.
@@ -343,6 +358,8 @@ fn convert_scheduling_solution_to_physical_plan_single_node_single_source(
                 }]
             }
         }
+        // Local sources are placed per shard, in the postprocessing pass.
+        SourceToScheduleType::Local { .. } => Vec::new(),
     }
 }
 
@@ -424,78 +441,25 @@ fn convert_scheduling_solution_to_physical_plan(
     // We still need to do some extra work for sharded sources: assign missing shards, and possibly
     // adding extra pipelines.
     for source in sources {
-        let SourceToScheduleType::Sharded { shard_ids, .. } = &source.source_type else {
-            continue;
-        };
-        let source_ord = id_to_ord_map.source_ord(&source.source_uid).unwrap();
-        let mut scheduled_shards: FnvHashSet<ShardId> = FnvHashSet::default();
-        let mut remaining_num_shards_per_node: HashMap<NodeId, NonZeroU32> =
-            HashMap::with_capacity(new_physical_plan.num_indexers());
-        for (indexer, indexing_tasks) in new_physical_plan.indexing_tasks_per_indexer_mut() {
-            let indexer_ord = id_to_ord_map.indexer_ord(indexer).unwrap();
-            let eligibility = indexer_infos[indexer].eligibility;
-            let mut num_shards_for_indexer_source: u32 =
-                indexer_assignments[indexer_ord].num_shards(source_ord);
-            for indexing_task in indexing_tasks {
-                if indexing_task.index_uid() == &source.source_uid.index_uid
-                    && indexing_task.source_id == source.source_uid.source_id
-                {
-                    indexing_task.shard_ids.retain(|shard_id| {
-                        if !may_keep_shard_in_previous_pipeline(
-                            indexer,
-                            eligibility,
-                            shard_id,
-                            shard_locations,
-                            indexer_infos,
-                        ) {
-                            return false;
-                        }
-                        let shard_added = scheduled_shards.insert(shard_id.clone());
-                        if shard_added {
-                            true
-                        } else {
-                            error!(
-                                "this should never happen. shard was allocated into two pipelines."
-                            );
-                            false
-                        }
-                    });
-                    num_shards_for_indexer_source -= indexing_task.shard_ids.len() as u32;
-                }
-            }
-            if let Some(num_shards_for_indexer_source_non_zero) =
-                NonZeroU32::new(num_shards_for_indexer_source)
-            {
-                remaining_num_shards_per_node
-                    .insert(indexer.clone(), num_shards_for_indexer_source_non_zero);
-            }
-        }
-
-        // Missing shards is an iterator over the shards that are not scheduled into a pipeline yet.
-        let missing_shards: Vec<ShardId> = shard_ids
-            .iter()
-            .filter(|shard_id| !scheduled_shards.contains(shard_id))
-            .cloned()
-            .collect();
-
-        // Let's assign the missing shards.
-        let max_shard_per_pipeline = compute_max_num_shards_per_pipeline(&source.source_type);
-
-        let shard_to_indexer: HashMap<ShardId, NodeId> = assign_shards(
-            missing_shards,
-            remaining_num_shards_per_node,
-            shard_locations,
-            indexer_infos,
-        );
-        for (shard_id, indexer) in shard_to_indexer {
-            add_shard_to_indexer(
-                shard_id,
-                indexer,
-                &source.source_uid,
-                max_shard_per_pipeline,
+        match &source.source_type {
+            SourceToScheduleType::Sharded { shard_ids, .. } => assign_sharded_source_shards(
                 &mut new_physical_plan,
-                source.params_fingerprint,
-            );
+                source,
+                shard_ids,
+                &indexer_assignments,
+                id_to_ord_map,
+                shard_locations,
+                indexer_infos,
+            ),
+            SourceToScheduleType::Local { shard_ids } => assign_local_source_shards(
+                &mut new_physical_plan,
+                source,
+                shard_ids,
+                previous_plan_opt,
+                shard_locations,
+                indexer_infos,
+            ),
+            SourceToScheduleType::NonSharded { .. } | SourceToScheduleType::IngestV1 => {}
         }
     }
     remove_empty_sharded_pipelines(&mut new_physical_plan, sources);
@@ -503,6 +467,146 @@ fn convert_scheduling_solution_to_physical_plan(
     new_physical_plan.normalize();
 
     new_physical_plan
+}
+
+fn assign_sharded_source_shards(
+    physical_plan: &mut PhysicalIndexingPlan,
+    source: &SourceToSchedule,
+    shard_ids: &[ShardId],
+    indexer_assignments: &[IndexerAssignment],
+    id_to_ord_map: &IdToOrdMap,
+    shard_locations: &ShardLocations,
+    indexer_infos: &FnvHashMap<NodeId, IndexerInfo>,
+) {
+    let source_ord = id_to_ord_map.source_ord(&source.source_uid).unwrap();
+    let mut scheduled_shards: FnvHashSet<ShardId> = FnvHashSet::default();
+    let mut remaining_num_shards_per_node: HashMap<NodeId, NonZeroU32> =
+        HashMap::with_capacity(physical_plan.num_indexers());
+    for (indexer, indexing_tasks) in physical_plan.indexing_tasks_per_indexer_mut() {
+        let indexer_ord = id_to_ord_map.indexer_ord(indexer).unwrap();
+        let eligibility = indexer_infos[indexer].eligibility;
+        let mut num_shards_for_indexer_source: u32 =
+            indexer_assignments[indexer_ord].num_shards(source_ord);
+        for indexing_task in indexing_tasks {
+            if indexing_task.index_uid() == &source.source_uid.index_uid
+                && indexing_task.source_id == source.source_uid.source_id
+            {
+                indexing_task.shard_ids.retain(|shard_id| {
+                    if !may_keep_shard_in_previous_pipeline(
+                        indexer,
+                        eligibility,
+                        shard_id,
+                        shard_locations,
+                        indexer_infos,
+                    ) {
+                        return false;
+                    }
+                    let shard_added = scheduled_shards.insert(shard_id.clone());
+                    if shard_added {
+                        true
+                    } else {
+                        error!("this should never happen. shard was allocated into two pipelines");
+                        false
+                    }
+                });
+                num_shards_for_indexer_source -= indexing_task.shard_ids.len() as u32;
+            }
+        }
+        if let Some(num_shards_for_indexer_source_non_zero) =
+            NonZeroU32::new(num_shards_for_indexer_source)
+        {
+            remaining_num_shards_per_node
+                .insert(indexer.clone(), num_shards_for_indexer_source_non_zero);
+        }
+    }
+
+    // Missing shards is an iterator over the shards that are not scheduled into a pipeline yet.
+    let missing_shards: Vec<ShardId> = shard_ids
+        .iter()
+        .filter(|shard_id| !scheduled_shards.contains(shard_id))
+        .cloned()
+        .collect();
+
+    // Let's assign the missing shards.
+    let max_shard_per_pipeline = compute_max_num_shards_per_pipeline(&source.source_type);
+
+    let shard_to_indexer: HashMap<ShardId, NodeId> = assign_shards(
+        missing_shards,
+        remaining_num_shards_per_node,
+        shard_locations,
+        indexer_infos,
+    );
+    for (shard_id, indexer) in shard_to_indexer {
+        add_shard_to_indexer(
+            shard_id,
+            indexer,
+            &source.source_uid,
+            max_shard_per_pipeline,
+            physical_plan,
+            source.params_fingerprint,
+        );
+    }
+}
+
+/// Gives each shard of the local source its own pipeline on the first of the shard's hosts that is
+/// an available indexer, reusing the shard's previous pipeline on that indexer when possible.
+fn assign_local_source_shards(
+    physical_plan: &mut PhysicalIndexingPlan,
+    source: &SourceToSchedule,
+    shard_ids: &[ShardId],
+    previous_plan_opt: Option<&PhysicalIndexingPlan>,
+    shard_locations: &ShardLocations,
+    indexer_infos: &FnvHashMap<NodeId, IndexerInfo>,
+) {
+    let mut reused_pipeline_uids: FnvHashSet<PipelineUid> = FnvHashSet::default();
+    let mut num_unhosted_shards = 0;
+
+    for shard_id in shard_ids {
+        let Some(&indexer_id) = shard_locations
+            .get_shard_locations(shard_id)
+            .iter()
+            .find(|indexer_id| indexer_infos.contains_key(**indexer_id))
+        else {
+            num_unhosted_shards += 1;
+            continue;
+        };
+        let previous_tasks: &[IndexingTask] = previous_plan_opt
+            .and_then(|previous_plan| previous_plan.indexer(indexer_id))
+            .unwrap_or(&[]);
+        let previous_pipeline_uid_opt = previous_tasks
+            .iter()
+            .find(|previous_task| {
+                previous_task.index_uid() == &source.source_uid.index_uid
+                    && previous_task.source_id == source.source_uid.source_id
+                    && previous_task.params_fingerprint == source.params_fingerprint
+                    && previous_task.shard_ids.contains(shard_id)
+            })
+            .and_then(|previous_task| previous_task.pipeline_uid)
+            .filter(|pipeline_uid| !reused_pipeline_uids.contains(pipeline_uid));
+
+        let pipeline_uid = if let Some(previous_pipeline_uid) = previous_pipeline_uid_opt {
+            reused_pipeline_uids.insert(previous_pipeline_uid);
+            previous_pipeline_uid
+        } else {
+            PipelineUid::random()
+        };
+        let indexing_task = IndexingTask {
+            index_uid: Some(source.source_uid.index_uid.clone()),
+            source_id: source.source_uid.source_id.clone(),
+            pipeline_uid: Some(pipeline_uid),
+            shard_ids: vec![shard_id.clone()],
+            params_fingerprint: source.params_fingerprint,
+        };
+        physical_plan.add_indexing_task(indexer_id, indexing_task);
+    }
+    if num_unhosted_shards > 0 {
+        rate_limited_warn!(
+            limit_per_min = 10,
+            "{num_unhosted_shards} shards of local source {} are not hosted by an available \
+             indexer and will not be indexed",
+            source.source_uid
+        );
+    }
 }
 
 // We try to reuse existing pipelines if possible, but if all the shards on this pipeline reach EOF
@@ -1015,10 +1119,11 @@ impl IndexerSpec {
 
 #[cfg(test)]
 pub(crate) fn shard_ids_of_source(source: &SourceToSchedule) -> &[ShardId] {
-    let SourceToScheduleType::Sharded { shard_ids, .. } = &source.source_type else {
-        return &[];
-    };
-    shard_ids
+    match &source.source_type {
+        SourceToScheduleType::Sharded { shard_ids, .. }
+        | SourceToScheduleType::Local { shard_ids } => shard_ids,
+        SourceToScheduleType::NonSharded { .. } | SourceToScheduleType::IngestV1 => &[],
+    }
 }
 
 #[cfg(test)]
@@ -1904,6 +2009,117 @@ mod tests {
             assert_eq!(&expected_tasks[1].source_id, &source_uid1.source_id);
             assert!(expected_tasks[1].shard_ids.is_empty());
         }
+    }
+
+    #[test]
+    fn test_local_source_pipelines() {
+        let indexer1 = NodeId::from_str("indexer1");
+        let indexer2 = NodeId::from_str("indexer2");
+        let unavailable_indexer = NodeId::from_str("unavailable-indexer");
+        let shard1 = ShardId::from(1);
+        let shard2 = ShardId::from(2);
+        let shard3 = ShardId::from(3);
+        let sources = vec![SourceToSchedule {
+            source_uid: source_id(),
+            source_type: SourceToScheduleType::Local {
+                shard_ids: vec![shard1.clone(), shard2.clone(), shard3.clone()],
+            },
+            params_fingerprint: 0,
+        }];
+        let mut shard_locations = ShardLocations::default();
+        shard_locations.add_location(&shard1, &indexer1);
+        shard_locations.add_location(&shard2, &indexer2);
+        shard_locations.add_location(&shard3, &unavailable_indexer);
+
+        let mut indexer_infos = FnvHashMap::default();
+        indexer_infos.insert(indexer1.clone(), IndexerInfo::for_test(mcpu(4_000)));
+        indexer_infos.insert(indexer2.clone(), IndexerInfo::for_test(mcpu(4_000)));
+
+        let plan = build_physical_indexing_plan_without_locality(
+            &sources,
+            &indexer_infos,
+            None,
+            &shard_locations,
+        );
+        // Each shard is on its host; the shard without an available host is not scheduled.
+        assert_eq!(
+            shard_ids_for_indexer(&plan, &indexer1),
+            vec![shard1.clone()]
+        );
+        assert_eq!(
+            shard_ids_for_indexer(&plan, &indexer2),
+            vec![shard2.clone()]
+        );
+
+        let rebuilt_plan = build_physical_indexing_plan_without_locality(
+            &sources,
+            &indexer_infos,
+            Some(&plan),
+            &shard_locations,
+        );
+        assert_eq!(rebuilt_plan, plan);
+    }
+
+    #[test]
+    fn test_local_source_does_not_prevent_plan_optimization() {
+        let indexer = NodeId::from_str("indexer");
+        let shard1 = ShardId::from(1);
+        let shard2 = ShardId::from(2);
+        let shard3 = ShardId::from(3);
+        let local_source_uid = source_id();
+        let sharded_source_uid = source_id();
+        let sources = vec![
+            SourceToSchedule {
+                source_uid: local_source_uid.clone(),
+                source_type: SourceToScheduleType::Local {
+                    shard_ids: vec![shard1.clone()],
+                },
+                params_fingerprint: 0,
+            },
+            SourceToSchedule {
+                source_uid: sharded_source_uid.clone(),
+                source_type: SourceToScheduleType::Sharded {
+                    shard_ids: vec![shard2.clone(), shard3.clone()],
+                    load_per_shard: NonZeroU32::new(1_000).unwrap(),
+                },
+                params_fingerprint: 0,
+            },
+        ];
+        let mut shard_locations = ShardLocations::default();
+        for shard_id in [&shard1, &shard2, &shard3] {
+            shard_locations.add_location(shard_id, &indexer);
+        }
+        let mut indexer_infos = FnvHashMap::default();
+        indexer_infos.insert(indexer.clone(), IndexerInfo::for_test(mcpu(16_000)));
+
+        // The sharded source runs in two pipelines that density optimization can merge.
+        let mut previous_plan = PhysicalIndexingPlan::with_indexer_ids(slice::from_ref(&indexer));
+        let previous_tasks = make_indexing_tasks(
+            &sharded_source_uid,
+            &[
+                (PipelineUid::for_test(1u128), slice::from_ref(&shard2)),
+                (PipelineUid::for_test(2u128), slice::from_ref(&shard3)),
+            ],
+        );
+        let previous_tasks = previous_tasks.into_iter().chain(make_indexing_tasks(
+            &local_source_uid,
+            &[(PipelineUid::for_test(3u128), slice::from_ref(&shard1))],
+        ));
+        for previous_task in previous_tasks {
+            previous_plan.add_indexing_task(&indexer, previous_task);
+        }
+        previous_plan.normalize();
+
+        let plan = build_physical_indexing_plan(
+            &sources,
+            &indexer_infos,
+            false,
+            Some(&previous_plan),
+            &shard_locations,
+            true,
+        );
+        // Local pipeline + one merged sharded pipeline.
+        assert_eq!(plan.indexer(&indexer).unwrap().len(), 2);
     }
 
     fn make_indexing_tasks(
