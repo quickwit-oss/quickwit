@@ -135,6 +135,7 @@ impl ControlPlane {
                     metastore.clone(),
                     ingester_pool.clone(),
                     &ingest_api_config,
+                    indexing_scheduler.shard_budget_rx(),
                 );
 
                 let readiness_tx = readiness_tx.clone();

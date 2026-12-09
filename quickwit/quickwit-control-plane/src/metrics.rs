@@ -100,6 +100,12 @@ pub(crate) static RESTART_TOTAL: LazyCounter = lazy_counter!(
         subsystem: "control_plane",
 );
 
+pub(crate) static SCALE_UPS_DENIED_TOTAL: LazyCounter = lazy_counter!(
+        name: "scale_ups_denied_total",
+        description: "Number of shard scale ups denied because the cluster shard budget is exhausted.",
+        subsystem: "control_plane",
+);
+
 pub(crate) static SCHEDULE_TOTAL: LazyCounter = lazy_counter!(
         name: "schedule_total",
         description: "Number of control plane `schedule` operations.",
