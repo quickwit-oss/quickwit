@@ -25,7 +25,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use quickwit_common::ServiceStream;
-use quickwit_common::uri::Uri;
 use tower::{Layer, Service};
 
 pub use crate::error::HelloError;
@@ -147,10 +146,6 @@ impl Hello for HelloImpl {
 
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         Ok(())
-    }
-
-    fn endpoints(&self) -> Vec<Uri> {
-        Vec::new()
     }
 }
 
@@ -335,10 +330,6 @@ mod tests {
         assert!(matches!(error, TrySendError::Closed(_)));
 
         grpc_client.check_connectivity().await.unwrap();
-        assert_eq!(
-            grpc_client.endpoints(),
-            vec![Uri::from_str("grpc://127.0.0.1:6666/hello.Hello").unwrap()]
-        );
 
         // The connectivity check fails if there is no client behind the channel.
         let (balance_channel, _): (BalanceChannel<SocketAddr>, _) = BalanceChannel::new();
@@ -566,16 +557,6 @@ mod tests {
         );
 
         actor_client.check_connectivity().await.unwrap();
-        assert_eq!(
-            actor_client.endpoints(),
-            vec![
-                Uri::from_str(&format!(
-                    "actor://localhost/{}",
-                    actor_mailbox.actor_instance_id()
-                ))
-                .unwrap()
-            ]
-        );
 
         let (ping_stream_tx, ping_stream) = ServiceStream::new_bounded(1);
         let mut pong_stream = actor_client.ping(ping_stream).await.unwrap();
