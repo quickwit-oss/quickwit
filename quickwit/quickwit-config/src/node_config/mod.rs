@@ -26,7 +26,10 @@ use bytesize::ByteSize;
 use http::HeaderMap;
 use quickwit_common::net::HostAddr;
 use quickwit_common::shared_consts::{
-    DEFAULT_SHARD_BURST_LIMIT, DEFAULT_SHARD_SCALE_UP_FACTOR, DEFAULT_SHARD_THROUGHPUT_LIMIT,
+    DEFAULT_SHARD_BURST_LIMIT, DEFAULT_SHARD_SCALE_DOWN_BURST, DEFAULT_SHARD_SCALE_DOWN_RATIO,
+    DEFAULT_SHARD_SCALE_DOWN_STEP, DEFAULT_SHARD_SCALE_UP_BURST, DEFAULT_SHARD_SCALE_UP_FACTOR,
+    DEFAULT_SHARD_SCALE_UP_LONG_TERM_RATIO, DEFAULT_SHARD_SCALE_UP_SHORT_TERM_RATIO,
+    DEFAULT_SHARD_THROUGHPUT_LIMIT,
 };
 use quickwit_common::uri::Uri;
 use quickwit_proto::indexing::CpuCapacity;
@@ -181,7 +184,7 @@ pub struct TlsConfig {
 impl TlsConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
-            !self.cert_poll_interval.is_zero(),
+            !self.cert_poll_interval.as_duration().is_zero(),
             "`tls.cert_poll_interval` must be greater than zero, got `{}`",
             self.cert_poll_interval
         );
@@ -337,7 +340,7 @@ impl CompactorConfig {
     pub fn decommission_timeout(&self) -> Duration {
         quickwit_common::get_duration_from_env(
             "QW_COMPACTOR_DECOMMISSION_TIMEOUT",
-            Duration::from(self.decommission_timeout.clone()),
+            self.decommission_timeout.as_duration(),
         )
     }
 
@@ -919,15 +922,47 @@ pub struct IngestApiConfig {
     /// Maximum size of a request body after decompression.
     pub max_decompressed_body_size: ByteSize,
     /// (hidden) Targeted throughput for each shard
+    #[doc(hidden)]
     pub shard_throughput_limit: ByteSize,
     /// (hidden) Maximum accumulated throughput capacity for underutilized
     /// shards, allowing the throughput limit to be temporarily exceeded
+    #[doc(hidden)]
     pub shard_burst_limit: ByteSize,
     /// (hidden) new_shard_count = ceil(old_shard_count * shard_scale_up_factor)
     ///
     /// Setting this too high will be cancelled out by the arbiter that prevents
     /// creating too many shards at once.
+    #[doc(hidden)]
     pub shard_scale_up_factor: f32,
+    /// (hidden) Scale up when the average short-term ingestion rate per shard reaches this
+    /// fraction of `shard_throughput_limit`
+    #[doc(hidden)]
+    pub shard_scale_up_short_term_ratio: f32,
+    /// (hidden) Scale up only while the average long-term ingestion rate per shard stays at or
+    /// above this fraction of `shard_throughput_limit`
+    #[doc(hidden)]
+    pub shard_scale_up_long_term_ratio: f32,
+    /// (hidden) Scale down when the average long-term ingestion rate per shard falls to this
+    /// fraction of `shard_throughput_limit`
+    #[doc(hidden)]
+    pub shard_scale_down_ratio: f32,
+    /// (hidden) Minimum time between two scale up operations of a source, once its burst of
+    /// `shard_scale_up_burst` operations is used up
+    #[doc(hidden)]
+    pub shard_scale_up_interval: HumanDuration,
+    /// (hidden) Maximum number of scale up operations a source can perform back to back
+    #[doc(hidden)]
+    pub shard_scale_up_burst: NonZeroU64,
+    /// (hidden) Minimum time between two scale down operations of a source, once its burst of
+    /// `shard_scale_down_burst` operations is used up
+    #[doc(hidden)]
+    pub shard_scale_down_interval: HumanDuration,
+    /// (hidden) Maximum number of scale down operations a source can perform back to back
+    #[doc(hidden)]
+    pub shard_scale_down_burst: NonZeroU64,
+    /// (hidden) Maximum number of shards closed by a single scale down operation
+    #[doc(hidden)]
+    pub shard_scale_down_step: NonZeroUsize,
     #[serde(default)]
     pub grpc_compression_algorithm: Option<CompressionAlgorithm>,
     /// Maximum amount of time to wait for the ingester to finish decommissioning gracefully
@@ -947,6 +982,16 @@ impl Default for IngestApiConfig {
             shard_throughput_limit: DEFAULT_SHARD_THROUGHPUT_LIMIT,
             shard_burst_limit: DEFAULT_SHARD_BURST_LIMIT,
             shard_scale_up_factor: DEFAULT_SHARD_SCALE_UP_FACTOR,
+            shard_scale_up_short_term_ratio: DEFAULT_SHARD_SCALE_UP_SHORT_TERM_RATIO,
+            shard_scale_up_long_term_ratio: DEFAULT_SHARD_SCALE_UP_LONG_TERM_RATIO,
+            shard_scale_down_ratio: DEFAULT_SHARD_SCALE_DOWN_RATIO,
+            shard_scale_up_interval: HumanDuration::try_from("12s".to_string())
+                .expect("`12s` should be a valid human duration"),
+            shard_scale_up_burst: DEFAULT_SHARD_SCALE_UP_BURST,
+            shard_scale_down_interval: HumanDuration::try_from("60s".to_string())
+                .expect("`60s` should be a valid human duration"),
+            shard_scale_down_burst: DEFAULT_SHARD_SCALE_DOWN_BURST,
+            shard_scale_down_step: DEFAULT_SHARD_SCALE_DOWN_STEP,
             grpc_compression_algorithm: None,
             decommission_timeout: HumanDuration::try_from("300s".to_string())
                 .expect("`300s` should be a valid human duration"),
@@ -974,7 +1019,7 @@ impl IngestApiConfig {
     pub fn decommission_timeout(&self) -> Duration {
         quickwit_common::get_duration_from_env(
             "QW_INGEST_DECOMMISSION_TIMEOUT",
-            Duration::from(self.decommission_timeout.clone()),
+            self.decommission_timeout.as_duration(),
         )
     }
 
@@ -1002,13 +1047,13 @@ impl IngestApiConfig {
         );
         info!(
             "ingestion shard throughput limit: {}",
-            self.shard_throughput_limit.display().si()
+            self.shard_throughput_limit.display().iec()
         );
         ensure!(
             self.shard_throughput_limit >= ByteSize::mib(1)
-                && self.shard_throughput_limit <= ByteSize::mib(20),
-            "shard_throughput_limit ({}) must be within 1mb and 20mb",
-            self.shard_throughput_limit.display().si()
+                && self.shard_throughput_limit <= ByteSize::mib(100),
+            "shard_throughput_limit ({}) must be within 1MiB and 100MiB",
+            self.shard_throughput_limit.display().iec()
         );
         ensure!(
             self.max_decompressed_body_size <= ByteSize::gib(4),
@@ -1034,6 +1079,30 @@ impl IngestApiConfig {
             self.shard_scale_up_factor > 1.0,
             "shard_scale_up_factor ({}) must be greater than 1",
             self.shard_scale_up_factor,
+        );
+        ensure!(
+            self.shard_scale_down_ratio > 0.0
+                && self.shard_scale_down_ratio < self.shard_scale_up_long_term_ratio,
+            "shard_scale_down_ratio ({}) must be greater than 0 and less than \
+             shard_scale_up_long_term_ratio ({})",
+            self.shard_scale_down_ratio,
+            self.shard_scale_up_long_term_ratio,
+        );
+        ensure!(
+            self.shard_scale_up_long_term_ratio <= self.shard_scale_up_short_term_ratio
+                && self.shard_scale_up_short_term_ratio <= 1.0,
+            "shard_scale_up_long_term_ratio ({}) must be at most shard_scale_up_short_term_ratio \
+             ({}), which must be at most 1",
+            self.shard_scale_up_long_term_ratio,
+            self.shard_scale_up_short_term_ratio,
+        );
+        ensure!(
+            !self.shard_scale_up_interval.as_duration().is_zero(),
+            "shard_scale_up_interval must be greater than 0"
+        );
+        ensure!(
+            !self.shard_scale_down_interval.as_duration().is_zero(),
+            "shard_scale_down_interval must be greater than 0"
         );
         Ok(())
     }
@@ -1824,15 +1893,171 @@ mod tests {
         {
             let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
                 r#"
-                    shard_throughput_limit: 21M
+                    shard_throughput_limit: 101MiB
                 "#,
             )
             .unwrap();
             assert_eq!(
                 ingest_api_config.validate().unwrap_err().to_string(),
-                "shard_throughput_limit (21.0 MB) must be within 1mb and 20mb"
+                "shard_throughput_limit (101.0 MiB) must be within 1MiB and 100MiB"
             );
         }
+        {
+            let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+                r#"
+                    shard_throughput_limit: 512KiB
+                "#,
+            )
+            .unwrap();
+            assert_eq!(
+                ingest_api_config.validate().unwrap_err().to_string(),
+                "shard_throughput_limit (512.0 KiB) must be within 1MiB and 100MiB"
+            );
+        }
+        for shard_throughput_limit in ["1MiB", "100MiB"] {
+            let ingest_api_config: IngestApiConfig =
+                serde_yaml::from_str(&format!("shard_throughput_limit: {shard_throughput_limit}"))
+                    .unwrap();
+            assert!(ingest_api_config.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_ingest_api_shard_scaling_ratios() {
+        let default_config = IngestApiConfig::default();
+        assert_eq!(default_config.shard_scale_up_short_term_ratio, 0.8);
+        assert_eq!(default_config.shard_scale_up_long_term_ratio, 0.3);
+        assert_eq!(default_config.shard_scale_down_ratio, 0.2);
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                shard_scale_up_short_term_ratio: 0.9
+                shard_scale_up_long_term_ratio: 0.8
+                shard_scale_down_ratio: 0.6
+            "#,
+        )
+        .unwrap();
+        assert!(ingest_api_config.validate().is_ok());
+        assert_eq!(ingest_api_config.shard_scale_up_short_term_ratio, 0.9);
+        assert_eq!(ingest_api_config.shard_scale_up_long_term_ratio, 0.8);
+        assert_eq!(ingest_api_config.shard_scale_down_ratio, 0.6);
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                shard_scale_up_short_term_ratio: 0.5
+                shard_scale_up_long_term_ratio: 0.5
+                shard_scale_down_ratio: 0.4
+            "#,
+        )
+        .unwrap();
+        assert!(ingest_api_config.validate().is_ok());
+
+        for (ratios_yaml, expected_error) in [
+            (
+                "shard_scale_down_ratio: 0.0",
+                "shard_scale_down_ratio (0) must be greater than 0 and less than \
+                 shard_scale_up_long_term_ratio (0.3)",
+            ),
+            (
+                "shard_scale_down_ratio: 0.3",
+                "shard_scale_down_ratio (0.3) must be greater than 0 and less than \
+                 shard_scale_up_long_term_ratio (0.3)",
+            ),
+            (
+                "shard_scale_up_long_term_ratio: 0.9",
+                "shard_scale_up_long_term_ratio (0.9) must be at most \
+                 shard_scale_up_short_term_ratio (0.8), which must be at most 1",
+            ),
+            (
+                "shard_scale_up_short_term_ratio: 1.1",
+                "shard_scale_up_long_term_ratio (0.3) must be at most \
+                 shard_scale_up_short_term_ratio (1.1), which must be at most 1",
+            ),
+        ] {
+            let ingest_api_config: IngestApiConfig = serde_yaml::from_str(ratios_yaml).unwrap();
+            assert_eq!(
+                ingest_api_config.validate().unwrap_err().to_string(),
+                expected_error,
+                "{ratios_yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ingest_api_shard_scaling_rate_limits() {
+        let default_config = IngestApiConfig::default();
+        assert_eq!(
+            default_config.shard_scale_up_interval.as_duration(),
+            Duration::from_secs(12)
+        );
+        assert_eq!(default_config.shard_scale_up_burst.get(), 5);
+        assert_eq!(
+            default_config.shard_scale_down_interval.as_duration(),
+            Duration::from_mins(1)
+        );
+        assert_eq!(default_config.shard_scale_down_burst.get(), 1);
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                shard_scale_up_interval: 6s
+                shard_scale_up_burst: 10
+                shard_scale_down_interval: 30s
+                shard_scale_down_burst: 2
+            "#,
+        )
+        .unwrap();
+        assert!(ingest_api_config.validate().is_ok());
+        assert_eq!(
+            ingest_api_config.shard_scale_up_interval.as_duration(),
+            Duration::from_secs(6)
+        );
+        assert_eq!(ingest_api_config.shard_scale_up_burst.get(), 10);
+        assert_eq!(
+            ingest_api_config.shard_scale_down_interval.as_duration(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(ingest_api_config.shard_scale_down_burst.get(), 2);
+
+        for (interval_yaml, expected_error) in [
+            (
+                "shard_scale_up_interval: 0s",
+                "shard_scale_up_interval must be greater than 0",
+            ),
+            (
+                "shard_scale_down_interval: 0s",
+                "shard_scale_down_interval must be greater than 0",
+            ),
+        ] {
+            let ingest_api_config: IngestApiConfig = serde_yaml::from_str(interval_yaml).unwrap();
+            assert_eq!(
+                ingest_api_config.validate().unwrap_err().to_string(),
+                expected_error,
+                "{interval_yaml}"
+            );
+        }
+        for burst_yaml in ["shard_scale_up_burst: 0", "shard_scale_down_burst: 0"] {
+            serde_yaml::from_str::<IngestApiConfig>(burst_yaml).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_ingest_api_shard_scale_down_step() {
+        let default_config = IngestApiConfig::default();
+        assert_eq!(default_config.shard_scale_down_step, NonZeroUsize::MIN);
+
+        let ingest_api_config: IngestApiConfig = serde_yaml::from_str(
+            r#"
+                shard_scale_down_step: 5
+            "#,
+        )
+        .unwrap();
+        assert!(ingest_api_config.validate().is_ok());
+        assert_eq!(
+            ingest_api_config.shard_scale_down_step,
+            NonZeroUsize::new(5).unwrap()
+        );
+
+        serde_yaml::from_str::<IngestApiConfig>("shard_scale_down_step: 0").unwrap_err();
     }
 
     #[test]
