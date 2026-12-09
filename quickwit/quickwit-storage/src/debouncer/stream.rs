@@ -30,7 +30,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
-use super::{CachePadded, DebouncerKey, NUM_SHARDS};
+use super::{DebouncerKey, NUM_SHARDS};
 use crate::{Storage, StorageErrorKind, StorageResult};
 
 const JOIN_WINDOW: Duration = Duration::from_millis(5);
@@ -44,7 +44,7 @@ struct StreamEntry {
     group: Weak<StreamGroup>,
 }
 
-type StreamShard = CachePadded<Mutex<HashMap<DebouncerKey, StreamEntry>>>;
+type StreamShard = Mutex<HashMap<DebouncerKey, StreamEntry>>;
 
 struct StreamRemoveOnDrop {
     shards: Arc<[StreamShard; NUM_SHARDS]>,
@@ -58,7 +58,7 @@ impl Drop for StreamRemoveOnDrop {
         let Some(key) = self.key.take() else {
             return;
         };
-        let Ok(mut shard) = self.shards[self.shard_idx].0.lock() else {
+        let Ok(mut shard) = self.shards[self.shard_idx].lock() else {
             return;
         };
         if let HashMapEntry::Occupied(occupied) = shard.entry(key)
@@ -82,9 +82,7 @@ impl Default for StreamDebouncer {
     fn default() -> Self {
         Self {
             hasher: ahash::RandomState::new(),
-            shards: Arc::new(std::array::from_fn(|_| {
-                CachePadded(Mutex::new(HashMap::default()))
-            })),
+            shards: Arc::new(std::array::from_fn(|_| Mutex::new(HashMap::default()))),
             next_id: AtomicU64::new(0),
         }
     }
@@ -119,7 +117,7 @@ impl StreamDebouncer {
     fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.0.lock().unwrap().len())
+            .map(|shard| shard.lock().unwrap().len())
             .sum()
     }
 
@@ -160,7 +158,7 @@ impl StreamDebouncer {
         // runs strictly after `groups` is unlocked.
         let mut _stale_group: Option<Arc<StreamGroup>> = None;
 
-        let mut groups = self.shards[shard_idx].0.lock().unwrap();
+        let mut groups = self.shards[shard_idx].lock().unwrap();
         if let Some(group) = groups.get(&key).and_then(|entry| entry.group.upgrade()) {
             match group.joining_readers.send(reader) {
                 Ok(()) => return group,

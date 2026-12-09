@@ -41,16 +41,12 @@ pub(super) const NUM_SHARDS: usize = 64;
 
 const _: () = assert!(NUM_SHARDS.is_power_of_two());
 
-/// Aligns each shard mutex to its own cache line to avoid false sharing across worker threads.
-#[repr(align(64))]
-pub(super) struct CachePadded<T>(pub(super) T);
-
 struct DebouncerEntry<V> {
     id: u64,
     weak: WeakShared<BoxFuture<'static, V>>,
 }
 
-type DebouncerShard<K, V> = CachePadded<Mutex<HashMap<K, DebouncerEntry<V>>>>;
+type DebouncerShard<K, V> = Mutex<HashMap<K, DebouncerEntry<V>>>;
 
 struct RemoveOnDrop<K: Hash + Eq, V> {
     shards: Arc<[DebouncerShard<K, V>; NUM_SHARDS]>,
@@ -64,7 +60,7 @@ impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
         let Some(key) = self.key.take() else {
             return;
         };
-        let Ok(mut shard) = self.shards[self.shard_idx].0.lock() else {
+        let Ok(mut shard) = self.shards[self.shard_idx].lock() else {
             return;
         };
         if let HashMapEntry::Occupied(occupied) = shard.entry(key)
@@ -92,9 +88,7 @@ impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
     fn default() -> Self {
         Self {
             hasher: ahash::RandomState::new(),
-            shards: Arc::new(std::array::from_fn(|_| {
-                CachePadded(Mutex::new(HashMap::default()))
-            })),
+            shards: Arc::new(std::array::from_fn(|_| Mutex::new(HashMap::default()))),
             next_id: AtomicU64::new(0),
         }
     }
@@ -105,7 +99,7 @@ impl<K, V: Clone> AsyncDebouncer<K, V> {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.0.lock().unwrap().len())
+            .map(|shard| shard.lock().unwrap().len())
             .sum()
     }
 
@@ -113,7 +107,7 @@ impl<K, V: Clone> AsyncDebouncer<K, V> {
     pub fn is_empty(&self) -> bool {
         self.shards
             .iter()
-            .all(|shard| shard.0.lock().unwrap().is_empty())
+            .all(|shard| shard.lock().unwrap().is_empty())
     }
 }
 
@@ -149,7 +143,7 @@ impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + Send + Sync + 'static> As
         F: Future<Output = V> + Send + 'static,
     {
         let shard_idx = self.shard_idx(&key);
-        let mut shard_guard = self.shards[shard_idx].0.lock().unwrap();
+        let mut shard_guard = self.shards[shard_idx].lock().unwrap();
 
         // A stale entry whose last `Shared` handle just dropped (before its `RemoveOnDrop` guard
         // acquires this shard lock) fails to upgrade and is safely overwritten with a fresh ID.
