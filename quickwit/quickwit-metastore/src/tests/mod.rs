@@ -66,12 +66,11 @@ impl DefaultForTest for MetastoreServiceGrpcClientAdapter<MetastoreServiceGrpcCl
                 .await
         });
         let channel = create_channel(client).await.unwrap();
-        let (_, connection_keys_watcher) =
-            tokio::sync::watch::channel(std::collections::HashSet::new());
+        let (_, num_connections_rx) = tokio::sync::watch::channel::<usize>(0);
 
         MetastoreServiceGrpcClientAdapter::new(
             MetastoreServiceGrpcClient::new(channel),
-            connection_keys_watcher,
+            num_connections_rx,
         )
     }
 }

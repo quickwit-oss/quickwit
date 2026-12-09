@@ -663,13 +663,12 @@ fn generate_client(context: &CodegenContext) -> TokenStream {
             }
 
             pub fn from_channel(
-                addr: std::net::SocketAddr,
                 channel: tonic::transport::Channel,
                 max_message_size: bytesize::ByteSize,
                 compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
             ) -> Self
             {
-                let (_, connection_keys_watcher) = tokio::sync::watch::channel(std::collections::HashSet::from_iter([addr]));
+                let (_, num_connections_rx) = tokio::sync::watch::channel::<usize>(1);
                 let mut client = #grpc_client_package_name::#grpc_client_name::new(channel)
                     .max_decoding_message_size(max_message_size.0 as usize)
                     .max_encoding_message_size(max_message_size.0 as usize);
@@ -678,17 +677,17 @@ fn generate_client(context: &CodegenContext) -> TokenStream {
                         .accept_compressed(compression_encoding)
                         .send_compressed(compression_encoding);
                 }
-                let adapter = #grpc_client_adapter_name::new(client, connection_keys_watcher);
+                let adapter = #grpc_client_adapter_name::new(client, num_connections_rx);
                 Self::new(adapter)
             }
 
             pub fn from_balance_channel(
-                balance_channel: quickwit_common::tower::BalanceChannel<std::net::SocketAddr>,
+                balance_channel: quickwit_common::tower::BalanceChannel,
                 max_message_size: bytesize::ByteSize,
                 compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
             ) -> #client_name
             {
-                let connection_keys_watcher = balance_channel.connection_keys_watcher();
+                let num_connections_rx = balance_channel.num_connections_watcher();
                 let mut client = #grpc_client_package_name::#grpc_client_name::new(balance_channel)
                     .max_decoding_message_size(max_message_size.0 as usize)
                     .max_encoding_message_size(max_message_size.0 as usize);
@@ -697,7 +696,7 @@ fn generate_client(context: &CodegenContext) -> TokenStream {
                         .accept_compressed(compression_encoding)
                         .send_compressed(compression_encoding);
                 }
-                let adapter = #grpc_client_adapter_name::new(client, connection_keys_watcher);
+                let adapter = #grpc_client_adapter_name::new(client, num_connections_rx);
                 Self::new(adapter)
             }
 
@@ -1038,20 +1037,19 @@ fn generate_layer_stack_impl(context: &CodegenContext) -> TokenStream {
 
             pub fn build_from_channel(
                 self,
-                addr: std::net::SocketAddr,
                 channel: tonic::transport::Channel,
                 max_message_size: bytesize::ByteSize,
                 compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
             ) -> #client_name
             {
-                let client =  #client_name::from_channel(addr, channel, max_message_size, compression_encoding_opt);
+                let client =  #client_name::from_channel(channel, max_message_size, compression_encoding_opt);
                 let inner_client = client.inner;
                 self.build_from_inner_client(inner_client)
             }
 
             pub fn build_from_balance_channel(
                 self,
-                balance_channel: quickwit_common::tower::BalanceChannel<std::net::SocketAddr>,
+                balance_channel: quickwit_common::tower::BalanceChannel,
                 max_message_size: bytesize::ByteSize,
                 compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
             ) -> #client_name
@@ -1233,7 +1231,7 @@ fn generate_grpc_client_adapter(context: &CodegenContext) -> TokenStream {
     let extra_grpc_server_adapter_methods = if context.generate_extra_service_methods {
         quote! {
             async fn check_connectivity(&self) -> anyhow::Result<()> {
-                if self.connection_addrs_rx.borrow().is_empty() {
+                if *self.num_connections_rx.borrow() == 0 {
                     anyhow::bail!("no server currently available")
                 }
                 Ok(())
@@ -1249,14 +1247,14 @@ fn generate_grpc_client_adapter(context: &CodegenContext) -> TokenStream {
             inner: T,
             // TODO: remove this field once `check_connectivity` is used for all services.
             #[allow(dead_code)]
-            connection_addrs_rx: tokio::sync::watch::Receiver<std::collections::HashSet<std::net::SocketAddr>>,
+            num_connections_rx: tokio::sync::watch::Receiver<usize>,
         }
 
         impl<T> #grpc_client_adapter_name<T> {
-            pub fn new(instance: T, connection_addrs_rx: tokio::sync::watch::Receiver<std::collections::HashSet<std::net::SocketAddr>>) -> Self {
+            pub fn new(instance: T, num_connections_rx: tokio::sync::watch::Receiver<usize>) -> Self {
                 Self {
                     inner: instance,
-                    connection_addrs_rx
+                    num_connections_rx
                 }
             }
         }

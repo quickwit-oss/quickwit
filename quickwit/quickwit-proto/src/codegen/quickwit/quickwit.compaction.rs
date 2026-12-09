@@ -126,14 +126,11 @@ impl CompactionPlannerServiceClient {
             .max_encoding_message_size(max_message_size.0 as usize)
     }
     pub fn from_channel(
-        addr: std::net::SocketAddr,
         channel: tonic::transport::Channel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> Self {
-        let (_, connection_keys_watcher) = tokio::sync::watch::channel(
-            std::collections::HashSet::from_iter([addr]),
-        );
+        let (_, num_connections_rx) = tokio::sync::watch::channel::<usize>(1);
         let mut client = compaction_planner_service_grpc_client::CompactionPlannerServiceGrpcClient::new(
                 channel,
             )
@@ -146,16 +143,16 @@ impl CompactionPlannerServiceClient {
         }
         let adapter = CompactionPlannerServiceGrpcClientAdapter::new(
             client,
-            connection_keys_watcher,
+            num_connections_rx,
         );
         Self::new(adapter)
     }
     pub fn from_balance_channel(
-        balance_channel: quickwit_common::tower::BalanceChannel<std::net::SocketAddr>,
+        balance_channel: quickwit_common::tower::BalanceChannel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> CompactionPlannerServiceClient {
-        let connection_keys_watcher = balance_channel.connection_keys_watcher();
+        let num_connections_rx = balance_channel.num_connections_watcher();
         let mut client = compaction_planner_service_grpc_client::CompactionPlannerServiceGrpcClient::new(
                 balance_channel,
             )
@@ -168,7 +165,7 @@ impl CompactionPlannerServiceClient {
         }
         let adapter = CompactionPlannerServiceGrpcClientAdapter::new(
             client,
-            connection_keys_watcher,
+            num_connections_rx,
         );
         Self::new(adapter)
     }
@@ -339,13 +336,11 @@ impl CompactionPlannerServiceTowerLayerStack {
     }
     pub fn build_from_channel(
         self,
-        addr: std::net::SocketAddr,
         channel: tonic::transport::Channel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> CompactionPlannerServiceClient {
         let client = CompactionPlannerServiceClient::from_channel(
-            addr,
             channel,
             max_message_size,
             compression_encoding_opt,
@@ -355,7 +350,7 @@ impl CompactionPlannerServiceTowerLayerStack {
     }
     pub fn build_from_balance_channel(
         self,
-        balance_channel: quickwit_common::tower::BalanceChannel<std::net::SocketAddr>,
+        balance_channel: quickwit_common::tower::BalanceChannel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> CompactionPlannerServiceClient {
@@ -498,20 +493,16 @@ where
 pub struct CompactionPlannerServiceGrpcClientAdapter<T> {
     inner: T,
     #[allow(dead_code)]
-    connection_addrs_rx: tokio::sync::watch::Receiver<
-        std::collections::HashSet<std::net::SocketAddr>,
-    >,
+    num_connections_rx: tokio::sync::watch::Receiver<usize>,
 }
 impl<T> CompactionPlannerServiceGrpcClientAdapter<T> {
     pub fn new(
         instance: T,
-        connection_addrs_rx: tokio::sync::watch::Receiver<
-            std::collections::HashSet<std::net::SocketAddr>,
-        >,
+        num_connections_rx: tokio::sync::watch::Receiver<usize>,
     ) -> Self {
         Self {
             inner: instance,
-            connection_addrs_rx,
+            num_connections_rx,
         }
     }
 }

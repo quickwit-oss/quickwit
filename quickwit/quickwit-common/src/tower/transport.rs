@@ -29,6 +29,7 @@ use tower::balance::p2c::Balance;
 use tower::buffer::Buffer;
 use tower::discover::Change as TowerChange;
 use tower::load::{CompleteOnResponse, PendingRequestsDiscover};
+use tower::util::BoxCloneSyncService;
 use tower::{BoxError, Service, ServiceExt};
 
 use super::{BoxFuture, Change};
@@ -38,7 +39,7 @@ use crate::BoxStream;
 // Channel>, Infallible>>` while keeping track of the number of connections.
 struct ChangeStreamAdapter<K> {
     changes: BoxStream<Change<K, Channel>>,
-    connection_keys_tx: watch::Sender<HashSet<K>>,
+    num_connections_tx: watch::Sender<usize>,
     keys: HashSet<K>,
 }
 
@@ -54,17 +55,13 @@ where K: Hash + Eq + Clone
             Poll::Ready(Some(change)) => match change {
                 Change::Insert(key, channel) => {
                     if self.keys.insert(key.clone()) {
-                        self.connection_keys_tx.send_modify(|connection_keys| {
-                            connection_keys.insert(key.clone());
-                        });
+                        self.num_connections_tx.send_replace(self.keys.len());
                     }
                     Poll::Ready(Some(Ok(TowerChange::Insert(key, channel))))
                 }
                 Change::Remove(key) => {
                     if self.keys.remove(&key) {
-                        self.connection_keys_tx.send_modify(|connection_keys| {
-                            connection_keys.remove(&key);
-                        });
+                        self.num_connections_tx.send_replace(self.keys.len());
                     }
                     Poll::Ready(Some(Ok(TowerChange::Remove(key))))
                 }
@@ -77,37 +74,37 @@ impl<K> Unpin for ChangeStreamAdapter<K> where K: Hash + Eq + Clone {}
 
 type HttpRequest = http::Request<tonic::body::Body>;
 type HttpResponse = http::Response<tonic::body::Body>;
-type ChangeStream<K> = UnboundedReceiverStream<Result<TowerChange<K, Channel>, Infallible>>;
-type Discover<K> = PendingRequestsDiscover<ChangeStream<K>, CompleteOnResponse>;
-type ChannelImpl<K> =
-    Buffer<HttpRequest, <Balance<Discover<K>, HttpRequest> as Service<HttpRequest>>::Future>;
 
+/// A channel that load balances requests over a dynamic set of channels.
 #[derive(Clone)]
-pub struct BalanceChannel<K: Hash + Eq + Clone + Send> {
-    inner: ChannelImpl<K>,
-    connection_keys_rx: watch::Receiver<HashSet<K>>,
+pub struct BalanceChannel {
+    inner: BoxCloneSyncService<HttpRequest, HttpResponse, BoxError>,
+    num_connections_rx: watch::Receiver<usize>,
 }
 
-impl<K> BalanceChannel<K>
-where K: Hash + Eq + Send + Sync + Clone + 'static
-{
-    pub fn new() -> (Self, mpsc::UnboundedSender<Change<K, Channel>>) {
+impl BalanceChannel {
+    pub fn new<K>() -> (Self, mpsc::UnboundedSender<Change<K, Channel>>)
+    where K: Hash + Eq + Send + Sync + Clone + 'static {
         let (change_tx, change_rx) = mpsc::unbounded_channel();
         let changes = UnboundedReceiverStream::new(change_rx);
         let channel = Self::from_stream(changes);
         (channel, change_tx)
     }
 
-    pub fn from_channel(key: K, channel: Channel) -> Self {
+    pub fn from_channel<K>(key: K, channel: Channel) -> Self
+    where K: Hash + Eq + Send + Sync + Clone + 'static {
         Self::from_stream(once(Box::pin(async { Change::Insert(key, channel) })))
     }
 
-    pub fn from_stream<S>(changes: S) -> Self
-    where S: Stream<Item = Change<K, Channel>> + Send + Unpin + 'static {
-        let (connection_keys_tx, connection_keys_rx) = watch::channel(HashSet::new());
+    pub fn from_stream<K, S>(changes: S) -> Self
+    where
+        K: Hash + Eq + Send + Sync + Clone + 'static,
+        S: Stream<Item = Change<K, Channel>> + Send + Unpin + 'static,
+    {
+        let (num_connections_tx, num_connections_rx) = watch::channel::<usize>(0);
         let change_stream = unlazy_stream(ChangeStreamAdapter::<K> {
             changes: Box::pin(changes),
-            connection_keys_tx,
+            num_connections_tx,
             keys: HashSet::new(),
         });
         let completion = CompleteOnResponse::default();
@@ -116,27 +113,28 @@ where K: Hash + Eq + Send + Sync + Clone + 'static
         let buffer_svc = Buffer::new(balance_svc, 512);
 
         BalanceChannel {
-            inner: buffer_svc,
-            connection_keys_rx,
+            inner: BoxCloneSyncService::new(buffer_svc),
+            num_connections_rx,
         }
     }
 
     pub fn num_connections(&self) -> usize {
-        self.connection_keys_rx.borrow().len()
+        *self.num_connections_rx.borrow()
     }
 
-    pub fn connection_keys_watcher(&self) -> watch::Receiver<HashSet<K>> {
-        self.connection_keys_rx.clone()
+    pub fn num_connections_watcher(&self) -> watch::Receiver<usize> {
+        self.num_connections_rx.clone()
     }
 
     pub async fn wait_for(
         &self,
         timeout_after: Duration,
-        predicate: impl Fn(&HashSet<K>) -> bool,
+        predicate: impl Fn(usize) -> bool,
     ) -> bool {
         tokio::time::timeout(
             timeout_after,
-            self.connection_keys_watcher().wait_for(predicate),
+            self.num_connections_watcher()
+                .wait_for(|num_connections| predicate(*num_connections)),
         )
         .await
         .is_ok()
@@ -165,9 +163,7 @@ where
     UnboundedReceiverStream::new(outer_stream_rx)
 }
 
-impl<K> Service<HttpRequest> for BalanceChannel<K>
-where K: Hash + Eq + Clone + Send
-{
+impl Service<HttpRequest> for BalanceChannel {
     type Response = HttpResponse;
     type Error = BoxError;
     type Future = BoxFuture<HttpResponse, BoxError>;
@@ -177,13 +173,11 @@ where K: Hash + Eq + Clone + Send
     }
 
     fn call(&mut self, request: HttpRequest) -> Self::Future {
-        Box::pin(self.inner.call(request))
+        self.inner.call(request)
     }
 }
 
-impl<K> fmt::Debug for BalanceChannel<K>
-where K: Hash + Eq + Clone + Send + Sync + 'static
-{
+impl fmt::Debug for BalanceChannel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BalanceChannel")
             .field("num_connections", &self.num_connections())
@@ -210,46 +204,46 @@ mod tests {
     #[tokio::test]
     async fn test_channel_discover() {
         let (change_tx, change_rx) = mpsc::unbounded_channel();
-        let (connection_keys_tx, connection_keys_rx) = watch::channel(HashSet::new());
+        let (num_connections_tx, num_connections_rx) = watch::channel::<usize>(0);
 
         let mut channel_discover = ChangeStreamAdapter::<&str> {
             changes: Box::pin(UnboundedReceiverStream::new(change_rx)),
-            connection_keys_tx,
+            num_connections_tx,
             keys: HashSet::new(),
         };
-        assert!(connection_keys_rx.borrow().is_empty());
+        assert_eq!(*num_connections_rx.borrow(), 0);
 
         let channel = Endpoint::from_static("http://[::1]:1212").connect_lazy();
         change_tx.send(Change::Insert("foo", channel)).unwrap();
 
         let change = channel_discover.next().await.unwrap().unwrap();
         assert!(matches!(change, TowerChange::Insert("foo", _)));
-        assert_eq!(*connection_keys_rx.borrow(), HashSet::from_iter(["foo"]));
+        assert_eq!(*num_connections_rx.borrow(), 1);
 
         let channel = Endpoint::from_static("http://[::1]:1337").connect_lazy();
         change_tx.send(Change::Insert("foo", channel)).unwrap();
 
         let change = channel_discover.next().await.unwrap().unwrap();
         assert!(matches!(change, TowerChange::Insert("foo", _)));
-        assert_eq!(*connection_keys_rx.borrow(), HashSet::from_iter(["foo"]));
+        assert_eq!(*num_connections_rx.borrow(), 1);
 
         change_tx.send(Change::Remove("bar")).unwrap();
         let change = channel_discover.next().await.unwrap().unwrap();
 
         assert!(matches!(change, TowerChange::Remove("bar")));
-        assert_eq!(*connection_keys_rx.borrow(), HashSet::from_iter(["foo"]));
+        assert_eq!(*num_connections_rx.borrow(), 1);
 
         change_tx.send(Change::Remove("foo")).unwrap();
         let change = channel_discover.next().await.unwrap().unwrap();
 
         assert!(matches!(change, TowerChange::Remove("foo")));
-        assert!(connection_keys_rx.borrow().is_empty());
+        assert_eq!(*num_connections_rx.borrow(), 0);
     }
 
     #[tokio::test]
     async fn test_balance_channel() {
-        let (mut balance_channel, change_tx) = BalanceChannel::<&str>::new();
-        let mut num_connections_watcher = balance_channel.connection_keys_watcher();
+        let (mut balance_channel, change_tx) = BalanceChannel::new::<&str>();
+        let mut num_connections_watcher = balance_channel.num_connections_watcher();
         assert_eq!(balance_channel.num_connections(), 0);
 
         let channel = Endpoint::from_static("http://[::1]:1212").connect_lazy();
