@@ -22,6 +22,7 @@ use futures::future::{BoxFuture, Shared, WeakShared};
 use futures::{Future, FutureExt};
 use tantivy::directory::OwnedBytes;
 
+use super::NUM_DEBOUNCER_SHARDS;
 use crate::StorageResult;
 use crate::debounced_storage::DebouncerKey;
 
@@ -69,7 +70,10 @@ impl<K: Hash + Eq, V: Clone> Default for AsyncDebouncer<K, V> {
     fn default() -> Self {
         Self {
             inner: Arc::new(AsyncDebouncerInner {
-                cache: DashMap::with_hasher(ahash::RandomState::new()),
+                cache: DashMap::with_hasher_and_shard_amount(
+                    ahash::RandomState::new(),
+                    NUM_DEBOUNCER_SHARDS,
+                ),
                 next_id: AtomicU64::new(0),
             }),
         }

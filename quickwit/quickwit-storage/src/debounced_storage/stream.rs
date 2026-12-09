@@ -30,7 +30,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
-use super::DebouncerKey;
+use super::{DebouncerKey, NUM_DEBOUNCER_SHARDS};
 use crate::{Storage, StorageErrorKind, StorageResult};
 
 const JOIN_WINDOW: Duration = Duration::from_millis(5);
@@ -79,7 +79,10 @@ impl Default for StreamDebouncer {
     fn default() -> Self {
         Self {
             inner: Arc::new(StreamDebouncerInner {
-                groups: DashMap::with_hasher(ahash::RandomState::new()),
+                groups: DashMap::with_hasher_and_shard_amount(
+                    ahash::RandomState::new(),
+                    NUM_DEBOUNCER_SHARDS,
+                ),
                 next_id: AtomicU64::new(0),
             }),
         }

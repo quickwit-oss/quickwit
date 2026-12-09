@@ -31,6 +31,8 @@ mod stream;
 use async_debouncer::AsyncDebouncer;
 use stream::StreamDebouncer;
 
+const NUM_DEBOUNCER_SHARDS: usize = 16;
+
 type DebouncerKey = (PathBuf, Range<usize>);
 
 /// Just to keep in mind there is a race condition on debouncing, when combined with delete
