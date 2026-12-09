@@ -104,10 +104,8 @@ pub use crate::service::{MockSearchService, SearchService, SearchServiceImpl};
 
 /// A searcher pool entry: stable cluster identity plus the client used to dial it.
 ///
-/// The pool stays keyed by gRPC address so RPC routing is unchanged. Rendezvous
-/// hashing uses [`Self::node_id`] (`node_id` / `QW_NODE_ID`) so a restart that
-/// keeps the same node ID keeps the same split affinity even if the listen
-/// address changes.
+/// Rendezvous hashing uses [`Self::node_id`] (`node_id` / `QW_NODE_ID`) so a restart that
+/// keeps the same node ID keeps the same split affinity even if the listen address changes.
 #[derive(Clone, Debug)]
 pub struct SearcherNode {
     /// Cluster node ID used for split affinity. Must stay unique and stable
@@ -136,12 +134,11 @@ impl SearcherNode {
     }
 }
 
-/// A pool of searchers identified by their gRPC socket address.
+/// A pool of searchers keyed by node ID.
 ///
-/// Affinity hashing uses the value's [`SearcherNode::node_id`], not the address
-/// key, so placement survives listen-address changes when `QW_NODE_ID` is
-/// stable.
-pub type SearcherPool = Pool<SocketAddr, SearcherNode>;
+/// Keys must match [`SearcherNode::node_id`]. Keying by node ID rather than by gRPC address
+/// prevents a dead node's late removal from evicting a live node that reuses its address.
+pub type SearcherPool = Pool<NodeId, SearcherNode>;
 
 fn search_thread_pool() -> &'static ThreadPoolWithPriority {
     static SEARCH_THREAD_POOL: LazyLock<ThreadPoolWithPriority> =
@@ -345,10 +342,11 @@ pub async fn single_node_search(
     ));
     let search_service_client =
         SearchServiceClient::from_service(search_service.clone(), socket_addr);
+    let node_id = NodeId::from_str("single-node");
     searcher_pool.insert(
-        socket_addr,
+        node_id.clone(),
         SearcherNode {
-            node_id: NodeId::from_str("single-node"),
+            node_id,
             client: search_service_client,
         },
     );
@@ -382,7 +380,7 @@ macro_rules! encode_term_for_test {
 }
 
 /// Creates a `SearcherPool` for tests from an iterator of socket addresses and mock search
-/// services.
+/// services. Node IDs are derived from the ports (see [`SearcherNode::for_test`]).
 #[cfg(any(test, feature = "testsuite"))]
 pub fn searcher_pool_for_test(
     iter: impl IntoIterator<Item = (&'static str, MockSearchService)>,
@@ -395,7 +393,8 @@ pub fn searcher_pool_for_test(
                     .expect("The gRPC address should be valid socket address.");
                 let client =
                     SearchServiceClient::from_service(Arc::new(mock_search_service), grpc_addr);
-                (grpc_addr, SearcherNode::for_test(client))
+                let searcher_node = SearcherNode::for_test(client);
+                (searcher_node.node_id.clone(), searcher_node)
             }),
     )
 }

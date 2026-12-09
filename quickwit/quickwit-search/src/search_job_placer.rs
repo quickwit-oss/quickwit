@@ -68,30 +68,28 @@ pub struct SearchJobPlacer {
 #[async_trait]
 impl EventSubscriber<ReportSplitsRequest> for SearchJobPlacer {
     async fn handle_event(&mut self, evt: ReportSplitsRequest) {
-        let mut nodes: HashMap<SocketAddr, SearcherNode> =
+        let mut nodes: HashMap<NodeId, SearcherNode> =
             self.searcher_pool.pairs().into_iter().collect();
         if nodes.is_empty() {
             return;
         }
-        let mut splits_per_node: HashMap<SocketAddr, Vec<ReportSplit>> =
+        let mut splits_per_node: HashMap<NodeId, Vec<ReportSplit>> =
             HashMap::with_capacity(nodes.len().min(evt.report_splits.len()));
         for report_split in evt.report_splits {
-            let node_addr = nodes
+            let node_id = nodes
                 .iter()
-                .max_by_key(|(_node_addr, node)| {
-                    node_affinity(&node.node_id, &report_split.split_id)
-                })
+                .max_by_key(|(_node_id, node)| node_affinity(&node.node_id, &report_split.split_id))
                 // This actually never happens thanks to the if-condition at the
                 // top of this function.
-                .map(|(node_addr, _node)| *node_addr)
+                .map(|(node_id, _node)| node_id.clone())
                 .expect("`nodes` should not be empty");
             splits_per_node
-                .entry(node_addr)
+                .entry(node_id)
                 .or_default()
                 .push(report_split);
         }
-        for (node_addr, report_splits) in splits_per_node {
-            if let Some(searcher_node) = nodes.get_mut(&node_addr) {
+        for (node_id, report_splits) in splits_per_node {
+            if let Some(searcher_node) = nodes.get_mut(&node_id) {
                 let report_splits_req = ReportSplitsRequest { report_splits };
                 let _ = searcher_node.client.report_splits(report_splits_req).await;
             }
@@ -136,9 +134,9 @@ impl SearchJobPlacer {
     ) -> impl Iterator<Item = SearchServiceClient> {
         let mut nodes: Vec<NodeIdAndClient> = self
             .searcher_pool
-            .pairs()
+            .values()
             .into_iter()
-            .map(|(_socket_addr, searcher_node)| NodeIdAndClient {
+            .map(|searcher_node| NodeIdAndClient {
                 node_id: searcher_node.node_id,
                 client: searcher_node.client,
             })
@@ -152,12 +150,7 @@ impl SearchJobPlacer {
     /// Returns searcher node IDs ordered by decreasing affinity with `affinity_key`.
     #[cfg(test)]
     async fn best_node_ids_per_affinity(&self, affinity_key: &[u8]) -> Vec<NodeId> {
-        let mut nodes: Vec<SearcherNode> = self
-            .searcher_pool
-            .pairs()
-            .into_iter()
-            .map(|(_grpc_addr, searcher_node)| searcher_node)
-            .collect();
+        let mut nodes: Vec<SearcherNode> = self.searcher_pool.values();
         sort_by_rendez_vous_hash(&mut nodes[..], affinity_key);
         nodes
             .into_iter()
@@ -196,7 +189,7 @@ impl SearchJobPlacer {
         excluded_addrs: &HashSet<SocketAddr>,
         load_aware: bool,
     ) -> anyhow::Result<impl Iterator<Item = (SearchServiceClient, Vec<J>)> + use<J>> {
-        let mut all_nodes = self.searcher_pool.pairs();
+        let mut all_nodes: Vec<SearcherNode> = self.searcher_pool.values();
 
         if all_nodes.is_empty() {
             bail!(
@@ -204,27 +197,29 @@ impl SearchJobPlacer {
                  cluster"
             );
         }
-        if !excluded_addrs.is_empty() && excluded_addrs.len() < all_nodes.len() {
-            all_nodes.retain(|(grpc_addr, _)| !excluded_addrs.contains(grpc_addr));
-
-            // This should never happen, but... belt and suspenders policy.
-            if all_nodes.is_empty() {
-                bail!(
-                    "failed to assign search jobs: there are no searcher nodes candidates for \
-                     these jobs"
+        if !excluded_addrs.is_empty() {
+            // Several nodes can share an address while a dead node awaits removal, so we
+            // filter by address and only apply the exclusion if some nodes remain.
+            let (excluded_nodes, remaining_nodes): (Vec<SearcherNode>, Vec<SearcherNode>) =
+                all_nodes.into_iter().partition(|searcher_node| {
+                    excluded_addrs.contains(&searcher_node.client.grpc_addr())
+                });
+            if remaining_nodes.is_empty() {
+                all_nodes = excluded_nodes;
+            } else {
+                info!(
+                    "excluded {} nodes from search job placement, {} remaining",
+                    excluded_nodes.len(),
+                    remaining_nodes.len()
                 );
+                all_nodes = remaining_nodes;
             }
-            info!(
-                "excluded {} nodes from search job placement, {} remaining",
-                excluded_addrs.len(),
-                all_nodes.len()
-            );
         }
         let mut candidate_nodes: Vec<CandidateNode> = all_nodes
             .into_iter()
-            .map(|(grpc_addr, searcher_node)| CandidateNode {
+            .map(|searcher_node| CandidateNode {
+                grpc_addr: searcher_node.client.grpc_addr(),
                 affinity_id: searcher_node.node_id,
-                grpc_addr,
                 client: searcher_node.client,
                 load: None,
             })
@@ -274,7 +269,7 @@ impl SearchJobPlacer {
 
         let num_nodes = candidate_nodes.len();
 
-        let mut job_assignments: HashMap<SocketAddr, (SearchServiceClient, Vec<J>)> =
+        let mut job_assignments: HashMap<NodeId, (SearchServiceClient, Vec<J>)> =
             HashMap::with_capacity(num_nodes);
 
         let total_load: usize = jobs.iter().map(|job| job.cost()).sum();
@@ -345,7 +340,7 @@ impl SearchJobPlacer {
             }
 
             job_assignments
-                .entry(chosen_node.grpc_addr)
+                .entry(chosen_node.affinity_id.clone())
                 .or_insert_with(|| (chosen_node.client.clone(), Vec::new()))
                 .1
                 .push(job);
@@ -449,7 +444,8 @@ mod tests {
             let client =
                 SearchServiceClient::from_service(Arc::new(MockSearchService::new()), grpc_addr)
                     .with_test_load(load);
-            (grpc_addr, SearcherNode::for_test(client))
+            let searcher_node = SearcherNode::for_test(client);
+            (searcher_node.node_id.clone(), searcher_node)
         }))
     }
 
@@ -463,13 +459,8 @@ mod tests {
             let client =
                 SearchServiceClient::from_service(Arc::new(MockSearchService::new()), grpc_addr)
                     .with_test_load(load);
-            (
-                grpc_addr,
-                SearcherNode {
-                    node_id: NodeId::from_str(node_id),
-                    client,
-                },
-            )
+            let node_id = NodeId::from_str(node_id);
+            (node_id.clone(), SearcherNode { node_id, client })
         }))
     }
 
@@ -841,5 +832,52 @@ mod tests {
             .unwrap();
         assert_eq!(selected.grpc_addr(), idle_addr);
         assert_ne!(selected.grpc_addr(), overloaded_addr);
+    }
+
+    #[tokio::test]
+    async fn test_assign_jobs_excludes_every_node_with_excluded_addr() {
+        let excluded_addr: SocketAddr = ([127, 0, 0, 1], 1001).into();
+        let remaining_addr: SocketAddr = ([127, 0, 0, 1], 1002).into();
+        // A dead node awaiting removal can share its address with its replacement.
+        let searcher_pool = searcher_pool_for_named_nodes([
+            ("searcher-0", "127.0.0.1:1001", 0),
+            ("searcher-1", "127.0.0.1:1001", 0),
+            ("searcher-2", "127.0.0.1:1002", 0),
+        ]);
+        let placer = SearchJobPlacer::new(searcher_pool);
+        let jobs: Vec<SearchJob> = (0..10)
+            .map(|id| SearchJob::for_test(&format!("split{id}"), 1))
+            .collect();
+
+        let assigned_addrs: Vec<SocketAddr> = placer
+            .assign_jobs(jobs, &HashSet::from([excluded_addr]))
+            .await
+            .unwrap()
+            .map(|(client, _jobs)| client.grpc_addr())
+            .collect();
+        assert_eq!(assigned_addrs, [remaining_addr]);
+    }
+
+    #[tokio::test]
+    async fn test_assign_jobs_ignores_exclusion_of_every_node() {
+        let addr_0: SocketAddr = ([127, 0, 0, 1], 1001).into();
+        let addr_1: SocketAddr = ([127, 0, 0, 1], 1002).into();
+        let searcher_pool = searcher_pool_for_named_nodes([
+            ("searcher-0", "127.0.0.1:1001", 0),
+            ("searcher-1", "127.0.0.1:1002", 0),
+        ]);
+        let placer = SearchJobPlacer::new(searcher_pool);
+        let jobs: Vec<SearchJob> = (0..10)
+            .map(|id| SearchJob::for_test(&format!("split{id}"), 1))
+            .collect();
+
+        let mut assigned_addrs: Vec<SocketAddr> = placer
+            .assign_jobs(jobs, &HashSet::from([addr_0, addr_1]))
+            .await
+            .unwrap()
+            .map(|(client, _jobs)| client.grpc_addr())
+            .collect();
+        assigned_addrs.sort_unstable();
+        assert_eq!(assigned_addrs, [addr_0, addr_1]);
     }
 }

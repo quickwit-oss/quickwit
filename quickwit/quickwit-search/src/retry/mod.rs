@@ -115,16 +115,12 @@ mod tests {
             Arc::new(mock_search_service_2),
             searcher_grpc_addr_2,
         );
-        let searcher_pool = SearcherPool::from_iter([
-            (
-                searcher_grpc_addr_1,
-                crate::SearcherNode::for_test(searcher_client_1),
-            ),
-            (
-                searcher_grpc_addr_2,
-                crate::SearcherNode::for_test(searcher_client_2),
-            ),
-        ]);
+        let searcher_pool = SearcherPool::from_iter([searcher_client_1, searcher_client_2].map(
+            |searcher_client| {
+                let searcher_node = crate::SearcherNode::for_test(searcher_client);
+                (searcher_node.node_id.clone(), searcher_node)
+            },
+        ));
         let search_job_placer = SearchJobPlacer::new(searcher_pool);
         let _first_grpc_addr: SocketAddr = "127.0.0.1:1000".parse()?;
         let split_id_and_footer_offsets = SplitIdAndFooterOffsets {

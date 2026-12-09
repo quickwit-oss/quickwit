@@ -347,7 +347,8 @@ mod tests {
             let grpc_addr = SocketAddr::from(([127, 0, 0, 1], port));
             let client =
                 SearchServiceClient::from_service(Arc::new(mock_search_service), grpc_addr);
-            (grpc_addr, SearcherNode::for_test(client))
+            let searcher_node = SearcherNode::for_test(client);
+            (searcher_node.node_id.clone(), searcher_node)
         }))
     }
 
@@ -458,8 +459,7 @@ mod tests {
             ("127.0.0.1:1001", mock_search_service_1),
             ("127.0.0.1:1002", mock_search_service_2),
         ]);
-        let first_client_addr: SocketAddr = "127.0.0.1:1001".parse().unwrap();
-        let first_client = searcher_pool.get(&first_client_addr).unwrap().client;
+        let first_client = searcher_pool.get("node-1001").unwrap().client;
         let search_job_placer = SearchJobPlacer::new(searcher_pool);
         let cluster_client = ClusterClient::new(search_job_placer);
         let fetch_docs_response = cluster_client
@@ -479,8 +479,7 @@ mod tests {
             },
         );
         let searcher_pool = searcher_pool_for_test([("127.0.0.1:1001", mock_search_service)]);
-        let first_client_addr: SocketAddr = "127.0.0.1:1001".parse().unwrap();
-        let first_client = searcher_pool.get(&first_client_addr).unwrap().client;
+        let first_client = searcher_pool.get("node-1001").unwrap().client;
         let search_job_placer = SearchJobPlacer::new(searcher_pool);
         let cluster_client = ClusterClient::new(search_job_placer);
         let search_error = cluster_client

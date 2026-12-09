@@ -1335,56 +1335,61 @@ async fn setup_searcher(
         searcher_context,
     )
     .await?;
-    let search_service_clone = search_service.clone();
-    let max_message_size = node_config.grpc_config.max_message_size;
-    let request_timeout = node_config.searcher_config.request_timeout();
+    setup_searcher_pool(
+        cluster_change_stream,
+        search_service.clone(),
+        searcher_pool,
+        node_config.grpc_config.max_message_size,
+        node_config.searcher_config.request_timeout(),
+    );
+    Ok((search_job_placer, search_service))
+}
+
+fn setup_searcher_pool(
+    cluster_change_stream: ClusterChangeStream,
+    search_service: Arc<dyn SearchService>,
+    searcher_pool: SearcherPool,
+    max_message_size: ByteSize,
+    request_timeout: Duration,
+) {
     let searcher_change_stream = cluster_change_stream.filter_map(move |cluster_change| {
-        let search_service_clone = search_service_clone.clone();
-        Box::pin(async move {
-            match cluster_change {
-                ClusterChange::Add(node) if node.is_searcher() => {
-                    let chitchat_id = node.chitchat_id();
-                    info!(
-                        remote_node_id = %chitchat_id.node_id,
-                        generation_id = %chitchat_id.generation_id,
-                        "adding node `{}` to searcher pool",
-                        chitchat_id.node_id,
-                    );
-                    let grpc_addr = node.grpc_advertise_addr;
-                    let client = if node.is_self_node() {
-                        SearchServiceClient::from_service(search_service_clone, grpc_addr)
-                    } else {
-                        let timeout_channel = Timeout::new(node.channel(), request_timeout);
-                        create_search_client_from_channel(
-                            grpc_addr,
-                            timeout_channel,
-                            max_message_size,
-                        )
-                    };
-                    Some(Change::Insert(
-                        grpc_addr,
-                        SearcherNode {
-                            node_id: node.node_id.clone(),
-                            client,
-                        },
-                    ))
-                }
-                ClusterChange::Remove(node) if node.is_searcher() => {
-                    let chitchat_id = node.chitchat_id();
-                    info!(
-                        remote_node_id = %chitchat_id.node_id,
-                        generation_id = %chitchat_id.generation_id,
-                        "removing node `{}` from searcher pool",
-                        chitchat_id.node_id,
-                    );
-                    Some(Change::Remove(node.grpc_advertise_addr))
-                }
-                _ => None,
+        let change_opt = match cluster_change {
+            ClusterChange::Add(node) if node.is_searcher() => {
+                let chitchat_id = node.chitchat_id();
+                info!(
+                    remote_node_id = %chitchat_id.node_id,
+                    generation_id = %chitchat_id.generation_id,
+                    "adding node `{}` to searcher pool",
+                    chitchat_id.node_id,
+                );
+                let grpc_addr = node.grpc_advertise_addr;
+                let client = if node.is_self_node() {
+                    SearchServiceClient::from_service(search_service.clone(), grpc_addr)
+                } else {
+                    let timeout_channel = Timeout::new(node.channel(), request_timeout);
+                    create_search_client_from_channel(grpc_addr, timeout_channel, max_message_size)
+                };
+                let searcher_node = SearcherNode {
+                    node_id: node.node_id.clone(),
+                    client,
+                };
+                Some(Change::Insert(node.node_id.clone(), searcher_node))
             }
-        })
+            ClusterChange::Remove(node) if node.is_searcher() => {
+                let chitchat_id = node.chitchat_id();
+                info!(
+                    remote_node_id = %chitchat_id.node_id,
+                    generation_id = %chitchat_id.generation_id,
+                    "removing node `{}` from searcher pool",
+                    chitchat_id.node_id,
+                );
+                Some(Change::Remove(node.node_id.clone()))
+            }
+            _ => None,
+        };
+        std::future::ready(change_opt)
     });
     searcher_pool.listen_for_changes(searcher_change_stream);
-    Ok((search_job_placer, search_service))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1970,6 +1975,87 @@ mod tests {
             .await
             .unwrap();
         assert!(!searcher_client.is_local());
+    }
+
+    #[tokio::test]
+    async fn test_searcher_pool_keeps_live_node_on_addr_reuse() {
+        let (change_stream, change_stream_tx) = ClusterChangeStream::new_unbounded();
+        let searcher_pool = SearcherPool::default();
+        let search_service: Arc<dyn SearchService> =
+            Arc::new(quickwit_search::MockSearchService::new());
+        setup_searcher_pool(
+            change_stream,
+            search_service,
+            searcher_pool.clone(),
+            ByteSize::mib(1),
+            Duration::from_secs(30),
+        );
+        // The dead and live nodes advertise the same gRPC address.
+        let dead_node = ClusterNode::for_test(
+            "dead-node",
+            1337,
+            false,
+            &["searcher"],
+            &[],
+            IngesterStatus::Unspecified,
+        )
+        .await;
+        let live_node = ClusterNode::for_test(
+            "live-node",
+            1337,
+            false,
+            &["searcher"],
+            &[],
+            IngesterStatus::Unspecified,
+        )
+        .await;
+        let sentinel_node = ClusterNode::for_test(
+            "sentinel-node",
+            1339,
+            false,
+            &["searcher"],
+            &[],
+            IngesterStatus::Unspecified,
+        )
+        .await;
+        assert_eq!(dead_node.grpc_advertise_addr, live_node.grpc_advertise_addr);
+
+        change_stream_tx
+            .send(ClusterChange::Add(dead_node.clone()))
+            .unwrap();
+        change_stream_tx
+            .send(ClusterChange::Add(live_node.clone()))
+            .unwrap();
+        change_stream_tx
+            .send(ClusterChange::Remove(dead_node))
+            .unwrap();
+        // Changes are applied in order, so once the sentinel is in, the removal has been applied.
+        change_stream_tx
+            .send(ClusterChange::Add(sentinel_node))
+            .unwrap();
+        assert_eventually!(searcher_pool.get("sentinel-node").is_some());
+
+        let mut node_ids: Vec<NodeId> = searcher_pool.keys();
+        node_ids.sort();
+        assert_eq!(
+            node_ids,
+            [
+                NodeId::from_str("live-node"),
+                NodeId::from_str("sentinel-node")
+            ]
+        );
+        let searcher_node = searcher_pool.get("live-node").unwrap();
+        assert_eq!(searcher_node.node_id, "live-node");
+        assert_eq!(
+            searcher_node.client.grpc_addr(),
+            live_node.grpc_advertise_addr
+        );
+
+        change_stream_tx
+            .send(ClusterChange::Remove(live_node))
+            .unwrap();
+        assert_eventually!(searcher_pool.get("live-node").is_none());
+        assert_eq!(searcher_pool.keys(), [NodeId::from_str("sentinel-node")]);
     }
 
     #[tokio::test]
