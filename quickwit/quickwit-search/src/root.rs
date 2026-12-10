@@ -819,6 +819,7 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
         num_failed_splits = progress.num_failed_splits,
         leaf_response_bytes_sum = progress.leaf_response_bytes_sum,
         leaf_response_bytes_max = progress.leaf_response_bytes_max,
+        root_merge_cpu_microsecs = progress.root_merge_cpu_microsecs,
         leaf_wall_times_microsecs_avg,
         leaf_wall_times_microsecs_second_slowest,
         wleaf_wall_time_microsecs = leaf_worst.map(|lw| lw.wall_time_microsecs),
@@ -924,6 +925,8 @@ pub(crate) struct RootSearchProgress {
     leaf_response_bytes_sum: u64,
     leaf_response_bytes_max: u64,
     query_complexity_factor: Option<f32>,
+    // Wall time of `merge_fruits` on a search-pool thread. Unset if the merge did not complete.
+    root_merge_cpu_microsecs: Option<u64>,
 }
 
 impl RootSearchProgress {
@@ -1074,14 +1077,18 @@ pub(crate) async fn search_partial_hits_phase(
     let leaf_search_results: Vec<tantivy::Result<LeafSearchResponse>> =
         leaf_search_responses.into_iter().map(Ok).collect_vec();
     let span = info_span!("merge_fruits");
-    let leaf_search_response = crate::search_thread_pool()
+    let (merge_result, merge_cpu_duration) = crate::search_thread_pool()
         .run_cpu_intensive_with_priority(Priority::High, move || {
             let _span_guard = span.enter();
-            merge_collector.merge_fruits(leaf_search_results)
+            let cpu_start = Instant::now();
+            let merge_result = merge_collector.merge_fruits(leaf_search_results);
+            (merge_result, cpu_start.elapsed())
         })
         .await
-        .context("failed to merge leaf search responses")?
+        .context("failed to merge leaf search responses")?;
+    let leaf_search_response = merge_result
         .map_err(|error: TantivyError| crate::SearchError::Internal(error.to_string()))?;
+    progress.root_merge_cpu_microsecs = Some(merge_cpu_duration.as_micros() as u64);
     debug!(
         num_hits = leaf_search_response.num_hits,
         num_failed_splits = leaf_search_response.failed_splits.len(),
@@ -2248,6 +2255,41 @@ mod tests {
             .unwrap();
         assert_eq!(progress.leaf_response_bytes_sum, total_bytes);
         assert_eq!(progress.leaf_response_bytes_max, max_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_root_progress_tracks_root_merge_cpu_microsecs() {
+        let search_request = SearchRequest {
+            index_id_patterns: vec!["test-index".to_string()],
+            query_ast: qast_json_helper("*", &[]),
+            max_hits: 0,
+            ..Default::default()
+        };
+        assert!(is_metadata_count_request(&search_request));
+        let split_metadatas: Vec<SplitMetadata> = [("split1", 12), ("split2", 8)]
+            .into_iter()
+            .map(|(split_id, num_docs)| SplitMetadata {
+                split_id: split_id.into(),
+                num_docs,
+                ..Default::default()
+            })
+            .collect();
+        let cluster_client =
+            ClusterClient::new(SearchJobPlacer::new(crate::SearcherPool::default()));
+        let mut progress = RootSearchProgress::default();
+        assert!(progress.root_merge_cpu_microsecs.is_none());
+        let (leaf_search_response, _) = search_partial_hits_phase(
+            &SearcherContext::for_test(),
+            &HashMap::default(),
+            &search_request,
+            &split_metadatas,
+            &cluster_client,
+            &mut progress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(leaf_search_response.num_hits, 20);
+        assert!(progress.root_merge_cpu_microsecs.is_some());
     }
 
     #[track_caller]
