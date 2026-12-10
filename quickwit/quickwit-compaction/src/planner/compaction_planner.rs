@@ -225,22 +225,29 @@ impl CompactionPlanner {
                 query = query.with_offset(offset);
             }
             let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
-            let page = self
-                .metastore
-                .list_splits(request)
-                .await
-                .inspect_err(|error| {
-                    error!(%error, "failed to list splits from metastore");
-                    let labels = label_values!(OPERATION => "scan");
-                    counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-                })?
-                .collect_splits()
-                .await
-                .inspect_err(|error| {
-                    error!(%error, "failed to deserialize splits from metastore");
-                    let labels = label_values!(OPERATION => "collect_splits");
-                    counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-                })?;
+            let page_result = async {
+                self.metastore
+                    .list_splits(request)
+                    .await
+                    .inspect_err(|error| {
+                        error!(%error, "failed to list splits from metastore");
+                        let labels = label_values!(OPERATION => "scan");
+                        counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                    })?
+                    .collect_splits()
+                    .await
+                    .inspect_err(|error| {
+                        error!(%error, "failed to deserialize splits from metastore");
+                        let labels = label_values!(OPERATION => "collect_splits");
+                        counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                    })
+            }
+            .await;
+            let page = match page_result {
+                Ok(page) => page,
+                Err(_) if !collected.is_empty() => break,
+                Err(error) => return Err(error.into()),
+            };
             let page_len = page.len();
             let mut saw_new_split = false;
             for split in page {
@@ -929,5 +936,54 @@ mod tests {
             .map(|s| s.split_metadata.split_id.as_str())
             .collect();
         assert_eq!(scanned_ids, vec!["fresh-1", "fresh-2"]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_metastore_preserves_collected_splits_when_overflow_page_fails() {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let quar_1 = test_split("quar-1", &index_uid, 100);
+        let fresh_1 = test_split("fresh-1", &index_uid, 200);
+        let first_page = vec![quar_1, fresh_1];
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().times(2).returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            if query.offset.unwrap_or(0) == 0 {
+                let response = ListSplitsResponse::try_from_splits(first_page.clone()).unwrap();
+                Ok(ServiceStream::from(vec![Ok(response)]))
+            } else {
+                Err(MetastoreError::Internal {
+                    message: "transient error".to_string(),
+                    cause: String::new(),
+                })
+            }
+        });
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+        let node_id = NodeId::from_str("worker-1");
+        for attempt in 1..=crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+            let task_id = format!("quar-1-{attempt}");
+            planner.state.record_assignment(
+                task_id.clone(),
+                HashSet::from([quickwit_proto::types::SplitId::from("quar-1")]),
+                node_id.clone(),
+            );
+            planner
+                .state
+                .process_failures(&[quickwit_proto::compaction::CompactionFailure {
+                    task_id,
+                    error_message: "boom".to_string(),
+                }]);
+        }
+
+        let scanned = planner.scan_metastore_with_limits(2, 0).await.unwrap();
+        let scanned_ids: Vec<&str> = scanned
+            .iter()
+            .map(|s| s.split_metadata.split_id.as_str())
+            .collect();
+        assert_eq!(scanned_ids, vec!["fresh-1"]);
     }
 }

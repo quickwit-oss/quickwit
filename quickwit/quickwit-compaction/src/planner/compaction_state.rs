@@ -301,7 +301,10 @@ impl CompactionState {
                 for split_id in &inflight.split_ids {
                     self.in_flight_split_ids.remove(split_id.as_str());
                     self.failed_splits.remove(split_id.as_str());
-                    self.quarantined_split_ids.remove(split_id.as_str());
+                    if self.quarantined_split_ids.remove(split_id.as_str()) {
+                        self.quarantined_order
+                            .retain(|queued_split_id| queued_split_id != split_id);
+                    }
                 }
             }
         }
@@ -834,5 +837,56 @@ mod tests {
         }]);
         assert_eq!(state.failed_splits.get("s1").map(|s| s.attempts), Some(2));
         assert!(!state.quarantined_split_ids.contains("s1"));
+    }
+
+    #[test]
+    fn test_process_successes_removes_cleared_split_from_quarantine_order() {
+        let node_id = NodeId::from_str("worker-1");
+        let mut state = CompactionState::default();
+
+        state.in_flight_split_ids.insert(SplitId::from("s1"));
+        state.in_flight.insert(
+            "t1".to_string(),
+            InFlightCompaction {
+                split_ids: HashSet::from([SplitId::from("s1")]),
+                node_id: node_id.clone(),
+                last_heartbeat: Instant::now() - HEARTBEAT_TIMEOUT - Duration::from_secs(1),
+            },
+        );
+        for attempt in 0..MAX_COMPACTION_FAILURES {
+            if attempt == 0 {
+                state.check_heartbeat_timeouts();
+            } else {
+                state.release_expired_backoffs_at(Instant::now() + INITIAL_FAILURE_BACKOFF * 4);
+                state.in_flight_split_ids.insert(SplitId::from("s1"));
+                state.record_assignment(
+                    format!("t-{attempt}"),
+                    HashSet::from([SplitId::from("s1")]),
+                    node_id.clone(),
+                );
+                state.process_failures(&[CompactionFailure {
+                    task_id: format!("t-{attempt}"),
+                    error_message: "boom".to_string(),
+                }]);
+            }
+        }
+        assert!(state.quarantined_split_ids.contains("s1"));
+        assert_eq!(state.quarantined_order.len(), 1);
+
+        // Timed-out task resumes heartbeats and completes after quarantine.
+        state.update_heartbeats(
+            &node_id,
+            &[CompactionInProgress {
+                task_id: "t1".to_string(),
+                index_uid: Some(IndexUid::for_test("test-index", 0)),
+                source_id: "test-source".to_string(),
+                split_ids: vec!["s1".to_string()],
+            }],
+        );
+        state.process_successes(&[CompactionSuccess {
+            task_id: "t1".to_string(),
+        }]);
+        assert!(!state.quarantined_split_ids.contains("s1"));
+        assert!(state.quarantined_order.is_empty());
     }
 }
