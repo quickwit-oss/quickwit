@@ -24,10 +24,10 @@ use tokio::time::Instant;
 
 use super::pipeline_schedule::{MAX_PIPELINE_TIMEOUT_NUDGE, PipelineSchedule};
 
-#[derive(Clone)]
-pub enum IndexingMode {
-    Spread,
-    /// Cooperative indexing is a mechanism to deal with a large amount of pipelines.
+#[derive(Clone, Default)]
+pub struct IndexingCycle {
+    /// Cooperative indexing is a mechanism to deal with a large amount of pipelines. It's off
+    /// by default.
     ///
     /// Instead of having all pipelines index concurrently, cooperative indexing:
     /// - have them take turn, making sure that at most only N pipelines are indexing at the same
@@ -63,22 +63,26 @@ pub enum IndexingMode {
     ///
     /// We then allow ourselves to tweak the sleep time one way or another by at
     /// most `MAX_PIPELINE_TIMEOUT_NUDGE` to eventually nudge the system toward the target phase.
-    Cooperative {
-        indexing_permits: Arc<Semaphore>,
-    },
+    cooperative_indexing_permits_opt: Option<Arc<Semaphore>>,
 }
 
-impl IndexingMode {
+impl IndexingCycle {
     pub(super) fn from_indexer_config(
         indexer_config: &IndexerConfig,
         num_blocking_threads: usize,
     ) -> Self {
-        if indexer_config.enable_cooperative_indexing {
-            Self::Cooperative {
-                indexing_permits: Arc::new(Semaphore::new(num_blocking_threads)),
-            }
-        } else {
-            Self::Spread
+        if !indexer_config.enable_cooperative_indexing {
+            return Self::default();
+        }
+        Self {
+            cooperative_indexing_permits_opt: Some(Arc::new(Semaphore::new(num_blocking_threads))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cooperative_for_test(cooperative_indexing_permits: Arc<Semaphore>) -> Self {
+        Self {
+            cooperative_indexing_permits_opt: Some(cooperative_indexing_permits),
         }
     }
 
@@ -86,67 +90,114 @@ impl IndexingMode {
         self,
         pipeline_id: &IndexingPipelineId,
         commit_timeout: Duration,
-    ) -> PipelineIndexingMode {
-        PipelineIndexingMode {
-            mode: self,
+    ) -> PipelineIndexingCycle {
+        PipelineIndexingCycle {
             schedule: PipelineSchedule::new(pipeline_id, commit_timeout),
+            cooperative_indexing_permits_opt: self.cooperative_indexing_permits_opt,
         }
     }
 
     #[cfg(test)]
-    pub(super) fn with_schedule(self, schedule: PipelineSchedule) -> PipelineIndexingMode {
-        PipelineIndexingMode {
-            mode: self,
+    pub(super) fn with_schedule(self, schedule: PipelineSchedule) -> PipelineIndexingCycle {
+        PipelineIndexingCycle {
             schedule,
+            cooperative_indexing_permits_opt: self.cooperative_indexing_permits_opt,
         }
     }
 }
 
-pub(super) struct PipelineIndexingMode {
-    mode: IndexingMode,
+pub(super) struct PipelineIndexingCycle {
     schedule: PipelineSchedule,
+    cooperative_indexing_permits_opt: Option<Arc<Semaphore>>,
 }
 
-impl PipelineIndexingMode {
+impl PipelineIndexingCycle {
     pub fn initial_sleep_duration(&self) -> Option<Duration> {
-        let IndexingMode::Cooperative { .. } = self.mode else {
+        match &self.cooperative_indexing_permits_opt {
             // when spreading indexing pipelines is enabled, start indexing immediately and nudge
             // pipelines on further commit timeout. This way, we are using all available CPU
             // right away instead of idling on the first indexing cycle
-            return None;
-        };
-        let initial_sleep = self.schedule.time_until_target_phase(Instant::now());
-        if initial_sleep + 2 * MAX_PIPELINE_TIMEOUT_NUDGE > self.schedule.period() {
-            // We are reasonably close to the target phase. No need to sleep. The nudge
-            // will be enough.
-            return Some(Duration::default());
+            None => None,
+            Some(_) => {
+                let initial_sleep = self.schedule.time_until_target_phase(Instant::now());
+                if initial_sleep + 2 * MAX_PIPELINE_TIMEOUT_NUDGE > self.schedule.period() {
+                    // We are reasonably close to the target phase. No need to sleep. The nudge
+                    // will be enough.
+                    return None;
+                }
+                Some(initial_sleep)
+            }
         }
-        Some(initial_sleep)
     }
 
     pub fn commit_timeout(&self, now: Instant) -> Duration {
-        match self.mode {
-            IndexingMode::Spread => self.schedule.nudged_commit_timeout(now),
+        match &self.cooperative_indexing_permits_opt {
+            None => self.schedule.nudged_commit_timeout(now),
             // with cooperative indexing, the nudging is done only when the actor mailbox is empty
-            IndexingMode::Cooperative { .. } => self.schedule.period(),
+            Some(_) => self.schedule.period(),
         }
     }
 
     pub async fn acquire_indexing_permit(&self) -> Option<IndexingPermit> {
-        let IndexingMode::Cooperative { indexing_permits } = &self.mode else {
-            return None;
-        };
-        let t_wake = Instant::now();
-        let permit = Semaphore::acquire_owned(indexing_permits.clone())
-            .await
-            .unwrap();
-        let t_work_start = Instant::now();
-        Some(IndexingPermit {
-            t_wake,
-            t_work_start,
-            schedule: self.schedule,
-            _permit: permit,
-        })
+        match &self.cooperative_indexing_permits_opt {
+            // Indexing permits are only a feature of cooperative indexing. Standard pipelines are
+            // always running.
+            None => None,
+            Some(cooperative_indexing_permits) => {
+                let t_wake = Instant::now();
+                let permit = Semaphore::acquire_owned(cooperative_indexing_permits.clone())
+                    .await
+                    .expect("the indexing permits semaphore is never closed");
+                let t_work_start = Instant::now();
+                Some(IndexingPermit {
+                    t_wake,
+                    t_work_start,
+                    _permit: permit,
+                })
+            }
+        }
+    }
+
+    /// This drops the indexing permit, allowing another indexer to start indexing.
+    /// This function also returns the amount of time to sleep until the next period.
+    pub fn yield_indexing_permit(
+        &self,
+        indexing_permit: IndexingPermit,
+        uncompressed_num_bytes: u64,
+    ) -> (Duration, PipelineMetrics) {
+        let t_work_end = Instant::now();
+        let sleep_duration = self.compute_sleep_duration(indexing_permit.t_wake, t_work_end);
+        let metrics = compute_pipeline_metrics(
+            self.schedule.period(),
+            indexing_permit.t_work_start,
+            t_work_end,
+            uncompressed_num_bytes,
+        );
+        (sleep_duration, metrics)
+    }
+
+    fn compute_sleep_duration(&self, t_wake: Instant, t_work_end: Instant) -> Duration {
+        let elapsed = Duration::from_millis((t_work_end - t_wake).as_millis() as u64);
+        self.schedule
+            .nudged_commit_timeout(t_work_end)
+            .saturating_sub(elapsed)
+    }
+}
+
+fn compute_pipeline_metrics(
+    commit_timeout: Duration,
+    t_work_start: Instant,
+    t_work_end: Instant,
+    uncompressed_num_bytes: u64,
+) -> PipelineMetrics {
+    let elapsed = t_work_end - t_work_start;
+    let throughput_mb_per_sec: u64 = uncompressed_num_bytes / (1u64 + elapsed.as_micros() as u64);
+    let pipeline_throughput_fraction =
+        (elapsed.as_micros() as f32 / commit_timeout.as_micros() as f32).min(1.0f32);
+    let cpu_load: CpuCapacity = PIPELINE_FULL_CAPACITY * pipeline_throughput_fraction;
+    PipelineMetrics {
+        cpu_load,
+        throughput_mb_per_sec: throughput_mb_per_sec as u16,
     }
 }
 
@@ -155,44 +206,7 @@ pub(super) struct IndexingPermit {
     t_wake: Instant,
     // measured after the acquisition of the semaphore.
     t_work_start: Instant,
-    schedule: PipelineSchedule,
     _permit: OwnedSemaphorePermit,
-}
-
-impl IndexingPermit {
-    fn compute_pipeline_metrics(
-        &self,
-        end: Instant,
-        uncompressed_num_bytes: u64,
-    ) -> PipelineMetrics {
-        let elapsed = end - self.t_work_start;
-        let throughput_mb_per_sec: u64 =
-            uncompressed_num_bytes / (1u64 + elapsed.as_micros() as u64);
-        let commit_timeout = self.schedule.period();
-        let pipeline_throughput_fraction =
-            (elapsed.as_micros() as f32 / commit_timeout.as_micros() as f32).min(1.0f32);
-        let cpu_load: CpuCapacity = PIPELINE_FULL_CAPACITY * pipeline_throughput_fraction;
-        PipelineMetrics {
-            cpu_load,
-            throughput_mb_per_sec: throughput_mb_per_sec as u16,
-        }
-    }
-
-    fn compute_sleep_duration(&self, t_work_end: Instant) -> Duration {
-        let elapsed = Duration::from_millis((t_work_end - self.t_wake).as_millis() as u64);
-        self.schedule
-            .nudged_commit_timeout(t_work_end)
-            .saturating_sub(elapsed)
-    }
-
-    /// This drops the indexing permit, allowing another indexer to start indexing.
-    /// This function also returns the amount of time to sleep until the next period.
-    pub fn release(self, uncompressed_num_bytes: u64) -> (Duration, PipelineMetrics) {
-        let end = Instant::now();
-        let sleep_duration = self.compute_sleep_duration(end);
-        let metrics = self.compute_pipeline_metrics(end, uncompressed_num_bytes);
-        (sleep_duration, metrics)
-    }
 }
 
 #[cfg(test)]
@@ -237,15 +251,13 @@ mod tests {
                 let target_phase = Duration::from_secs(target_phase_secs);
                 let semaphore = Arc::new(Semaphore::new(1));
                 tokio::time::sleep(Duration::from_secs(start_time_secs)).await;
-                let cooperative_indexing = IndexingMode::Cooperative {
-                    indexing_permits: semaphore.clone(),
-                }
-                .with_schedule(PipelineSchedule::new_with_phase(
-                    target_phase,
-                    Duration::from_secs(30),
-                ));
-                let initial_sleep_duration: Duration =
-                    cooperative_indexing.initial_sleep_duration().unwrap();
+                let cooperative_indexing =
+                    IndexingCycle::cooperative_for_test(semaphore.clone()).with_schedule(
+                        PipelineSchedule::new_with_phase(target_phase, Duration::from_secs(30)),
+                    );
+                let initial_sleep_duration: Duration = cooperative_indexing
+                    .initial_sleep_duration()
+                    .unwrap_or_default();
                 tokio::time::sleep(initial_sleep_duration).await;
                 let target_phase_millis =
                     cooperative_indexing.schedule.target_phase().as_millis() as i64;
@@ -262,16 +274,14 @@ mod tests {
     async fn test_cooperative_indexing_simple() {
         tokio::time::pause();
         let semaphore = Arc::new(Semaphore::new(1));
-        let cooperative_indexing = IndexingMode::Cooperative {
-            indexing_permits: semaphore.clone(),
-        }
-        .with_schedule(PipelineSchedule::new("id", Duration::from_secs(30)));
+        let cooperative_indexing = IndexingCycle::cooperative_for_test(semaphore.clone())
+            .with_schedule(PipelineSchedule::new("id", Duration::from_secs(30)));
         let guard = cooperative_indexing
             .acquire_indexing_permit()
             .await
             .unwrap();
         tokio::time::advance(Duration::from_secs(10)).await;
-        let (sleep_time, metrics) = guard.release(100_000_000);
+        let (sleep_time, metrics) = cooperative_indexing.yield_indexing_permit(guard, 100_000_000);
         assert_approx_equal_sleep_time(sleep_time, Duration::from_secs(20));
         let expected_metrics = PipelineMetrics {
             cpu_load: CpuCapacity::from_cpu_millis(PIPELINE_FULL_CAPACITY.cpu_millis() * 10 / 30),
@@ -291,10 +301,8 @@ mod tests {
     async fn test_cooperative_indexing_maximum_throughput() {
         tokio::time::pause();
         let semaphore = Arc::new(Semaphore::new(1));
-        let cooperative_indexing = IndexingMode::Cooperative {
-            indexing_permits: semaphore.clone(),
-        }
-        .with_schedule(PipelineSchedule::new("id", Duration::from_secs(30)));
+        let cooperative_indexing = IndexingCycle::cooperative_for_test(semaphore.clone())
+            .with_schedule(PipelineSchedule::new("id", Duration::from_secs(30)));
         let semaphore_guard = Semaphore::acquire_owned(semaphore).await;
         drop_after(semaphore_guard, Duration::from_secs(30));
         let cycle_guard = cooperative_indexing
@@ -302,7 +310,8 @@ mod tests {
             .await
             .unwrap();
         tokio::time::advance(Duration::from_secs(15)).await;
-        let (sleep_time, metrics) = cycle_guard.release(30_000_000);
+        let (sleep_time, metrics) =
+            cooperative_indexing.yield_indexing_permit(cycle_guard, 30_000_000);
         let expected_metrics = PipelineMetrics {
             cpu_load: CpuCapacity::from_cpu_millis(PIPELINE_FULL_CAPACITY.cpu_millis() * 15 / 30),
             throughput_mb_per_sec: 1u16,
@@ -315,10 +324,8 @@ mod tests {
     async fn test_cooperative_indexing_simple_contention() {
         tokio::time::pause();
         let semaphore = Arc::new(Semaphore::new(1));
-        let cooperative_indexing = IndexingMode::Cooperative {
-            indexing_permits: semaphore.clone(),
-        }
-        .with_schedule(PipelineSchedule::new("id", Duration::from_secs(30)));
+        let cooperative_indexing = IndexingCycle::cooperative_for_test(semaphore.clone())
+            .with_schedule(PipelineSchedule::new("id", Duration::from_secs(30)));
         let semaphore_guard = Semaphore::acquire_owned(semaphore).await;
         drop_after(semaphore_guard, Duration::from_secs(10));
         let cycle_guard = cooperative_indexing
@@ -326,7 +333,8 @@ mod tests {
             .await
             .unwrap();
         tokio::time::advance(Duration::from_secs(10)).await;
-        let (sleep_time, metrics) = cycle_guard.release(100_000_000);
+        let (sleep_time, metrics) =
+            cooperative_indexing.yield_indexing_permit(cycle_guard, 100_000_000);
         assert_approx_equal_sleep_time(sleep_time, Duration::from_secs(10));
         let expected_metrics = PipelineMetrics {
             cpu_load: CpuCapacity::from_cpu_millis(PIPELINE_FULL_CAPACITY.cpu_millis() * 10 / 30),
@@ -348,13 +356,10 @@ mod tests {
         for i in 0..num_pipelines {
             let target_phase =
                 Duration::from_millis(commit_timeout.as_millis() as u64 * i / num_pipelines);
-            let cooperative_indexing = IndexingMode::Cooperative {
-                indexing_permits: semaphore.clone(),
-            }
-            .with_schedule(PipelineSchedule::new_with_phase(
-                target_phase,
-                commit_timeout,
-            ));
+            let cooperative_indexing =
+                IndexingCycle::cooperative_for_test(semaphore.clone()).with_schedule(
+                    PipelineSchedule::new_with_phase(target_phase, commit_timeout),
+                );
             let join_handle = tokio::task::spawn(async move {
                 let mut last_phase = 0;
                 for _ in 0..num_steps {
@@ -366,7 +371,8 @@ mod tests {
                     tokio::time::sleep(work_time).await;
                     last_phase =
                         t0.elapsed().as_millis() as u64 % commit_timeout.as_millis() as u64;
-                    let (sleep_time, _) = cycle_guard.release(1_000_000);
+                    let (sleep_time, _) =
+                        cooperative_indexing.yield_indexing_permit(cycle_guard, 1_000_000);
                     tokio::time::sleep(sleep_time).await;
                 }
                 last_phase

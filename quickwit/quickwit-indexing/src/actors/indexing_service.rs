@@ -59,7 +59,7 @@ use tracing::{debug, error, info, warn};
 
 use super::merge_pipeline::{MergePipeline, MergePipelineParams};
 use super::{
-    FinishPendingMergesAndShutdownPipeline, IndexingMode, MergePlanner, MergeSchedulerService,
+    FinishPendingMergesAndShutdownPipeline, IndexingCycle, MergePlanner, MergeSchedulerService,
 };
 use crate::docs_clustering::Fingerprinter;
 use crate::models::{DetachIndexingPipeline, DetachMergePipeline, ObservePipeline, SpawnPipeline};
@@ -119,7 +119,7 @@ pub struct IndexingService {
     merge_scheduler_service_opt: Option<Mailbox<MergeSchedulerService>>,
     split_cache: Arc<IndexingSplitCache>,
     merge_pipeline_handles: HashMap<MergePipelineId, MergePipelineHandle>,
-    indexing_mode: IndexingMode,
+    indexing_cycle: IndexingCycle,
     fingerprinter_opt: Option<Fingerprinter>,
     indexing_io_throughput_limiter_opt: Option<io::Limiter>,
     merge_io_throughput_limiter_opt: Option<io::Limiter>,
@@ -160,8 +160,8 @@ impl IndexingService {
         let indexing_root_directory =
             temp_dir::create_or_purge_directory(&data_dir_path.join(INDEXING_DIR_NAME)).await?;
         let queue_dir_path = data_dir_path.join(QUEUES_DIR_NAME);
-        let indexing_mode =
-            IndexingMode::from_indexer_config(&indexer_config, num_blocking_threads);
+        let indexing_cycle =
+            IndexingCycle::from_indexer_config(&indexer_config, num_blocking_threads);
         Ok(IndexingService {
             node_id,
             indexing_root_directory,
@@ -181,7 +181,7 @@ impl IndexingService {
             fingerprinter_opt,
             indexing_io_throughput_limiter_opt,
             merge_io_throughput_limiter_opt,
-            indexing_mode,
+            indexing_cycle,
             event_broker,
         })
     }
@@ -391,7 +391,7 @@ impl IndexingService {
             fingerprinter_opt: self.fingerprinter_opt.clone(),
             split_store,
             max_concurrent_split_uploads_index,
-            indexing_mode: self.indexing_mode.clone(),
+            indexing_cycle: self.indexing_cycle.clone(),
             indexing_io_throughput_limiter_opt: self.indexing_io_throughput_limiter_opt.clone(),
             merge_policy,
             retention_policy,
