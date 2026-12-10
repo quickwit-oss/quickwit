@@ -50,7 +50,9 @@ use quickwit_proto::metastore::{
 use quickwit_proto::types::{
     IndexId, IndexUid, Position, PublishToken, ShardId, SourceId, queue_id,
 };
-use sea_query::{Alias, Asterisk, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, UnionType};
+use sea_query::{
+    Alias, Asterisk, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, SelectStatement, UnionType,
+};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{Acquire, Executor, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -82,7 +84,7 @@ use crate::metastore::{
 };
 use crate::{
     AddSourceRequestExt, CreateIndexRequestExt, IndexMetadata, IndexMetadataResponseExt,
-    ListIndexesMetadataResponseExt, ListSplitsRequestExt, ListSplitsResponseExt,
+    ListIndexesMetadataResponseExt, ListSplitsQuery, ListSplitsRequestExt, ListSplitsResponseExt,
     MetastoreServiceExt, Split, SplitState, StageSplitsRequestExt, UpdateIndexRequestExt,
 };
 
@@ -947,11 +949,8 @@ impl MetastoreService for PostgresqlMetastore {
         request: ListSplitsRequest,
     ) -> MetastoreResult<MetastoreServiceStream<ListSplitsResponse>> {
         let list_splits_query = request.deserialize_list_splits_query()?;
-        let mut sql_query_builder = Query::select();
-        sql_query_builder.column(Asterisk).from(Splits::Table);
-        append_query_filters_and_order_by(&mut sql_query_builder, list_splits_query);
-
-        let (sql_query, values) = sql_query_builder.build_sqlx(PostgresQueryBuilder);
+        let (sql_query, values) =
+            build_list_splits_sql_query(list_splits_query).build_sqlx(PostgresQueryBuilder);
         let pg_split_stream = SplitStream::new(
             self.connection_pool.clone(),
             sql_query,
@@ -1451,25 +1450,13 @@ impl MetastoreService for PostgresqlMetastore {
         request: ListStaleSplitsRequest,
     ) -> MetastoreResult<ListSplitsResponse> {
         let index_uid: IndexUid = request.index_uid().clone();
-        let stale_pg_splits: Vec<PgSplit> = sqlx::query_as::<_, PgSplit>(
-            r#"
-                SELECT *
-                FROM splits
-                WHERE
-                    index_uid = $1
-                    AND delete_opstamp < $2
-                    AND split_state = $3
-                    AND (maturity_timestamp = to_timestamp(0) OR (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') >= maturity_timestamp)
-                ORDER BY delete_opstamp ASC, publish_timestamp ASC
-                LIMIT $4
-            "#,
-        )
-        .bind(&index_uid)
-        .bind(request.delete_opstamp as i64)
-        .bind(SplitState::Published.as_str())
-        .bind(request.num_splits as i64)
-        .fetch_all(&self.connection_pool)
-        .await?;
+        let stale_pg_splits: Vec<PgSplit> = sqlx::query_as::<_, PgSplit>(LIST_STALE_SPLITS_QUERY)
+            .bind(&index_uid)
+            .bind(request.delete_opstamp as i64)
+            .bind(SplitState::Published.as_str())
+            .bind(request.num_splits as i64)
+            .fetch_all(&self.connection_pool)
+            .await?;
 
         let stale_splits: Vec<Split> = stale_pg_splits
             .into_iter()
@@ -1940,6 +1927,40 @@ async fn open_or_fetch_shard<'e>(
 
 impl MetastoreServiceExt for PostgresqlMetastore {}
 
+fn build_list_splits_sql_query(list_splits_query: ListSplitsQuery) -> SelectStatement {
+    let mut sql_query_builder = Query::select();
+    sql_query_builder
+        .columns(PgSplit::COLUMNS)
+        .from(Splits::Table);
+    append_query_filters_and_order_by(&mut sql_query_builder, list_splits_query);
+    sql_query_builder
+}
+
+/// Selects the columns of [`PgSplit::COLUMNS`].
+const LIST_STALE_SPLITS_QUERY: &str = r#"
+    SELECT
+        index_uid,
+        split_id,
+        split_state,
+        split_metadata_json,
+        time_range_start,
+        time_range_end,
+        tags,
+        publish_timestamp,
+        create_timestamp,
+        update_timestamp,
+        maturity_timestamp,
+        delete_opstamp
+    FROM splits
+    WHERE
+        index_uid = $1
+        AND delete_opstamp < $2
+        AND split_state = $3
+        AND (maturity_timestamp = to_timestamp(0) OR (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') >= maturity_timestamp)
+    ORDER BY delete_opstamp ASC, publish_timestamp ASC
+    LIMIT $4
+"#;
+
 /// Builds the SQL query that returns indexes matching at least one pattern in
 /// `index_id_patterns`, and none of the patterns starting with '-'
 ///
@@ -2042,7 +2063,7 @@ mod tests {
     use quickwit_proto::ingest::Shard;
     use quickwit_proto::metastore::MetastoreService;
     use quickwit_proto::types::{IndexUid, SourceId, SplitId};
-    use sea_query::{Asterisk, PostgresQueryBuilder, Query};
+    use sea_query::{Asterisk, Iden, PostgresQueryBuilder, Query};
     use time::OffsetDateTime;
 
     use super::*;
@@ -2130,6 +2151,38 @@ mod tests {
         let metastore = PostgresqlMetastore::default_for_test().await;
         metastore.check_connectivity().await.unwrap();
         assert_eq!(metastore.endpoints()[0].protocol(), Protocol::PostgreSQL);
+    }
+
+    #[test]
+    fn test_build_list_splits_sql_query() {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let list_splits_query = ListSplitsQuery::for_index(index_uid.clone());
+        let sql = build_list_splits_sql_query(list_splits_query).to_string(PostgresQueryBuilder);
+        assert_eq!(
+            sql,
+            format!(
+                r#"SELECT "index_uid", "split_id", "split_state", "split_metadata_json", "time_range_start", "time_range_end", "tags", "publish_timestamp", "create_timestamp", "update_timestamp", "maturity_timestamp", "delete_opstamp" FROM "splits" WHERE "index_uid" IN ('{index_uid}')"#
+            )
+        );
+    }
+
+    #[test]
+    fn test_list_stale_splits_query_selects_pg_split_columns() {
+        let (select_clause, _) = LIST_STALE_SPLITS_QUERY
+            .split_once("FROM")
+            .expect("query should have a `FROM` clause");
+        let columns: Vec<&str> = select_clause
+            .trim()
+            .strip_prefix("SELECT")
+            .expect("query should start with `SELECT`")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        let expected_columns: Vec<&str> = PgSplit::COLUMNS
+            .iter()
+            .map(|column| column.unquoted())
+            .collect();
+        assert_eq!(columns, expected_columns);
     }
 
     #[test]
