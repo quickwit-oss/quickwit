@@ -31,20 +31,26 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 /// Looks up or creates a `Gauge` in the global `GAUGES` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the
+/// process; the recorder handle is registered lazily on first write
+/// (or eagerly when a [`GaugeGuard`] is created).
 ///
 /// # Recorder-binding invariant
 ///
 /// The `metrics::Gauge` handle returned by `register_gauge` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent mutations.
+/// lazily initialized on the **first mutation** (`set`, `inc_by`,
+/// `dec_by`) — or eagerly in [`GaugeGuard::new`] — and permanently
+/// bound to whichever [`metrics::Recorder`] is active at that time.
+/// Constructing a [`Gauge`] inside `with_local_recorder` and mutating
+/// it after leaving that scope binds it to the outer recorder (unless
+/// a [`GaugeGuard`] was created inside the scope); mutating before the
+/// production recorder is installed binds it to the noop default and
+/// silently discards subsequent mutations.
 ///
-/// **Callers must ensure that the global recorder is installed before
-/// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Gauge>` is forced.
+/// **Callers must ensure that the intended recorder is active before
+/// any gauge is first mutated (or guarded).** In Quickwit this is
+/// guaranteed by `init_telemetry()` running before any service records
+/// metrics.
 ///
 /// Prefer the `gauge!` macro over calling this directly.
 #[doc(hidden)]
@@ -100,7 +106,8 @@ impl GaugeInner {
     }
 }
 
-/// A registered gauge metric backed by [`metrics::Gauge`].
+/// A gauge metric backed by [`metrics::Gauge`], lazily registered with
+/// the active recorder on first mutation (or on [`GaugeGuard::new`]).
 ///
 /// Created via the `gauge!` macro, either as a base declaration with
 /// static labels or as a child that extends a parent's labels at runtime.
@@ -279,6 +286,11 @@ pub struct GaugeGuard {
 
 impl GaugeGuard {
     /// Creates a guard that adds `delta` to `gauge` and tracks it until drop.
+    ///
+    /// Unlike direct [`Gauge`] mutations, this eagerly registers `gauge`
+    /// with the currently active recorder (even when `delta == 0.0`) so
+    /// that guards created inside `with_local_recorder` still report to
+    /// that recorder if mutated or dropped after the scope exits.
     pub fn new(gauge: &Gauge, delta: f64) -> Self {
         // Bind to the currently active recorder when the guard starts so that
         // gauges created inside `with_local_recorder` still report to it if
@@ -476,7 +488,8 @@ macro_rules! gauge {
 
 /// A lazily-initialized [`Gauge`].
 ///
-/// The gauge is registered with the recorder on first access.
+/// The handle is initialized on first access and registered with the
+/// active recorder on first mutation (or when a [`GaugeGuard`] is created).
 /// See [`lazy_gauge!`][macro@crate::lazy_gauge] for the recommended way to construct this type.
 pub type LazyGauge = LazyLock<Gauge>;
 

@@ -45,20 +45,26 @@ static HISTOGRAMS: LazyLock<DashMap<u64, Arc<HistogramInner>>> = LazyLock::new(D
 /// Looks up or creates a `Histogram` in the global `HISTOGRAMS` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the
+/// process; the recorder handle is registered lazily on first
+/// observation (or eagerly when a [`HistogramTimer`] is started).
 ///
 /// # Recorder-binding invariant
 ///
 /// The `metrics::Histogram` handle returned by `register_histogram` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent recordings.
+/// lazily initialized on the **first observation** (`observe`) — or
+/// eagerly in [`HistogramTimer::new`] — and permanently bound to
+/// whichever [`metrics::Recorder`] is active at that time. Constructing
+/// a [`Histogram`] inside `with_local_recorder` and observing after
+/// leaving that scope binds it to the outer recorder (unless a
+/// [`HistogramTimer`] was started inside the scope); observing before
+/// the production recorder is installed binds it to the noop default
+/// and silently discards subsequent recordings.
 ///
-/// **Callers must ensure that the global recorder is installed before
-/// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Histogram>` is forced.
+/// **Callers must ensure that the intended recorder is active before
+/// any histogram is first observed (or timed).** In Quickwit this is
+/// guaranteed by `init_telemetry()` running before any service records
+/// metrics.
 ///
 /// Prefer the `histogram!` macro over calling this directly.
 #[doc(hidden)]
@@ -110,7 +116,9 @@ impl HistogramInner {
     }
 }
 
-/// A registered histogram metric backed by [`metrics::Histogram`].
+/// A histogram metric backed by [`metrics::Histogram`], lazily
+/// registered with the active recorder on first observation (or on
+/// [`HistogramTimer::new`]).
 ///
 /// Created via the `histogram!` macro, either as a base declaration with
 /// static labels or as a child that extends a parent's labels at runtime.
@@ -214,6 +222,11 @@ pub struct HistogramTimer {
 
 impl HistogramTimer {
     /// Starts a timer that records the elapsed time in seconds when dropped.
+    ///
+    /// Unlike direct [`Histogram::observe`] calls, this eagerly registers
+    /// `histogram` with the currently active recorder when the timer
+    /// starts so that timers created inside `with_local_recorder` still
+    /// report to that recorder if dropped after the scope exits.
     pub fn new(histogram: &Histogram) -> Self {
         // Bind to the currently active recorder when the timer starts so that
         // histograms created inside `with_local_recorder` still report to that
@@ -406,7 +419,8 @@ macro_rules! histogram {
 
 /// A lazily-initialized [`Histogram`].
 ///
-/// The histogram is registered with the recorder on first access.
+/// The handle is initialized on first access and registered with the
+/// active recorder on first observation (or when a [`HistogramTimer`] is started).
 /// See [`lazy_histogram!`][macro@crate::lazy_histogram] for the recommended way to construct this
 /// type.
 pub type LazyHistogram = LazyLock<Histogram>;

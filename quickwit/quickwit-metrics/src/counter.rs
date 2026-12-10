@@ -30,20 +30,23 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 /// Looks up or creates a `Counter` in the global `COUNTERS` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the
+/// process; the recorder handle is registered lazily on first write.
 ///
 /// # Recorder-binding invariant
 ///
 /// The `metrics::Counter` handle returned by `register_counter` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent increments.
+/// lazily initialized on the **first mutation** (`increment` or
+/// `absolute`) and permanently bound to whichever [`metrics::Recorder`]
+/// is active at that time. Constructing a [`Counter`] inside
+/// `with_local_recorder` and mutating it after leaving that scope binds
+/// it to the outer recorder; mutating before the production recorder is
+/// installed binds it to the noop default and silently discards
+/// subsequent increments.
 ///
-/// **Callers must ensure that the global recorder is installed before
-/// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Counter>` is forced.
+/// **Callers must ensure that the intended recorder is active before
+/// any counter is first mutated.** In Quickwit this is guaranteed by
+/// `init_telemetry()` running before any service records metrics.
 ///
 /// Prefer the `counter!` macro over calling this directly.
 #[doc(hidden)]
@@ -99,7 +102,8 @@ impl CounterInner {
     }
 }
 
-/// A registered counter metric backed by [`metrics::Counter`].
+/// A counter metric backed by [`metrics::Counter`], lazily registered
+/// with the active recorder on first mutation.
 ///
 /// Created via the `counter!` macro, either as a base declaration with
 /// static labels or as a child that extends a parent's labels at runtime.
@@ -393,7 +397,8 @@ macro_rules! counter {
 
 /// A lazily-initialized [`Counter`].
 ///
-/// The counter is registered with the recorder on first access.
+/// The handle is initialized on first access and registered with the
+/// active recorder on first mutation.
 /// See [`lazy_counter!`][macro@crate::lazy_counter] for the recommended way to construct this type.
 pub type LazyCounter = LazyLock<Counter>;
 
