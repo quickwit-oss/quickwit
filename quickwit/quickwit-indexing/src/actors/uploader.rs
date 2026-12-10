@@ -365,71 +365,77 @@ impl Handler<PackagedSplitBatch> for Uploader {
                 fail_point!("uploader:intask:before");
                 let _permit_guard = permit_guard;
                 let upload_kill_switch = kill_switch.clone();
-                let upload_fut = async move {
-                    let mut split_metadata_list = Vec::with_capacity(batch.splits.len());
-                    let mut split_payloads = Vec::with_capacity(batch.splits.len());
-                    let mut report_splits: Vec<ReportSplit> =
-                        Vec::with_capacity(batch.splits.len());
+                let mut split_metadata_list = Vec::with_capacity(batch.splits.len());
+                let mut split_payloads = Vec::with_capacity(batch.splits.len());
+                let mut report_splits: Vec<ReportSplit> = Vec::with_capacity(batch.splits.len());
 
-                    for packaged_split in batch.splits.iter() {
-                        if batch.publish_lock.is_dead() {
-                            // TODO: Remove the junk right away?
-                            info!("splits' publish lock is dead");
+                for packaged_split in batch.splits.iter() {
+                    if batch.publish_lock.is_dead() {
+                        // TODO: Remove the junk right away?
+                        info!("splits' publish lock is dead");
 
-                            if let Err(error) = split_update_sender.discard() {
-                                error!(?error, "failed to discard split");
-                            }
-                            return;
+                        if let Err(error) = split_update_sender.discard() {
+                            error!(?error, "failed to discard split");
                         }
-
-                        let (split_metadata, split_payload) = match prepare_split_for_upload(
-                            packaged_split,
-                            &merge_policy,
-                            retention_policy.as_ref(),
-                        ) {
-                            Ok(prepared_split) => prepared_split,
-                            Err(error) => {
-                                error!(
-                                    ?error,
-                                    split_id = packaged_split.split_id(),
-                                    "failed to prepare split for upload"
-                                );
-                                return;
-                            }
-                        };
-
-                        report_splits.push(ReportSplit {
-                            storage_uri: split_store.remote_uri().to_string(),
-                            split_id: packaged_split.split_id().to_string(),
-                        });
-
-                        split_metadata_list.push(split_metadata);
-                        split_payloads.push(split_payload);
+                        return;
                     }
 
-                    let stage_splits_request = match StageSplitsRequest::try_from_splits_metadata(
-                        index_uid.clone(),
-                        split_metadata_list.clone(),
+                    let (split_metadata, split_payload) = match prepare_split_for_upload(
+                        packaged_split,
+                        &merge_policy,
+                        retention_policy.as_ref(),
                     ) {
-                        Ok(stage_splits_request) => stage_splits_request,
+                        Ok(prepared_split) => prepared_split,
                         Err(error) => {
-                            error!(?error, "failed to create stage splits request");
+                            error!(
+                                ?error,
+                                split_id = packaged_split.split_id(),
+                                "failed to prepare split for upload"
+                            );
                             return;
                         }
                     };
-                    if let Err(error) = metastore.stage_splits(stage_splits_request).await {
-                        error!(?error, "failed to stage splits");
+
+                    report_splits.push(ReportSplit {
+                        storage_uri: split_store.remote_uri().to_string(),
+                        split_id: packaged_split.split_id().to_string(),
+                    });
+
+                    split_metadata_list.push(split_metadata);
+                    split_payloads.push(split_payload);
+                }
+
+                let stage_splits_request = match StageSplitsRequest::try_from_splits_metadata(
+                    index_uid.clone(),
+                    split_metadata_list.clone(),
+                ) {
+                    Ok(stage_splits_request) => stage_splits_request,
+                    Err(error) => {
+                        error!(?error, "failed to create stage splits request");
                         return;
-                    };
+                    }
+                };
+                // Keep `stage_splits` outside `tokio::select!` so killing the uploader does not
+                // drop an in-process file-backed metastore mutation mid-write.
+                if let Err(error) = metastore.stage_splits(stage_splits_request).await {
+                    error!(?error, "failed to stage splits");
+                    return;
+                };
 
-                    counters
-                        .num_staged_splits
-                        .fetch_add(split_metadata_list.len() as u64, Ordering::Relaxed);
+                counters
+                    .num_staged_splits
+                    .fetch_add(split_metadata_list.len() as u64, Ordering::Relaxed);
 
-                    let mut packaged_splits_and_metadata = Vec::with_capacity(batch.splits.len());
+                if kill_switch.is_dead() {
+                    warn!(split_ids=?split_ids, "kill switch was activated, cancelling upload");
+                    return;
+                }
 
-                    event_broker.publish(ReportSplitsRequest { report_splits });
+                let mut packaged_splits_and_metadata = Vec::with_capacity(batch.splits.len());
 
+                event_broker.publish(ReportSplitsRequest { report_splits });
+
+                let upload_fut = async move {
                     for ((packaged_split, metadata), split_payload) in batch
                         .splits
                         .into_iter()
@@ -1668,6 +1674,83 @@ mod tests {
             .expect("uploader waiting on semaphore should exit immediately when killed");
         assert!(matches!(exit_status, ActorExitStatus::Killed));
         std::mem::drop(held_permit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_kill_switch_does_not_cancel_in_flight_stage_splits() -> anyhow::Result<()> {
+        use std::sync::atomic::AtomicBool;
+
+        let universe = Universe::new();
+        let (publisher_mailbox, _publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let stage_completed = Arc::new(AtomicBool::new(false));
+        let stage_done = Arc::new(tokio::sync::Notify::new());
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let hanging_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///stage-guard"),
+            put_started: Arc::clone(&put_started),
+            put_cancelled,
+            put_delay: None,
+        });
+
+        let stage_completed_clone = Arc::clone(&stage_completed);
+        let stage_done_clone = Arc::clone(&stage_done);
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_stage_splits()
+            .times(1)
+            .returning(move |_| {
+                stage_completed_clone.store(true, Ordering::SeqCst);
+                stage_done_clone.notify_one();
+                Ok(EmptyResponse {})
+            });
+
+        let metastore_client = MetastoreServiceClient::tower()
+            .stack_stage_splits_layer(quickwit_common::tower::DelayLayer::new(
+                Duration::from_millis(80),
+            ))
+            .build_from_mock(mock_metastore);
+
+        let uploader = Uploader::new(
+            UploaderType::IndexUploader,
+            metastore_client,
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        );
+        let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
+        uploader_mailbox
+            .send_message(make_test_split_batch(&["staged-split"]))
+            .await?;
+
+        // Give the spawned task time to enter `stage_splits` (which delays 80ms before completing).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stage_completed.load(Ordering::SeqCst));
+
+        // Killing the universe while `stage_splits` is in flight must let it finish.
+        universe.kill();
+        tokio::time::timeout(Duration::from_secs(2), stage_done.notified())
+            .await
+            .expect("in-flight stage_splits should finish instead of being cancelled mid-write");
+        assert!(stage_completed.load(Ordering::SeqCst));
+
+        // Give the task a moment to observe the dead kill switch and verify no split upload starts.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let upload_started =
+            tokio::time::timeout(Duration::from_millis(20), put_started.notified())
+                .await
+                .is_ok();
+        assert!(
+            !upload_started,
+            "upload_split should not run when kill_switch fired during stage_splits"
+        );
+
+        let (exit_status, _) = uploader_handle.kill().await;
+        assert!(matches!(exit_status, ActorExitStatus::Killed));
         Ok(())
     }
 }

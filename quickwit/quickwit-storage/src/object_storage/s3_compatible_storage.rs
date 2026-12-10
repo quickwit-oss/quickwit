@@ -398,6 +398,7 @@ impl Drop for MultipartUploadAbortGuard {
         let retry_params = self.retry_params;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let _permit = REQUEST_SEMAPHORE.acquire().await;
                 if let Err(abort_error) = abort_multipart_upload_request(
                     &s3_client,
                     &bucket,
