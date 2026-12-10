@@ -346,7 +346,7 @@ opendal = { version = "0.59", default-features = false, features = [
   "layers-timeout",
 ] }
 reqsign-core = { version = "3.3", default-features = false }
-reqsign-google = { version = "3.2", default-features = false }
+reqsign-google = { version = "4.0", default-features = false }
 
 quickwit-actors = { path = "quickwit-actors" }
 quickwit-aws = { path = "quickwit-aws" }
