@@ -69,6 +69,8 @@ pub(crate) struct FileBackedIndex {
     /// if the metastore wrote some value since the last
     /// polling loop.
     recently_modified: bool,
+    /// Incremented every time the index is replaced. Used to detect concurrent changes.
+    pub revision: u64,
     /// Has been discarded. This field exists to make
     /// it possible to discard this entry if there is an error
     /// while mutating the Index.
@@ -149,6 +151,7 @@ impl From<IndexMetadata> for FileBackedIndex {
             delete_tasks: Default::default(),
             stamper: Default::default(),
             recently_modified: false,
+            revision: 0,
             discarded: false,
         }
     }
@@ -184,6 +187,7 @@ impl FileBackedIndex {
             delete_tasks,
             stamper: Stamper::new(last_opstamp),
             recently_modified: false,
+            revision: 0,
             discarded: false,
         }
     }
@@ -196,6 +200,12 @@ impl FileBackedIndex {
     /// Marks the file as `recently_modified`.
     pub fn set_recently_modified(&mut self) {
         self.recently_modified = true;
+    }
+
+    /// Replaces the index with `new_index` and increments the revision.
+    pub fn replace(&mut self, mut new_index: FileBackedIndex) {
+        new_index.revision = self.revision + 1;
+        *self = new_index;
     }
 
     /// Index ID accessor.

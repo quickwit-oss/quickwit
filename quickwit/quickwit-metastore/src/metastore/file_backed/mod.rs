@@ -228,7 +228,7 @@ impl FileBackedMetastore {
         let put_result = put_index(&*self.storage, &index).await;
         match put_result {
             Ok(()) => {
-                *locked_index = index;
+                locked_index.replace(index);
                 Ok(value)
             }
             Err(error) => {
@@ -615,6 +615,8 @@ impl MetastoreService for FileBackedMetastore {
             }
             return Err(error);
         }
+        // Evict the index before deleting it so that in-flight polls are discarded.
+        drop(index_state_opt);
 
         let delete_result = delete_index(&*self.storage, index_id).await;
 
