@@ -1940,4 +1940,164 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn test_router_ingest_fails_over_from_zero_capacity_wal_full_ingester() {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let ingester_pool = IngesterPool::default();
+
+        let index_uid_cp = index_uid.clone();
+        let mut mock_control_plane = MockControlPlaneService::new();
+        mock_control_plane
+            .expect_get_or_create_open_shards()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.unavailable_ingesters, ["test-ingester-0"]);
+                assert_eq!(request.subrequests.len(), 1);
+                Ok(GetOrCreateOpenShardsResponse {
+                    successes: vec![GetOrCreateOpenShardsSuccess {
+                        subrequest_id: 0,
+                        index_uid: Some(index_uid_cp.clone()),
+                        source_id: "test-source".to_string(),
+                        open_shards: vec![Shard {
+                            index_uid: Some(index_uid_cp.clone()),
+                            source_id: "test-source".to_string(),
+                            shard_id: Some(ShardId::from(2)),
+                            ingester_id: "test-ingester-1".to_string(),
+                            shard_state: ShardState::Open as i32,
+                            ..Default::default()
+                        }],
+                    }],
+                    failures: Vec::new(),
+                })
+            });
+
+        let index_uid_ingester_0 = index_uid.clone();
+        let mut mock_ingester_0 = MockIngesterService::new();
+        mock_ingester_0
+            .expect_persist()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.ingester_id, "test-ingester-0");
+                Ok(PersistResponse {
+                    ingester_id: request.ingester_id,
+                    successes: Vec::new(),
+                    failures: vec![PersistFailure {
+                        subrequest_id: 0,
+                        index_uid: Some(index_uid_ingester_0.clone()),
+                        source_id: "test-source".to_string(),
+                        reason: PersistFailureReason::WalFull as i32,
+                    }],
+                    routing_update: Some(RoutingUpdate {
+                        capacity_score: 0,
+                        source_shard_updates: vec![SourceShardUpdate {
+                            index_uid: Some(index_uid_ingester_0.clone()),
+                            source_id: "test-source".to_string(),
+                            open_shard_count: 1,
+                        }],
+                        ..Default::default()
+                    }),
+                })
+            });
+
+        let index_uid_ingester_1 = index_uid.clone();
+        let mut mock_ingester_1 = MockIngesterService::new();
+        mock_ingester_1
+            .expect_persist()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.ingester_id, "test-ingester-1");
+                Ok(PersistResponse {
+                    ingester_id: request.ingester_id,
+                    successes: vec![PersistSuccess {
+                        subrequest_id: 0,
+                        index_uid: Some(index_uid_ingester_1.clone()),
+                        source_id: "test-source".to_string(),
+                        shard_id: Some(ShardId::from(2)),
+                        replication_position_inclusive: Some(Position::offset(0u64)),
+                        num_persisted_docs: 1,
+                        parse_failures: Vec::new(),
+                    }],
+                    failures: Vec::new(),
+                    routing_update: Some(RoutingUpdate {
+                        capacity_score: 8,
+                        source_shard_updates: vec![SourceShardUpdate {
+                            index_uid: Some(index_uid_ingester_1.clone()),
+                            source_id: "test-source".to_string(),
+                            open_shard_count: 1,
+                        }],
+                        ..Default::default()
+                    }),
+                })
+            });
+
+        ingester_pool.insert(
+            NodeId::from_str("test-ingester-0"),
+            IngesterPoolEntry {
+                client: IngesterServiceClient::from_mock(mock_ingester_0),
+                status: IngesterStatus::Ready,
+                availability_zone: None,
+                generation_id: GenerationId::from(1u64),
+            },
+        );
+        ingester_pool.insert(
+            NodeId::from_str("test-ingester-1"),
+            IngesterPoolEntry {
+                client: IngesterServiceClient::from_mock(mock_ingester_1),
+                status: IngesterStatus::Ready,
+                availability_zone: None,
+                generation_id: GenerationId::from(1u64),
+            },
+        );
+
+        let router = IngestRouter::new(
+            NodeId::from_str("test-router"),
+            ControlPlaneServiceClient::from_mock(mock_control_plane),
+            ingester_pool.clone(),
+            EventBroker::default(),
+            None,
+        );
+
+        {
+            let mut state_guard = router.state.lock().await;
+            state_guard.routing_table.merge_from_shards(
+                &ingester_pool,
+                index_uid.clone(),
+                "test-source".to_string(),
+                vec![Shard {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: "test-source".to_string(),
+                    shard_id: Some(ShardId::from(1)),
+                    ingester_id: "test-ingester-0".to_string(),
+                    shard_state: ShardState::Open as i32,
+                    ..Default::default()
+                }],
+            );
+            state_guard.routing_table.apply_capacity_update(
+                NodeId::from_str("test-ingester-0"),
+                GenerationId::from(1u64),
+                index_uid,
+                "test-source".to_string(),
+                0,
+                1,
+            );
+        }
+
+        let response = router
+            .ingest(IngestRequestV2 {
+                subrequests: vec![IngestSubrequest {
+                    subrequest_id: 0,
+                    index_id: "test-index".to_string(),
+                    source_id: "test-source".to_string(),
+                    doc_batch: Some(DocBatchV2::for_test(["test-doc-foo"])),
+                }],
+                commit_type: CommitTypeV2::Auto as i32,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(response.successes.len(), 1);
+        assert_eq!(response.failures.len(), 0);
+        assert_eq!(response.successes[0].shard_id, Some(ShardId::from(2)));
+    }
 }
