@@ -177,9 +177,6 @@ impl<'a> QueryAstVisitor<'a> for ShapeCostVisitor {
 
     fn visit_wildcard(&mut self, wildcard_query: &'a WildcardQuery) -> Result<(), Self::Err> {
         if wildcard_query.is_leading_wildcard() {
-            // Coalescing reads for a leading wildcard can download the entire postings file.
-            // Reserve more memory to limit concurrent warmups, once per query.
-            self.warmup_memory_factor = 10;
             self.add_leaf(Q_WC_LEADING);
         } else {
             self.add_leaf(Q_WC_TRAILING);
@@ -275,15 +272,15 @@ mod tests {
     fn test_wildcard_factors() {
         for (value, expected, memory_factor) in [
             ("error*", 2.0, 1),
-            ("*error", 125.0, 10),
-            ("*error*", 125.0, 10),
-            ("*", 125.0, 10),
+            ("*error", 125.0, 1),
+            ("*error*", 125.0, 1),
+            ("*", 125.0, 1),
             (r"\*error", 2.0, 1),
             ("?error*", 2.0, 1),
             ("??error*", 2.0, 1),
-            ("???error*", 125.0, 10),
-            ("?*error*", 125.0, 10),
-            ("??*error*", 125.0, 10),
+            ("???error*", 125.0, 1),
+            ("?*error*", 125.0, 1),
+            ("??*error*", 125.0, 1),
         ] {
             let query = WildcardQuery {
                 field: "message".to_string(),
@@ -343,7 +340,7 @@ mod tests {
             };
             assert_eq!(
                 compute_query_cost(&request).unwrap().warmup_memory_factor,
-                10
+                1
             );
         }
         for query in [QueryAst::MatchAll, QueryAst::MatchNone, term()] {

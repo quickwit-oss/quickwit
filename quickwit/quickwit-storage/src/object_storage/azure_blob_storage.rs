@@ -47,7 +47,7 @@ use tokio_util::io::StreamReader;
 use tracing::{instrument, warn};
 use ulid::Ulid;
 
-use crate::debouncer::DebouncedStorage;
+use crate::debounced_storage::DebouncedStorage;
 use crate::metrics::object_storage_get_slice_in_flight_guards;
 use crate::object_storage::azure_credentials::{
     AzureCredential, build_container_client, resolve_credential,
