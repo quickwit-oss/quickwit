@@ -23,7 +23,7 @@ use quickwit_proto::metastore::{
     CreateIndexRequest, ListSplitsRequest, ListStaleSplitsRequest, MarkSplitsForDeletionRequest,
     PublishSplitsRequest, StageSplitsRequest,
 };
-use quickwit_proto::types::{DocMappingUid, IndexUid, NodeId, SplitId};
+use quickwit_proto::types::{IndexUid, NodeId, SplitId};
 use time::OffsetDateTime;
 use tokio::time::sleep;
 use tracing::info;
@@ -175,84 +175,6 @@ pub async fn test_metastore_list_all_splits<
         .unwrap();
     let split_ids = collect_split_ids(&splits);
     assert_eq!(split_ids, &[&split_id_2, &split_id_4]);
-
-    cleanup_index(&mut metastore, index_uid.clone()).await;
-}
-
-pub async fn test_metastore_list_splits_excluded_doc_mapping_uids<
-    MetastoreToTest: MetastoreServiceExt + DefaultForTest,
->() {
-    let mut metastore = MetastoreToTest::default_for_test().await;
-
-    let index_id = append_random_suffix("test-excluded-doc-mapping-uids");
-    let index_uri = format!("ram:///indexes/{index_id}");
-    let index_config = IndexConfig::for_test(&index_id, &index_uri);
-
-    let create_index_request = CreateIndexRequest::try_from_index_config(&index_config).unwrap();
-    let index_uid: IndexUid = metastore
-        .create_index(create_index_request)
-        .await
-        .unwrap()
-        .index_uid()
-        .clone();
-
-    let doc_mapping_uid_1 = DocMappingUid::for_test(1);
-    let doc_mapping_uid_2 = DocMappingUid::for_test(2);
-
-    let split_id_0 = format!("{index_id}--split-0");
-    let split_metadata_0 = SplitMetadata {
-        split_id: split_id_0.clone().into(),
-        index_uid: index_uid.clone(),
-        doc_mapping_uid: DocMappingUid::default(),
-        ..Default::default()
-    };
-    let split_id_1 = format!("{index_id}--split-1");
-    let split_metadata_1 = SplitMetadata {
-        split_id: split_id_1.clone().into(),
-        index_uid: index_uid.clone(),
-        doc_mapping_uid: doc_mapping_uid_1,
-        ..Default::default()
-    };
-    let split_id_2 = format!("{index_id}--split-2");
-    let split_metadata_2 = SplitMetadata {
-        split_id: split_id_2.clone().into(),
-        index_uid: index_uid.clone(),
-        doc_mapping_uid: doc_mapping_uid_2,
-        ..Default::default()
-    };
-    let stage_splits_request = StageSplitsRequest::try_from_splits_metadata(
-        index_uid.clone(),
-        vec![split_metadata_0, split_metadata_1, split_metadata_2],
-    )
-    .unwrap();
-    metastore.stage_splits(stage_splits_request).await.unwrap();
-
-    let query = ListSplitsQuery::for_index(index_uid.clone())
-        .with_excluded_doc_mapping_uids([doc_mapping_uid_1].into_iter().collect());
-    let splits = metastore
-        .list_splits(ListSplitsRequest::try_from_list_splits_query(&query).unwrap())
-        .await
-        .unwrap()
-        .collect_splits()
-        .await
-        .unwrap();
-    let split_ids = collect_split_ids(&splits);
-    assert_eq!(split_ids, &[&split_id_0, &split_id_2]);
-
-    let query = ListSplitsQuery::for_index(index_uid.clone()).with_excluded_doc_mapping_uids(
-        [DocMappingUid::default(), doc_mapping_uid_2]
-            .into_iter()
-            .collect(),
-    );
-    let splits = metastore
-        .list_splits(ListSplitsRequest::try_from_list_splits_query(&query).unwrap())
-        .await
-        .unwrap()
-        .collect_splits()
-        .await
-        .unwrap();
-    let split_ids = collect_split_ids(&splits);
-    assert_eq!(split_ids, &[&split_id_1]);
 
     cleanup_index(&mut metastore, index_uid.clone()).await;
 }

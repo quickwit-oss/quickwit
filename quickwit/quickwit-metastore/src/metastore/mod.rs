@@ -41,7 +41,7 @@ use quickwit_proto::metastore::{
     MetastoreResult, MetastoreService, MetastoreServiceClient, MetastoreServiceStream,
     PublishSplitsRequest, StageSplitsRequest, UpdateIndexRequest, UpdateSourceRequest, serde_utils,
 };
-use quickwit_proto::types::{DocMappingUid, IndexUid, NodeId, SplitId};
+use quickwit_proto::types::{IndexUid, NodeId, SplitId};
 use time::OffsetDateTime;
 
 use crate::checkpoint::IndexCheckpointDelta;
@@ -685,10 +685,10 @@ pub struct ListSplitsQuery {
     /// order.
     pub sort_by: SortBy,
 
-    /// Returns only splits whose (index_uid, split_id) are lexicographically after this split
+    /// Only return splits whose (index_uid, split_id) are lexicographically after this split
     pub after_split: Option<(IndexUid, SplitId)>,
 
-    /// Includes only splits whose `split_id` appears in this set. An empty set means no inclusion
+    /// Include only splits whose `split_id` appears in this set. An empty set means no inclusion
     /// filter.
     ///
     /// `#[serde(default)]` keeps this field optional on the wire: the query crosses nodes as JSON,
@@ -697,7 +697,7 @@ pub struct ListSplitsQuery {
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub included_split_ids: HashSet<SplitId>,
 
-    /// Excludes any split whose `split_id` appears in this set. Empty means no
+    /// Exclude any split whose `split_id` appears in this set. Empty means no
     /// exclusion.
     ///
     /// `#[serde(default)]` keeps this field optional on the wire: the query crosses nodes as JSON,
@@ -705,13 +705,6 @@ pub struct ListSplitsQuery {
     /// metastore must still deserialize the query (an absent set means "no exclusion").
     #[serde(default)]
     pub excluded_split_ids: HashSet<SplitId>,
-
-    /// Excludes any split whose `doc_mapping_uid` appears in this set. Empty means no exclusion.
-    ///
-    /// Skipped when empty so that the query remains readable by metastores that predate this
-    /// field during a rolling upgrade.
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    pub excluded_doc_mapping_uids: HashSet<DocMappingUid>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -719,14 +712,14 @@ pub struct ListSplitsQuery {
 pub enum SortBy {
     /// No ordering — the metastore may return splits in any order.
     None,
-    /// Orders by `(delete_opstamp ASC, publish_timestamp ASC)`. Used by the
+    /// Order by `(delete_opstamp ASC, publish_timestamp ASC)`. Used by the
     /// delete pipeline to process the splits with the most pending delete
     /// work first.
     Staleness,
-    /// Orders by `(index_uid ASC, split_id ASC)`, matching the splits-table
+    /// Order by `(index_uid ASC, split_id ASC)`, matching the splits-table
     /// primary key. Used for stable pagination across all indexes.
     IndexUid,
-    /// Orders by `(maturity_timestamp ASC, split_id ASC)`. Used by the
+    /// Order by `(maturity_timestamp ASC, split_id ASC)`. Used by the
     /// compaction planner so that under a backlog the splits closest to
     /// becoming mature are processed first.
     MaturityTimestamp,
@@ -790,7 +783,6 @@ impl ListSplitsQuery {
             after_split: None,
             included_split_ids: HashSet::new(),
             excluded_split_ids: HashSet::new(),
-            excluded_doc_mapping_uids: HashSet::new(),
         }
     }
 
@@ -817,7 +809,6 @@ impl ListSplitsQuery {
             after_split: None,
             included_split_ids: HashSet::new(),
             excluded_split_ids: HashSet::new(),
-            excluded_doc_mapping_uids: HashSet::new(),
         })
     }
 
@@ -840,7 +831,6 @@ impl ListSplitsQuery {
             after_split: None,
             included_split_ids: HashSet::new(),
             excluded_split_ids: HashSet::new(),
-            excluded_doc_mapping_uids: HashSet::new(),
         }
     }
 
@@ -1030,7 +1020,7 @@ impl ListSplitsQuery {
         self
     }
 
-    /// Returns only splits whose (index_uid, split_id) are lexicographically after this split.
+    /// Only return splits whose (index_uid, split_id) are lexicographically after this split.
     /// This is only useful if results are sorted by index_uid and split_id.
     pub fn after_split(mut self, split_meta: &SplitMetadata) -> Self {
         self.after_split = Some((split_meta.index_uid.clone(), split_meta.split_id.clone()));
@@ -1047,15 +1037,6 @@ impl ListSplitsQuery {
     /// Includes only splits whose `split_id` is in the provided set.
     pub fn with_included_split_ids(mut self, included_split_ids: HashSet<SplitId>) -> Self {
         self.included_split_ids = included_split_ids;
-        self
-    }
-
-    /// Excludes splits whose `doc_mapping_uid` is in the provided set.
-    pub fn with_excluded_doc_mapping_uids(
-        mut self,
-        excluded_doc_mapping_uids: HashSet<DocMappingUid>,
-    ) -> Self {
-        self.excluded_doc_mapping_uids = excluded_doc_mapping_uids;
         self
     }
 }
@@ -1347,31 +1328,5 @@ mod tests {
         let query_value: serde_json::Value =
             serde_json::from_str(&serde_utils::to_json_str(&query).unwrap()).unwrap();
         assert!(query_value.get("included_split_ids").is_none());
-    }
-
-    #[test]
-    fn test_list_splits_query_excluded_doc_mapping_uids_backward_compatible_serde() {
-        let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let query = ListSplitsQuery::for_index(index_uid)
-            .with_excluded_doc_mapping_uids(HashSet::from([DocMappingUid::random()]));
-
-        let mut query_value: serde_json::Value =
-            serde_json::from_str(&serde_utils::to_json_str(&query).unwrap()).unwrap();
-        query_value
-            .as_object_mut()
-            .unwrap()
-            .remove("excluded_doc_mapping_uids")
-            .expect("freshly serialized query should contain the field before removal");
-
-        let request = ListSplitsRequest {
-            query_json: query_value.to_string(),
-        };
-        let deserialized = request.deserialize_list_splits_query().unwrap();
-        assert!(deserialized.excluded_doc_mapping_uids.is_empty());
-
-        let query = ListSplitsQuery::for_index(IndexUid::new_with_random_ulid("test-index"));
-        let query_value: serde_json::Value =
-            serde_json::from_str(&serde_utils::to_json_str(&query).unwrap()).unwrap();
-        assert!(query_value.get("excluded_doc_mapping_uids").is_none());
     }
 }
