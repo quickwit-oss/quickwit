@@ -176,12 +176,7 @@ impl<'a> QueryAstVisitor<'a> for ShapeCostVisitor {
     }
 
     fn visit_wildcard(&mut self, wildcard_query: &'a WildcardQuery) -> Result<(), Self::Err> {
-        // Ignore up to two initial ?, more ? or * are treated as leading wildcard.
-        let mut prefix = wildcard_query.value.as_str();
-        for _ in 0..2 {
-            prefix = prefix.strip_prefix('?').unwrap_or(prefix);
-        }
-        if prefix.starts_with(['*', '?']) {
+        if wildcard_query.is_leading_wildcard() {
             // Coalescing reads for a leading wildcard can download the entire postings file.
             // Reserve more memory to limit concurrent warmups, once per query.
             self.warmup_memory_factor = 10;

@@ -911,6 +911,7 @@ mod tests {
                 predicate_cache: CacheConfig::default_with_memory_capacity(ByteSize::mb(256)),
                 max_num_concurrent_split_searches: 150,
                 max_splits_per_search: None,
+                max_leading_wildcards_and_regex_per_search: None,
                 _max_num_concurrent_split_streams: Some(serde::de::IgnoredAny),
                 split_cache: None,
                 storage_cache: None,

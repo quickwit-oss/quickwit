@@ -108,6 +108,15 @@ fn sub_query_parts_to_regex(
 }
 
 impl WildcardQuery {
+    /// Ignore up to two initial ?, any further `?` or `*` is treated as a leading wildcard.
+    pub fn is_leading_wildcard(&self) -> bool {
+        let mut prefix = self.value.as_str();
+        for _ in 0..2 {
+            prefix = prefix.strip_prefix('?').unwrap_or(prefix);
+        }
+        prefix.starts_with(['*', '?'])
+    }
+
     pub fn to_regex(
         &self,
         schema: &TantivySchema,
@@ -408,6 +417,32 @@ mod tests {
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
             assert_eq!(regex, "(?i)mystring wh1ch.a\\.normal tokenizer would.*cut");
             assert!(path.is_none());
+        }
+    }
+
+    #[test]
+    fn test_is_leading_wildcard() {
+        for (value, expected) in [
+            ("error*", false),
+            ("*error", true),
+            ("*error*", true),
+            ("*", true),
+            (r"\*error", false),
+            ("?error*", false),
+            ("??error*", false),
+            ("???error*", true),
+            ("?*error*", true),
+            ("??*error*", true),
+            ("error", false),
+            ("", false),
+        ] {
+            let query = WildcardQuery {
+                field: "message".to_string(),
+                value: value.to_string(),
+                lenient: false,
+                case_insensitive: false,
+            };
+            assert_eq!(query.is_leading_wildcard(), expected, "{value}");
         }
     }
 }

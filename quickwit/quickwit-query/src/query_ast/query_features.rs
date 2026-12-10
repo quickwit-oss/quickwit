@@ -28,6 +28,7 @@ pub struct QueryFeatureCounts {
     pub phrase_prefix_count: u64,
     pub range_count: u64,
     pub wildcard_count: u64,
+    pub leading_wildcard_count: u64,
     pub regex_count: u64,
     pub match_all_count: u64,
     pub match_none_count: u64,
@@ -68,7 +69,12 @@ impl<'a> QueryAstVisitor<'a> for QueryFeatureCounts {
             QueryAst::PhrasePrefix(_) => self.phrase_prefix_count += 1,
             QueryAst::Range(_) => self.range_count += 1,
             QueryAst::UserInput(_) => {} // User input is syntax, not a query feature.
-            QueryAst::Wildcard(_) => self.wildcard_count += 1,
+            QueryAst::Wildcard(wildcard) => {
+                self.wildcard_count += 1;
+                if wildcard.is_leading_wildcard() {
+                    self.leading_wildcard_count += 1;
+                }
+            }
             QueryAst::Regex(_) => self.regex_count += 1,
             QueryAst::MatchAll => self.match_all_count += 1,
             QueryAst::MatchNone => self.match_none_count += 1,
@@ -88,7 +94,11 @@ mod tests {
             "type": "bool",
             "must": [{"type": "user_input", "user_text": "body:foo OR body:bar",
                       "default_operator": "AND", "lenient": false}],
-            "should": [{"type": "term_set", "terms_per_field": {"body": ["foo", "bar"]}}],
+            "should": [
+                {"type": "term_set", "terms_per_field": {"body": ["foo", "bar"]}},
+                {"type": "wildcard", "field": "body", "value": "foo*", "lenient": false, "case_insensitive": false},
+                {"type": "wildcard", "field": "body", "value": "*foo", "lenient": false, "case_insensitive": false}
+            ],
             "must_not": [{"type": "regex", "field": "body", "regex": "f.*"}],
             "filter": [{"type": "cache", "inner": {
                 "type": "boost", "boost": 2.0, "underlying": {"type": "match_all"}
@@ -102,6 +112,8 @@ mod tests {
                 bool_count: 2,
                 full_text_count: 2,
                 term_set_count: 1,
+                wildcard_count: 2,
+                leading_wildcard_count: 1,
                 regex_count: 1,
                 boost_count: 1,
                 match_all_count: 1,

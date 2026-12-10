@@ -794,6 +794,7 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
         query_features.phrase_prefix_count = features.phrase_prefix_count,
         query_features.range_count = features.range_count,
         query_features.wildcard_count = features.wildcard_count,
+        query_features.leading_wildcard_count = features.leading_wildcard_count,
         query_features.regex_count = features.regex_count,
         query_features.match_all_count = features.match_all_count,
         query_features.match_none_count = features.match_none_count,
@@ -1610,6 +1611,29 @@ pub async fn root_search(
         return Err(SearchError::InvalidArgument(format!(
             "Number of targeted splits {num_splits} exceeds the limit {max_total_split_searches}"
         )));
+    }
+
+    if let Some(max_leading_wildcards_and_regex) = searcher_context
+        .searcher_config
+        .max_leading_wildcards_and_regex_per_search
+    {
+        let leading_wildcards_and_regex_count =
+            query_features.leading_wildcard_count + query_features.regex_count;
+        if leading_wildcards_and_regex_count > max_leading_wildcards_and_regex as u64 {
+            error!(
+                leading_wildcard_count = query_features.leading_wildcard_count,
+                regex_count = query_features.regex_count,
+                max_leading_wildcards_and_regex,
+                index=?search_request.index_id_patterns,
+                query=%search_request.query_ast,
+                "max leading wildcards and regex exceeded"
+            );
+            return Err(SearchError::InvalidArgument(format!(
+                "Number of leading wildcard and regex clauses \
+                 ({leading_wildcards_and_regex_count}) exceeds the limit \
+                 {max_leading_wildcards_and_regex}"
+            )));
+        }
     }
 
     let mut search_response_result = RootSearchMetricsFuture {
@@ -6059,6 +6083,53 @@ mod tests {
 
         let mut searcher_context = SearcherContext::for_test();
         searcher_context.searcher_config.max_splits_per_search = Some(1);
+        let search_error = root_search(
+            &searcher_context,
+            search_request,
+            &MetastoreServiceClient::from_mock(mock_metastore),
+            &cluster_client,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(search_error, SearchError::InvalidArgument { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_root_search_too_many_leading_wildcards_and_regex() -> anyhow::Result<()> {
+        let query_ast: QueryAst = serde_json::from_value(serde_json::json!({
+            "type": "bool",
+            "must": [
+                {"type": "wildcard", "field": "body", "value": "*error", "lenient": false, "case_insensitive": false},
+                {"type": "wildcard", "field": "body", "value": "trailing*", "lenient": false, "case_insensitive": false},
+                {"type": "regex", "field": "body", "regex": "foo.*bar"}
+            ]
+        }))
+        .unwrap();
+        let search_request = quickwit_proto::search::SearchRequest {
+            index_id_patterns: vec!["test-index".to_string()],
+            query_ast: serde_json::to_string(&query_ast).unwrap(),
+            max_hits: 10,
+            ..Default::default()
+        };
+        let mut mock_metastore = MockMetastoreService::new();
+        let index_metadata = IndexMetadata::for_test("test-index", "ram:///test-index");
+        mock_metastore
+            .expect_list_indexes_metadata()
+            .returning(move |_index_ids_query| {
+                Ok(ListIndexesMetadataResponse::for_test(vec![
+                    index_metadata.clone(),
+                ]))
+            });
+        mock_metastore
+            .expect_list_splits()
+            .returning(|_filter| Ok(ServiceStream::empty()));
+        let cluster_client = ClusterClient::new(SearchJobPlacer::new(searcher_pool_for_test([])));
+
+        let mut searcher_context = SearcherContext::for_test();
+        searcher_context
+            .searcher_config
+            .max_leading_wildcards_and_regex_per_search = Some(1);
         let search_error = root_search(
             &searcher_context,
             search_request,
