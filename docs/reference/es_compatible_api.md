@@ -240,6 +240,61 @@ You can pass the `sort` value of the last hit in a subsequent request where othe
 
 This allows you to paginate your results.
 
+### `_count` &nbsp; Count API
+
+```
+POST api/v1/_elastic/<index>/_count
+```
+```
+GET api/v1/_elastic/<index>/_count
+```
+
+#### Request Body example
+
+```json
+{
+  "query": {
+    "match": {
+      "type": "PushEvent"
+    }
+  }
+}
+```
+
+Count the documents matching a query using the [Elasticsearch count API](https://www.elastic.co/guide/en/elasticsearch/reference/8.8/search-count.html).
+
+The query can be passed as a query string parameter (`q`) or in the JSON payload (`query`). If both are present, the query string parameter takes priority. If no query is given, all documents are counted.
+
+#### Supported Query string parameters
+
+| Variable             | Type          | Description                                                                    | Default value |
+| -------------------- | ------------- | ------------------------------------------------------------------------------ | ------------- |
+| `default_operator`   | `AND` or `OR` | The default operator used to combine search terms. It should be `AND` or `OR`. | `OR`          |
+| `ignore_unavailable` | `Boolean`     | If `true`, missing indices are ignored instead of returning an error.          | `false`       |
+| `q`                  | `String`      | The search query.                                                              | (Optional)    |
+
+#### Supported Request Body parameters
+
+| Variable | Type          | Description                                            | Default value |
+| -------- | ------------- | ------------------------------------------------------ | ------------- |
+| `query`  | `Json object` | Describe the search query. See [Query DSL](#query-dsl) | (Optional)    |
+
+#### Response
+
+The response is a JSON object, and the content type is `application/json; charset=UTF-8.`
+
+| Field   | Description                                 |   Type   |
+| ------- | ------------------------------------------- | :------: |
+| `count` | Number of documents that match the query. If the search returns partial results, this counts matches from successful splits only. The response omits split failures. | `number` |
+
+Example response:
+
+```json
+{
+  "count": 60
+}
+```
+
 ### `_msearch` &nbsp; Multi search API
 
 ```
