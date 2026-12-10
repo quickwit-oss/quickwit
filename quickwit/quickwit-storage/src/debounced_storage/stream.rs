@@ -27,7 +27,7 @@ use tokio::io::AsyncRead;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::io::{ReaderStream, StreamReader};
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument;
 
 use super::{DebouncerKey, NUM_DEBOUNCER_SHARDS};
@@ -97,14 +97,19 @@ enum StreamItem {
 
 type OpenSender = oneshot::Sender<StorageResult<mpsc::Receiver<StreamItem>>>;
 
+struct NewStreamGroup {
+    id: u64,
+    group: Arc<StreamGroup>,
+    cancellation_token: CancellationToken,
+    joining_readers_receiver: mpsc::UnboundedReceiver<OpenSender>,
+}
+
 struct StreamGroup {
     // Only callers keep the group alive. Declared first so dropping the last caller aborts the
     // producer task before dropping the reader registration channel.
-    _producer_task: AbortOnDropHandle<()>,
+    _producer_cancellation_guard: DropGuard,
     // The producer task owns the receiver, so its termination fails callers waiting to open.
     joining_readers: mpsc::UnboundedSender<OpenSender>,
-    // Declared last so cleanup runs after the producer task is aborted and registration is closed.
-    _remove_on_drop: StreamRemoveOnDrop,
 }
 
 impl StreamDebouncer {
@@ -138,41 +143,28 @@ impl StreamDebouncer {
         Ok(Box::new(StreamReader::new(chunks.boxed())))
     }
 
-    fn start_group<T: Storage>(
-        &self,
-        storage: Arc<T>,
-        key: DebouncerKey,
-        reader: OpenSender,
-    ) -> (Arc<StreamGroup>, StreamEntry) {
+    fn create_group(&self, reader: OpenSender) -> (NewStreamGroup, StreamEntry) {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let join_deadline = Instant::now() + JOIN_WINDOW;
         let (joining_readers_sender, joining_readers_receiver) = mpsc::unbounded_channel();
         joining_readers_sender
             .send(reader)
             .expect("receiver is still owned here");
-        let task = tokio::spawn(
-            share_stream(
-                storage,
-                key.clone(),
-                join_deadline,
-                joining_readers_receiver,
-            )
-            .in_current_span(),
-        );
+        let cancellation_token = CancellationToken::new();
         let group = Arc::new(StreamGroup {
-            _producer_task: AbortOnDropHandle::new(task),
+            _producer_cancellation_guard: cancellation_token.clone().drop_guard(),
             joining_readers: joining_readers_sender,
-            _remove_on_drop: StreamRemoveOnDrop {
-                inner: Arc::downgrade(&self.inner),
-                key,
-                id,
-            },
         });
         let entry = StreamEntry {
             id,
             group: Arc::downgrade(&group),
         };
-        (group, entry)
+        let new_group = NewStreamGroup {
+            id,
+            group,
+            cancellation_token,
+            joining_readers_receiver,
+        };
+        (new_group, entry)
     }
 
     fn join_or_start_group<T: Storage>(
@@ -181,11 +173,7 @@ impl StreamDebouncer {
         key: DebouncerKey,
         mut reader: OpenSender,
     ) -> Arc<StreamGroup> {
-        // Declared before the `match` so that if `existing_group` is the last strong reference
-        // after `joining_readers.send` fails, its `Drop` runs strictly after the `DashMap` guard
-        // unlocks.
-        let mut _stale_group: Option<Arc<StreamGroup>> = None;
-        match self.inner.groups.entry(key.clone()) {
+        let new_group = match self.inner.groups.entry(key.clone()) {
             DashMapEntry::Occupied(mut occupied) => {
                 if let Some(existing_group) = occupied.get().group.upgrade() {
                     match existing_group.joining_readers.send(reader) {
@@ -193,20 +181,42 @@ impl StreamDebouncer {
                         // The producer closed registration.
                         Err(error) => {
                             reader = error.0;
-                            _stale_group = Some(existing_group);
                         }
                     }
                 }
-                let (new_group, entry) = self.start_group(storage, key, reader);
+                let (new_group, entry) = self.create_group(reader);
                 occupied.insert(entry);
                 new_group
             }
             DashMapEntry::Vacant(vacant) => {
-                let (new_group, entry) = self.start_group(storage, key, reader);
+                let (new_group, entry) = self.create_group(reader);
                 vacant.insert(entry);
                 new_group
             }
-        }
+        };
+
+        // The `DashMap` shard lock is released at the end of `match`, before `remove_on_drop` is
+        // created or `tokio::spawn` runs, so synchronously dropping `remove_on_drop` during
+        // runtime shutdown cannot deadlock.
+        let join_deadline = Instant::now() + JOIN_WINDOW;
+        let remove_on_drop = StreamRemoveOnDrop {
+            inner: Arc::downgrade(&self.inner),
+            key: key.clone(),
+            id: new_group.id,
+        };
+        tokio::spawn(
+            new_group
+                .cancellation_token
+                .run_until_cancelled_owned(share_stream(
+                    storage,
+                    key,
+                    join_deadline,
+                    new_group.joining_readers_receiver,
+                    remove_on_drop,
+                ))
+                .in_current_span(),
+        );
+        new_group.group
     }
 }
 
@@ -215,10 +225,22 @@ async fn share_stream<T: Storage>(
     key: DebouncerKey,
     join_deadline: Instant,
     mut joining_readers: mpsc::UnboundedReceiver<OpenSender>,
+    remove_on_drop: StreamRemoveOnDrop,
 ) {
     tokio::time::sleep_until(join_deadline).await;
-    // Callers arriving after this point start a new stream group.
+
+    // Boarding time is over. Time to close the gate.
+    // Further passengers will have to take the next flight.
+    //
+    // We do two things:
+    // - close the channel so no more readers can join,
+    // - drop `remove_on_drop` so this group is removed from the DashMap.
     joining_readers.close();
+    // Race condition: a reader may arrive between these two statements, observe the closed
+    // channel, start a new group, and insert it into the map. Checking `id` inside
+    // `StreamRemoveOnDrop` ensures we do not remove that newer group.
+    drop(remove_on_drop);
+
     let stream = storage.get_slice_stream(&key.0, key.1).await;
     let mut senders = Vec::new();
     while let Some(open_sender) = joining_readers.recv().await {
@@ -429,7 +451,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_reclaims_entries_on_drop_and_stale_group_no_deadlock() {
+    async fn test_reclaims_entries_on_window_close_and_cancellation() {
         let mut backend = MockStorage::default();
         backend
             .expect_get_slice_stream()
@@ -437,34 +459,35 @@ mod tests {
             .returning(|_, _| Ok(Box::new(io::Cursor::new(b"ok".to_vec()))));
         let storage = DebouncedStorage::new(backend);
 
-        // Cancelled open immediately removes its entry on drop.
+        // Cancelling during the join window aborts `share_stream` and reclaims the entry.
         let mut cancelled = Box::pin(storage.get_slice_stream(Path::new("cancel"), 0..2));
         assert!(poll!(&mut cancelled).is_pending());
         assert_eq!(storage.stream_debouncer.len(), 1);
         drop(cancelled);
+        tokio::task::yield_now().await;
         assert_eq!(storage.stream_debouncer.len(), 0);
 
-        // Open first stream and let its registration window close while keeping the reader alive.
+        // Once the join window closes, the entry is removed even while the reader is still alive.
         let reader1 = storage
             .get_slice_stream(Path::new("same"), 0..2)
             .await
             .unwrap();
-        assert_eq!(storage.stream_debouncer.len(), 1);
-
-        // A second caller hits the closed registration channel (`Err`), replaces the entry,
-        // and does not deadlock even if the previous group is dropped concurrently.
-        let reader2 = storage
-            .get_slice_stream(Path::new("same"), 0..2)
-            .await
-            .unwrap();
-        assert_eq!(storage.stream_debouncer.len(), 1);
-
-        // Dropping reader1 (old ID) must not evict reader2's active entry.
-        drop(reader1);
-        assert_eq!(storage.stream_debouncer.len(), 1);
-
-        // Dropping reader2 cleans up the remaining entry.
-        drop(reader2);
         assert_eq!(storage.stream_debouncer.len(), 0);
+
+        // Simulate a stale guard (old ID) dropping after a newer group registered for the same key.
+        let mut second = Box::pin(storage.get_slice_stream(Path::new("same"), 0..2));
+        assert!(poll!(&mut second).is_pending());
+        assert_eq!(storage.stream_debouncer.len(), 1);
+        let stale_guard = StreamRemoveOnDrop {
+            inner: Arc::downgrade(&storage.stream_debouncer.inner),
+            key: (Path::new("same").to_owned(), 0..2),
+            id: 0,
+        };
+        drop(stale_guard);
+        assert_eq!(storage.stream_debouncer.len(), 1);
+
+        let reader2 = second.await.unwrap();
+        assert_eq!(storage.stream_debouncer.len(), 0);
+        drop((reader1, reader2));
     }
 }
