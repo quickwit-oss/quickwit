@@ -46,12 +46,12 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, DocId, IndexBuilder, IndexSettings};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::{Span, debug, info_span, warn};
 use ulid::Ulid;
 
 use super::IndexSerializer;
-use super::cooperative_indexing::{CooperativeIndexingCycle, CooperativeIndexingPeriod};
+use super::indexing_cycle::{IndexingCycle, IndexingPermit, PipelineIndexingCycle};
 use crate::docs_clustering::{DocIdClusterer, Fingerprinter};
 use crate::metrics::SPLIT_BUILDERS;
 use crate::models::{
@@ -100,7 +100,7 @@ struct IndexerState {
     tokenizer_manager: TokenizerManager,
     max_num_partitions: NonZeroU32,
     index_settings: IndexSettings,
-    cooperative_indexing_opt: Option<CooperativeIndexingCycle>,
+    indexing_cycle: PipelineIndexingCycle,
     indexing_io_throughput_limiter_opt: Option<Limiter>,
 }
 
@@ -201,15 +201,9 @@ impl IndexerState {
             workbench_id=%workbench_id,
         );
         let indexing_span = info_span!(parent: batch_parent_span.id(), "indexer");
-        let cooperative_indexing_period =
-            if let Some(cooperative_indexing) = &self.cooperative_indexing_opt {
-                Some(
-                    ctx.protect_future(cooperative_indexing.cooperative_indexing_period())
-                        .await,
-                )
-            } else {
-                None
-            };
+        let indexing_permit_opt = ctx
+            .protect_future(self.indexing_cycle.acquire_indexing_permit())
+            .await;
 
         let last_delete_opstamp_request = LastDeleteOpstampRequest {
             index_uid: Some(self.pipeline_id.index_uid.clone()),
@@ -241,7 +235,7 @@ impl IndexerState {
             publish_lock,
             last_delete_opstamp,
             memory_usage: GaugeGuard::new(&IN_FLIGHT_INDEX_WRITER, 0.0),
-            cooperative_indexing_period,
+            indexing_permit_opt,
             split_builders_guard,
         };
         Ok(workbench)
@@ -261,10 +255,8 @@ impl IndexerState {
             let commit_timeout_message = CommitTimeout {
                 workbench_id: indexing_workbench.workbench_id,
             };
-            ctx.schedule_self_msg(
-                self.indexing_settings.commit_timeout(),
-                commit_timeout_message,
-            );
+            let commit_timeout = self.indexing_cycle.commit_timeout(Instant::now());
+            ctx.schedule_self_msg(commit_timeout, commit_timeout_message);
             *indexing_workbench_opt = Some(indexing_workbench);
         }
         let current_indexing_workbench = indexing_workbench_opt.as_mut().context(
@@ -368,7 +360,7 @@ struct IndexingWorkbench {
     // Number of bytes declared as used by tantivy.
     memory_usage: GaugeGuard,
     split_builders_guard: GaugeGuard,
-    cooperative_indexing_period: Option<CooperativeIndexingPeriod>,
+    indexing_permit_opt: Option<IndexingPermit>,
 }
 
 pub struct Indexer {
@@ -404,11 +396,13 @@ impl Actor for Indexer {
     }
 
     async fn initialize(&mut self, ctx: &ActorContext<Self>) -> Result<(), ActorExitStatus> {
-        if let Some(cooperative_indexing_cycle) = &self.indexer_state.cooperative_indexing_opt {
-            let initial_sleep_duration = cooperative_indexing_cycle.initial_sleep_duration();
-            ctx.pause();
-            ctx.schedule_self_msg(initial_sleep_duration, Command::Resume);
-        }
+        let Some(initial_sleep_duration) =
+            self.indexer_state.indexing_cycle.initial_sleep_duration()
+        else {
+            return Ok(());
+        };
+        ctx.pause();
+        ctx.schedule_self_msg(initial_sleep_duration, Command::Resume);
         Ok(())
     }
 
@@ -420,9 +414,7 @@ impl Actor for Indexer {
             return Ok(());
         };
 
-        let Some(cooperative_indexing_period) =
-            indexing_workbench.cooperative_indexing_period.take()
-        else {
+        let Some(indexing_permit) = indexing_workbench.indexing_permit_opt.take() else {
             return Ok(());
         };
 
@@ -432,9 +424,10 @@ impl Actor for Indexer {
             .map(|split| split.split_attrs.uncompressed_docs_size_in_bytes)
             .sum::<u64>();
 
-        // This also drops the indexing permit.
-        let (sleep_duration, pipeline_metrics) =
-            cooperative_indexing_period.end_of_work(uncompressed_num_bytes);
+        let (sleep_duration, pipeline_metrics) = self
+            .indexer_state
+            .indexing_cycle
+            .yield_indexing_permit(indexing_permit, uncompressed_num_bytes);
 
         self.counters.pipeline_metrics_opt = Some(pipeline_metrics);
 
@@ -533,7 +526,7 @@ impl Indexer {
         metastore: MetastoreServiceClient,
         indexing_directory: TempDirectory,
         indexing_settings: IndexingSettings,
-        cooperative_indexing_permits_opt: Option<Arc<Semaphore>>,
+        indexing_cycle: IndexingCycle,
         index_serializer_mailbox: Mailbox<IndexSerializer>,
         fingerprinter_opt: Option<Fingerprinter>,
         indexing_io_throughput_limiter_opt: Option<Limiter>,
@@ -551,14 +544,8 @@ impl Indexer {
             // A configured fingerprinter supplies the mapping when the split is finalized.
             manual_doc_id_mapping: fingerprinter_opt.is_some(),
         };
-        let cooperative_indexing_opt: Option<CooperativeIndexingCycle> =
-            cooperative_indexing_permits_opt.map(|cooperative_indexing_permits| {
-                CooperativeIndexingCycle::new(
-                    &pipeline_id,
-                    indexing_settings.commit_timeout(),
-                    cooperative_indexing_permits,
-                )
-            });
+        let indexing_cycle =
+            indexing_cycle.for_pipeline(&pipeline_id, indexing_settings.commit_timeout());
         Self {
             indexer_state: IndexerState {
                 pipeline_id,
@@ -572,7 +559,7 @@ impl Indexer {
                 tokenizer_manager: tokenizer_manager.tantivy_manager().clone(),
                 index_settings,
                 max_num_partitions: doc_mapper.max_num_partitions(),
-                cooperative_indexing_opt,
+                indexing_cycle,
                 indexing_io_throughput_limiter_opt,
             },
             index_serializer_mailbox,
@@ -713,8 +700,10 @@ mod tests {
     use quickwit_proto::types::{IndexUid, NodeId, PipelineUid};
     use tantivy::schema::Value;
     use tantivy::{DateTime, DocAddress, TantivyDocument, doc};
+    use tokio::sync::Semaphore;
 
     use super::{IndexerCounters, record_timestamp, *};
+    use crate::actors::pipeline_schedule::{MAX_PIPELINE_TIMEOUT_NUDGE, PipelineSchedule};
     use crate::docs_clustering::Fingerprint;
 
     #[allow(clippy::too_many_arguments)]
@@ -724,7 +713,7 @@ mod tests {
         metastore: MetastoreServiceClient,
         indexing_directory: TempDirectory,
         indexing_settings: IndexingSettings,
-        cooperative_indexing_permits_opt: Option<Arc<Semaphore>>,
+        indexing_cycle: IndexingCycle,
         index_serializer_mailbox: Mailbox<IndexSerializer>,
         fingerprinter_opt: Option<Fingerprinter>,
     ) -> Indexer {
@@ -734,7 +723,7 @@ mod tests {
             metastore,
             indexing_directory,
             indexing_settings,
-            cooperative_indexing_permits_opt,
+            indexing_cycle,
             index_serializer_mailbox,
             fingerprinter_opt,
             None,
@@ -805,7 +794,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -946,7 +935,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1024,7 +1013,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1108,7 +1097,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            Some(Arc::new(Semaphore::new(1))),
+            IndexingCycle::cooperative_for_test(Arc::new(Semaphore::new(1))),
             index_serializer_mailbox,
             None,
         );
@@ -1197,7 +1186,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1265,7 +1254,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             TempDirectory::for_test(),
             IndexingSettings::for_test(),
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             Some(Fingerprinter::new(
                 &serde_json::from_value::<DocsClusteringConfig>(serde_json::json!([
@@ -1402,7 +1391,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1501,7 +1490,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1574,7 +1563,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1648,7 +1637,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1714,7 +1703,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1784,7 +1773,7 @@ mod tests {
             MetastoreServiceClient::from_mock(mock_metastore),
             indexing_directory,
             indexing_settings,
-            None,
+            IndexingCycle::default(),
             index_serializer_mailbox,
             None,
         );
@@ -1830,5 +1819,91 @@ mod tests {
 
         universe.assert_quit().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_indexer_spread_mode_nudges_commit_timeout() {
+        let universe = Universe::new();
+        let pipeline_id = IndexingPipelineId {
+            index_uid: IndexUid::new_with_random_ulid("test-index"),
+            source_id: "test-source".to_string(),
+            node_id: NodeId::from_str("test-node"),
+            pipeline_uid: PipelineUid::default(),
+        };
+        let doc_mapper = Arc::new(default_doc_mapper_for_test());
+        let schema = doc_mapper.schema();
+        let body_field = schema.get_field("body").unwrap();
+        let timestamp_field = schema.get_field("timestamp").unwrap();
+        let commit_timeout = Duration::from_secs(30);
+        let mut indexing_settings = IndexingSettings::for_test();
+        indexing_settings.commit_timeout_secs = commit_timeout.as_secs() as usize;
+        let (index_serializer_mailbox, index_serializer_inbox) = universe.create_test_mailbox();
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_last_delete_opstamp()
+            .returning(|_| Ok(LastDeleteOpstampResponse::new(10)));
+        let mut indexer = create_indexer_for_test(
+            pipeline_id,
+            doc_mapper,
+            MetastoreServiceClient::from_mock(mock_metastore),
+            TempDirectory::for_test(),
+            indexing_settings,
+            IndexingCycle::default(),
+            index_serializer_mailbox,
+            None,
+        );
+
+        // Make the pipeline more than `MAX_PIPELINE_TIMEOUT_NUDGE` behind its target phase.
+        let current_phase = PipelineSchedule::new_with_phase(Duration::default(), commit_timeout)
+            .current_phase(Instant::now());
+        indexer.indexer_state.indexing_cycle =
+            IndexingCycle::default().with_schedule(PipelineSchedule::new_with_phase(
+                current_phase + MAX_PIPELINE_TIMEOUT_NUDGE * 2,
+                commit_timeout,
+            ));
+        let (indexer_mailbox, indexer_handle) = universe.spawn_builder().spawn(indexer);
+        indexer_mailbox
+            .send_message(ProcessedDocBatch::new(
+                vec![ProcessedDoc {
+                    doc: doc!(
+                        body_field=>"this is a test document",
+                        timestamp_field=>DateTime::from_timestamp_secs(1_662_529_435)
+                    ),
+                    fingerprint_opt: None,
+                    timestamp_opt: Some(DateTime::from_timestamp_secs(1_662_529_435)),
+                    partition: 1,
+                    num_bytes: 30,
+                }],
+                SourceCheckpointDelta::from_range(0..1),
+                false,
+            ))
+            .await
+            .unwrap();
+        let indexer_counters = indexer_handle.process_pending_and_observe().await.state;
+        assert_eq!(indexer_counters.num_docs_in_workbench, 1);
+
+        // The pipeline is more than `MAX_PIPELINE_TIMEOUT_NUDGE` behind its target phase, so the
+        // commit timeout fires after `commit_timeout`
+        universe.shift_time(commit_timeout).await;
+        let indexer_counters = indexer_handle.process_pending_and_observe().await.state;
+        // Check that no split is emitted yet
+        assert_eq!(indexer_counters.num_splits_emitted, 0);
+        assert_eq!(indexer_counters.num_docs_in_workbench, 1);
+
+        // Move to after `commit_timeout + MAX_PIPELINE_TIMEOUT_NUDGE`
+        universe.shift_time(MAX_PIPELINE_TIMEOUT_NUDGE * 2).await;
+        let indexer_counters = indexer_handle.process_pending_and_observe().await.state;
+        // Now the split has been emitted
+        assert_eq!(indexer_counters.num_splits_emitted, 1);
+        assert_eq!(indexer_counters.num_docs_in_workbench, 0);
+
+        let indexed_split_batches: Vec<IndexedSplitBatchBuilder> =
+            index_serializer_inbox.drain_for_test_typed();
+        assert_eq!(indexed_split_batches.len(), 1);
+        assert_eq!(
+            indexed_split_batches[0].commit_trigger,
+            CommitTrigger::Timeout
+        );
+        universe.assert_quit().await;
     }
 }
