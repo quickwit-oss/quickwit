@@ -254,10 +254,8 @@ GET api/v1/_elastic/<index>/_count
 ```json
 {
   "query": {
-    "term": {
-      "type": {
-        "value": "PushEvent"
-      }
+    "match": {
+      "type": "PushEvent"
     }
   }
 }
@@ -287,7 +285,7 @@ The response is a JSON object, and the content type is `application/json; charse
 
 | Field   | Description                                 |   Type   |
 | ------- | ------------------------------------------- | :------: |
-| `count` | Number of documents that match the query.   | `number` |
+| `count` | Number of documents that match the query. If the search returns partial results, this counts matches from successful splits only. The response omits split failures. | `number` |
 
 Example response:
 
