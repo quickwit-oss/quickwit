@@ -94,7 +94,16 @@ pub(crate) async fn compute_cluster_change_events(
                 )
                 .await;
 
-                cluster_events.extend(node_events);
+                for node_event in node_events {
+                    if let ClusterChange::Add(ready_node) = &node_event {
+                        evict_older_nodes_sharing_grpc_addr(
+                            ready_node,
+                            previous_nodes,
+                            &mut cluster_events,
+                        );
+                    }
+                    cluster_events.push(node_event);
+                }
             }
             // The node's state has changed.
             KeyDiff::Unchanged(chitchat_id, previous_node_state, new_node_state)
@@ -110,6 +119,13 @@ pub(crate) async fn compute_cluster_change_events(
                 .await;
 
                 if let Some(node_event) = node_event_opt {
+                    if let ClusterChange::Add(ready_node) = &node_event {
+                        evict_older_nodes_sharing_grpc_addr(
+                            ready_node,
+                            previous_nodes,
+                            &mut cluster_events,
+                        );
+                    }
                     cluster_events.push(node_event);
                 }
             }
@@ -127,6 +143,43 @@ pub(crate) async fn compute_cluster_change_events(
         };
     }
     cluster_events
+}
+
+/// Only one process can serve a socket address, so a node becoming ready evicts the older ready
+/// nodes advertising the same gRPC address, e.g. a dead pod whose IP got reused before Chitchat
+/// declared it dead.
+fn evict_older_nodes_sharing_grpc_addr(
+    ready_node: &ClusterNode,
+    previous_nodes: &mut BTreeMap<NodeId, ClusterNode>,
+    cluster_events: &mut Vec<ClusterChange>,
+) {
+    // Comparing generations rather than arrival order keeps a dead node seen late (e.g. by a fresh
+    // observer) from evicting its replacement. Generation IDs are start timestamps from different
+    // hosts' clocks: skew only inverts the order if it exceeds the gap between start times, which
+    // for a replacement is at least the replaced node's uptime.
+    let evicted_node_ids: Vec<NodeId> = previous_nodes
+        .values()
+        .filter(|node| {
+            node.is_ready
+                && node.grpc_advertise_addr == ready_node.grpc_advertise_addr
+                && node.generation_id.as_u64() < ready_node.generation_id.as_u64()
+        })
+        .map(|node| node.node_id.clone())
+        .collect();
+
+    for evicted_node_id in evicted_node_ids {
+        let evicted_node = previous_nodes
+            .remove(&evicted_node_id)
+            .expect("evicted node should be in previous nodes");
+        warn!(
+            remote_node_id=%evicted_node.node_id,
+            grpc_advertise_addr=%evicted_node.grpc_advertise_addr,
+            "considering node `{}` dead: node `{}` now serves its gRPC advertise address",
+            evicted_node.node_id,
+            ready_node.node_id,
+        );
+        cluster_events.push(ClusterChange::Remove(evicted_node));
+    }
 }
 
 async fn compute_cluster_change_events_on_added(
@@ -1022,6 +1075,78 @@ pub(crate) mod tests {
                     events[0]
                 );
             };
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compute_cluster_change_events_evicts_older_nodes_sharing_grpc_addr() {
+        let cluster_id = "test-cluster".to_string();
+        let self_chitchat_id = ChitchatId::for_local_test(1234);
+        let channel_factory = for_test::channel_factory_for_test();
+
+        // Both nodes advertise the default gRPC address of `NodeStateBuilder`.
+        let dead_chitchat_id = ChitchatId::new("searcher-a", 1, ([127, 0, 0, 1], 7280).into());
+        let replacement_chitchat_id =
+            ChitchatId::new("searcher-b", 2, ([127, 0, 0, 1], 7280).into());
+        let not_ready_node_state = NodeStateBuilder::default().with_readiness(false).build();
+        let ready_node_state = NodeStateBuilder::default()
+            .with_readiness(true)
+            .with_key_value("my-key", "my-value")
+            .build();
+
+        let summarize = |events: Vec<ClusterChange>| -> Vec<String> {
+            events
+                .into_iter()
+                .map(|event| match event {
+                    ClusterChange::Add(node) => format!("add {}", node.node_id),
+                    ClusterChange::Update { updated, .. } => format!("update {}", updated.node_id),
+                    ClusterChange::Remove(node) => format!("remove {}", node.node_id),
+                })
+                .collect()
+        };
+        let mut previous_nodes = BTreeMap::new();
+        let node_states = [
+            BTreeMap::new(),
+            BTreeMap::from_iter([(dead_chitchat_id.clone(), ready_node_state.clone())]),
+            // The replacement joins before Chitchat declares the dead node dead.
+            BTreeMap::from_iter([
+                (dead_chitchat_id.clone(), ready_node_state.clone()),
+                (
+                    replacement_chitchat_id.clone(),
+                    not_ready_node_state.clone(),
+                ),
+            ]),
+            BTreeMap::from_iter([
+                (dead_chitchat_id.clone(), ready_node_state.clone()),
+                (replacement_chitchat_id.clone(), ready_node_state.clone()),
+            ]),
+            BTreeMap::from_iter([(replacement_chitchat_id.clone(), ready_node_state.clone())]),
+            // The dead node is seen again, e.g. via stale gossip.
+            BTreeMap::from_iter([
+                (dead_chitchat_id.clone(), ready_node_state.clone()),
+                (replacement_chitchat_id.clone(), ready_node_state.clone()),
+            ]),
+        ];
+        let expected_events: [&[&str]; 5] = [
+            &["add searcher-a"],
+            &[],
+            &["remove searcher-a", "add searcher-b"],
+            // The dead node was already evicted.
+            &[],
+            // An older node does not evict a newer one.
+            &["add searcher-a"],
+        ];
+        for (window, expected) in node_states.windows(2).zip(expected_events) {
+            let events = compute_cluster_change_events(
+                &cluster_id,
+                &self_chitchat_id,
+                &mut previous_nodes,
+                &window[0],
+                &window[1],
+                &channel_factory,
+            )
+            .await;
+            assert_eq!(summarize(events), expected);
         }
     }
 }
