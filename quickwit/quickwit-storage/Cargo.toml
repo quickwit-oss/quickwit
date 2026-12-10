@@ -84,6 +84,7 @@ tracing-subscriber = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }
 aws-smithy-runtime = { workspace = true, features = ["test-util"] }
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
 

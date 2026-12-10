@@ -1979,3 +1979,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retry_tests;
