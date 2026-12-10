@@ -17,10 +17,9 @@ use std::ops::Bound;
 use std::str::FromStr;
 use std::time::Duration;
 
-use itertools::Itertools;
 use quickwit_common::uri::Uri;
 use quickwit_proto::metastore::{MetastoreError, MetastoreResult};
-use quickwit_proto::types::DocMappingUid;
+use quickwit_proto::types::SplitId;
 use sea_query::{ArrayType, Expr, ExprTrait, Func, Order, SelectStatement, Value, any};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Postgres};
@@ -215,7 +214,7 @@ pub(super) fn append_query_filters_and_order_by(sql: &mut SelectStatement, query
     }
 
     if !query.included_split_ids.is_empty() {
-        let included_array = to_text_array(query.included_split_ids);
+        let included_array = split_ids_to_array(query.included_split_ids);
         sql.cond_where(Expr::cust_with_values(
             "split_id = ANY($1::text[])",
             [included_array],
@@ -223,23 +222,10 @@ pub(super) fn append_query_filters_and_order_by(sql: &mut SelectStatement, query
     }
 
     if !query.excluded_split_ids.is_empty() {
-        let excluded_array = to_text_array(query.excluded_split_ids);
+        let excluded_array = split_ids_to_array(query.excluded_split_ids);
         sql.cond_where(Expr::cust_with_values(
             "split_id <> ALL($1::text[])",
             [excluded_array],
-        ));
-    }
-
-    if !query.excluded_doc_mapping_uids.is_empty() {
-        let default_doc_mapping_uid = DocMappingUid::default().to_string();
-        let excluded_array = to_text_array(query.excluded_doc_mapping_uids);
-        // The column is NULL for splits staged before it was added or by older metastores. Splits
-        // serialized before `doc_mapping_uid` existed lack the JSON key and deserialize to the
-        // default UID.
-        sql.cond_where(Expr::cust_with_values(
-            "COALESCE(doc_mapping_uid, split_metadata_json::json ->> 'doc_mapping_uid', $1) <> \
-             ALL($2::text[])",
-            [Value::String(Some(default_doc_mapping_uid)), excluded_array],
         ));
     }
 
@@ -270,17 +256,20 @@ pub(super) fn append_query_filters_and_order_by(sql: &mut SelectStatement, query
 }
 
 // One bind regardless of set size: avoids PostgreSQL's 65535 parameter ceiling and keeps
-// parse-time O(1) in the number of values. The `$N` placeholders in the callers are replaced
-// with the next bind slots by sea-query.
-fn to_text_array(values: impl IntoIterator<Item = impl Display>) -> Value {
-    // HashSet iteration order is randomized; keep query rendering deterministic.
-    let values: Vec<Value> = values
+// parse-time O(1) in the number of split IDs. The `$1` placeholder in the callers is replaced
+// with the next bind slot by sea-query.
+fn split_ids_to_array(split_ids: impl IntoIterator<Item = SplitId>) -> Value {
+    let mut split_ids: Vec<String> = split_ids
         .into_iter()
-        .map(|value| value.to_string())
-        .sorted_unstable()
-        .map(|value| Value::String(Some(value)))
+        .map(|split_id| split_id.to_string())
         .collect();
-    Value::Array(ArrayType::String, Some(Box::new(values)))
+    // HashSet iteration order is randomized; keep query rendering deterministic.
+    split_ids.sort_unstable();
+    let split_ids: Vec<Value> = split_ids
+        .into_iter()
+        .map(|split_id| Value::String(Some(split_id)))
+        .collect();
+    Value::Array(ArrayType::String, Some(Box::new(split_ids)))
 }
 
 /// Returns the unix timestamp at which the split becomes mature.
