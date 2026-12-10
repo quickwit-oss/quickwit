@@ -8257,6 +8257,7 @@ dependencies = [
  "bytes",
  "bytesize",
  "crc-fast",
+ "dashmap 6.2.1",
  "feuer",
  "futures",
  "http 1.5.0",

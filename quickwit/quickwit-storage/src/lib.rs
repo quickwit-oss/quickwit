@@ -27,13 +27,12 @@
 //! The `BundleStorage` bundles together multiple files into a single file.
 mod cache;
 mod counting_storage;
-mod debouncer;
+mod debounced_storage;
 mod file_descriptor_cache;
 pub mod metrics;
 mod storage;
 mod timeout_and_retry_storage;
-pub use debouncer::AsyncDebouncer;
-pub(crate) use debouncer::DebouncedStorage;
+pub(crate) use debounced_storage::DebouncedStorage;
 
 pub use self::payload::PutPayload;
 pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};

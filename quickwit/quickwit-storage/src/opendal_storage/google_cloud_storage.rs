@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
+use lru::LruCache;
 use quickwit_common::uri::Uri;
 use quickwit_config::{GoogleCloudStorageConfig, StorageBackend};
 use regex::Regex;
@@ -28,7 +28,8 @@ use reqsign_google::{
 use tracing::info;
 
 use super::OpendalStorage;
-use crate::debouncer::DebouncedStorage;
+use crate::debounced_storage::DebouncedStorage;
+use crate::storage_factory::STORAGE_CACHE_CAPACITY;
 use crate::{Storage, StorageFactory, StorageResolverError};
 
 // Matches opendal's DEFAULT_GCS_SCOPE, which is more restrictive than `cloud-platform` used by
@@ -38,9 +39,7 @@ const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 /// Google cloud storage resolver.
 pub struct GoogleCloudStorageFactory {
     storage_config: GoogleCloudStorageConfig,
-    // this is technically an unbounded cache, the bound is the number of indexes that have existed
-    // since node start, which should be low enough this isn't catastrophic
-    storage_cache: Mutex<HashMap<Uri, Arc<DebouncedStorage<OpendalStorage>>>>,
+    storage_cache: Mutex<LruCache<Uri, Arc<DebouncedStorage<OpendalStorage>>>>,
 }
 
 impl GoogleCloudStorageFactory {
@@ -48,7 +47,7 @@ impl GoogleCloudStorageFactory {
     pub fn new(storage_config: GoogleCloudStorageConfig) -> Self {
         Self {
             storage_config,
-            storage_cache: Mutex::new(HashMap::new()),
+            storage_cache: Mutex::new(LruCache::new(STORAGE_CACHE_CAPACITY)),
         }
     }
 }
@@ -66,7 +65,7 @@ impl StorageFactory for GoogleCloudStorageFactory {
                 storage.clone()
             } else {
                 let storage = Arc::new(DebouncedStorage::new(from_uri(&self.storage_config, uri)?));
-                cache.insert(uri.clone(), storage.clone());
+                cache.put(uri.clone(), storage.clone());
                 storage
             }
         };

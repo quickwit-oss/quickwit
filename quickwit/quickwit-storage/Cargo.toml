@@ -18,6 +18,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 crc-fast = { workspace = true, optional = true, features = ["std"] }
+dashmap = { workspace = true }
 feuer = { workspace = true }
 futures = { workspace = true }
 http-body-util = { workspace = true}
