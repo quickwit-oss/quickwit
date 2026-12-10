@@ -2252,10 +2252,16 @@ mod tests {
         let (list_splits_sql, list_splits_values) =
             build_list_splits_sql_query(list_splits_query).build_sqlx(PostgresQueryBuilder);
 
-        // DDL is transactional in PostgreSQL: rolling back drops the test column.
         let mut tx = metastore.connection_pool.begin().await.unwrap();
 
-        for _ in 0..2 {
+        // The temporary table shadows `public.splits` for unqualified names within this session,
+        // so the DDL below never locks the shared table. Rolling back drops it.
+        sqlx::query("CREATE TEMPORARY TABLE splits (LIKE public.splits INCLUDING DEFAULTS)")
+            .execute(tx.as_mut())
+            .await
+            .unwrap();
+
+        for column_ord in 0..2 {
             sqlx::query_as_with::<_, PgSplit, _>(&list_splits_sql, list_splits_values.clone())
                 .fetch_all(tx.as_mut())
                 .await
@@ -2271,9 +2277,8 @@ mod tests {
 
             // Simulates a migration run by a newer metastore while the statements above are
             // cached on this connection.
-            let column_name = append_random_suffix("test_column").replace('-', "_");
             sqlx::query(&format!(
-                "ALTER TABLE splits ADD COLUMN {column_name} INTEGER"
+                "ALTER TABLE splits ADD COLUMN test_column_{column_ord} INTEGER"
             ))
             .execute(tx.as_mut())
             .await
