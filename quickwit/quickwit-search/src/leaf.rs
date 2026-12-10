@@ -3676,7 +3676,7 @@ mod tests {
         let mut config = SearcherConfig::default();
         config.warmup_memory_budget = ByteSize::mb(500);
         let searcher_context = SearcherContext::new(config, None, None::<DummyInvoker>);
-        for (value, factor) in [("error*", 1), ("*error", 10)] {
+        for (value, factor) in [("error*", 1), ("*error", 1)] {
             for num_docs in [100, 1_000_000, 10_000_000] {
                 let split = SplitIdAndFooterOffsets {
                     num_docs,
@@ -3725,11 +3725,11 @@ mod tests {
     #[tokio::test]
     async fn test_schedule_search_tasks_clamps_to_split_max_allocation() {
         let mut config = SearcherConfig::default();
-        config.warmup_single_split_initial_allocation = ByteSize::mb(50);
-        config.warmup_single_split_max_allocation = Some(ByteSize::mb(50));
+        config.warmup_single_split_initial_allocation = ByteSize::mb(1);
+        config.warmup_single_split_max_allocation = Some(ByteSize::mb(5));
         config.validate().unwrap();
         let searcher_context = SearcherContext::new(config, None, None::<DummyInvoker>);
-        // A large split with a leading wildcard asks for 10 x 300MB: it gets the per-split limit.
+        // The initial allocation is at least 10MB, which is above the 5MB per-split limit.
         let split = SplitIdAndFooterOffsets {
             num_docs: 10_000_000,
             split_footer_start: 1_000_000_000,
@@ -3753,7 +3753,7 @@ mod tests {
         .await;
         let task = result.local_search_tasks.into_iter().next().unwrap();
         let permit = task.search_permit_future.await;
-        assert_eq!(permit.memory_allocation(), ByteSize::mb(50));
+        assert_eq!(permit.memory_allocation(), ByteSize::mb(5));
     }
 
     struct DummyInvoker;
