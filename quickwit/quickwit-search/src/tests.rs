@@ -2522,6 +2522,47 @@ async fn test_negative_cache_records_term_absence() {
 }
 
 #[tokio::test]
+async fn test_predicate_cache_stats() {
+    let (test_sandbox, searcher_context, storage, splits, doc_mapper) =
+        negative_cache_test_setup().await;
+    let search_and_get_cache_counts = async |query_ast: &str, max_hits| {
+        let request = SearchRequest {
+            index_id_patterns: vec!["negative-cache-index".to_string()],
+            query_ast: query_ast.to_string(),
+            max_hits,
+            ..Default::default()
+        };
+        let response = single_doc_mapping_leaf_search(
+            searcher_context.clone(),
+            std::sync::Arc::new(request),
+            storage.clone(),
+            splits.clone(),
+            doc_mapper.clone(),
+        )
+        .await
+        .unwrap();
+        let stats = response.resource_stats.unwrap();
+        assert_eq!(stats.partial_result_cache_num_splits, 0);
+        (
+            stats.predicate_cache_num_hits,
+            stats.predicate_cache_num_misses,
+        )
+    };
+
+    // Check required-term absence probes.
+    let missing_term = qast_json_helper("missingtoken", &["body"]);
+    assert_eq!(search_and_get_cache_counts(&missing_term, 10).await, (0, 1));
+    assert_eq!(search_and_get_cache_counts(&missing_term, 5).await, (1, 0));
+
+    // Check predicate-result lookups via a regex.
+    let regex = json!({"type": "regex", "field": "body", "regex": "hel.*"}).to_string();
+    assert_eq!(search_and_get_cache_counts(&regex, 10).await, (0, 1));
+    assert_eq!(search_and_get_cache_counts(&regex, 5).await, (1, 0));
+
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
 async fn test_negative_cache_short_circuits_query_with_extra_terms() {
     let (test_sandbox, searcher_context, storage, splits, doc_mapper) =
         negative_cache_test_setup().await;

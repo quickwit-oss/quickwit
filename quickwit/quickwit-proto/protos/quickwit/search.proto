@@ -505,6 +505,11 @@ message LeafResourceStats {
 
     /// Number of CPU threads available in the search pool.
     uint64 search_pool_cpu_threads = 15;
+
+    // Number of predicate cache hits.
+    uint64 predicate_cache_num_hits = 16;
+    // Number of predicate cache misses.
+    uint64 predicate_cache_num_misses = 17;
 }
 
 // Resource statistics for a root search.

@@ -64,7 +64,7 @@ use tracing::*;
 
 use crate::collector::{IncrementalCollector, make_collector_for_split, make_merge_collector};
 use crate::cost::{compute_query_cost, compute_split_query_cost};
-use crate::leaf_cache::LeafSearchCache;
+use crate::leaf_cache::{CountingPredicateCache, LeafSearchCache};
 use crate::metrics::{
     LEAF_SEARCH_SINGLE_SPLIT_WARMUP_NUM_BYTES, LEAF_SEARCH_SPLIT_DURATION_SECS,
     SPLIT_SEARCH_OUTCOME_TOTAL, SplitSearchOutcomeCounters,
@@ -890,7 +890,7 @@ async fn leaf_search_single_split(
         query_ast_for_build = wrap_automaton_predicates(query_ast_for_build)?;
         if ctx.searcher_context.predicate_cache.is_enabled() {
             PredicateCacheInjector {
-                cache: ctx.searcher_context.predicate_cache.clone(),
+                cache: ctx.predicate_cache.clone(),
                 split_id: split.split_id.clone(),
             }
             .populate_cache_nodes(&mut query_ast_for_build)
@@ -943,8 +943,7 @@ async fn leaf_search_single_split(
         .required_terms
         .iter()
         .map(|term| {
-            ctx.searcher_context
-                .predicate_cache
+            ctx.predicate_cache
                 .get(split_id.clone(), term_absence_cache_key(term))
         })
         .collect::<FuturesUnordered<_>>()
@@ -957,7 +956,7 @@ async fn leaf_search_single_split(
         // carrying one of them prunes before warmup. Absence is per `(split, term)`,
         // immutable, and independent of the rest of the query.
         let record_absence = |term: &Term, segment_id: SegmentId| {
-            ctx.searcher_context.predicate_cache.put(
+            ctx.predicate_cache.put(
                 split_id.clone(),
                 term_absence_cache_key(term),
                 segment_id,
@@ -983,7 +982,7 @@ async fn leaf_search_single_split(
             &warmup_info,
             priority,
             &record_absence,
-            ctx.searcher_context.predicate_cache.clone(),
+            ctx.predicate_cache.clone(),
             &split_id,
             Some(warmup_memory.as_ref()),
         )
@@ -2311,6 +2310,11 @@ pub async fn single_doc_mapping_leaf_search(
         &incremental_merge_collector_arc,
     );
 
+    // Keep the cache handle to collect stats after search.
+    let predicate_cache = Arc::new(CountingPredicateCache::new(
+        searcher_context.predicate_cache.clone(),
+    ));
+
     // Spawn local split search tasks.
     let leaf_search_context = Arc::new(LeafSearchContext {
         searcher_context: searcher_context.clone(),
@@ -2318,6 +2322,7 @@ pub async fn single_doc_mapping_leaf_search(
         incremental_merge_collector: incremental_merge_collector_arc.clone(),
         doc_mapper: doc_mapper.clone(),
         split_filter: split_filter_arc.clone(),
+        predicate_cache: predicate_cache.clone(),
     });
     let run_local_search_tasks_fut = run_local_search_tasks(
         local_search_tasks,
@@ -2366,10 +2371,12 @@ pub async fn single_doc_mapping_leaf_search(
             .context("failed to merge split search responses: thread panicked")?;
 
     let mut leaf_search_response = leaf_search_response_result?;
-    leaf_search_response
-        .resource_stats
-        .get_or_insert_default()
-        .lambda_bottleneck = lambda_bottleneck;
+    let resource_stats = leaf_search_response.resource_stats.get_or_insert_default();
+    resource_stats.lambda_bottleneck = lambda_bottleneck;
+
+    let (hits, misses) = predicate_cache.lookup_counts();
+    resource_stats.predicate_cache_num_hits += hits;
+    resource_stats.predicate_cache_num_misses += misses;
     Ok(leaf_search_response)
 }
 
@@ -2569,6 +2576,7 @@ struct LeafSearchContext {
     incremental_merge_collector: Arc<Mutex<IncrementalCollector>>,
     doc_mapper: Arc<DocMapper>,
     split_filter: Arc<RwLock<CanSplitDoBetter>>,
+    predicate_cache: Arc<CountingPredicateCache>,
 }
 
 async fn leaf_search_single_split_wrapper(
