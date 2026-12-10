@@ -93,6 +93,41 @@ pub(crate) enum LazyIndexStatus {
     Deleting,
 }
 
+struct DiscardOnDrop {
+    locked_index: Option<OwnedMutexGuard<FileBackedIndex>>,
+}
+
+impl DiscardOnDrop {
+    fn new(locked_index: OwnedMutexGuard<FileBackedIndex>) -> Self {
+        Self {
+            locked_index: Some(locked_index),
+        }
+    }
+
+    fn commit(mut self, new_index: FileBackedIndex) {
+        if let Some(mut locked_index) = self.locked_index.take() {
+            locked_index.replace(new_index);
+        }
+    }
+
+    fn discard(mut self) -> Arc<Mutex<FileBackedIndex>> {
+        let mut locked_index = self
+            .locked_index
+            .take()
+            .expect("guard should still hold the locked index");
+        locked_index.discarded = true;
+        OwnedMutexGuard::mutex(&locked_index).clone()
+    }
+}
+
+impl Drop for DiscardOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut locked_index) = self.locked_index.take() {
+            locked_index.discarded = true;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum MutationOccurred<T> {
     Yes(T),
@@ -208,6 +243,24 @@ impl FileBackedMetastore {
         index_uid: &IndexUid,
         mutate_fn: impl FnOnce(&mut FileBackedIndex) -> MetastoreResult<MutationOccurred<T>>,
     ) -> MetastoreResult<T> {
+        let storage = &*self.storage;
+        self.mutate_with_put(index_uid, mutate_fn, |index| async move {
+            put_index(storage, &index).await?;
+            Ok(index)
+        })
+        .await
+    }
+
+    async fn mutate_with_put<T, F, Fut>(
+        &self,
+        index_uid: &IndexUid,
+        mutate_fn: impl FnOnce(&mut FileBackedIndex) -> MetastoreResult<MutationOccurred<T>>,
+        put_fn: F,
+    ) -> MetastoreResult<T>
+    where
+        F: FnOnce(FileBackedIndex) -> Fut,
+        Fut: std::future::Future<Output = MetastoreResult<FileBackedIndex>>,
+    {
         let index_id = &index_uid.index_id;
         let mut locked_index = self.get_locked_index(index_id).await?;
         if locked_index.index_uid() != index_uid {
@@ -224,11 +277,14 @@ impl FileBackedMetastore {
             }
         };
         locked_index.set_recently_modified();
+        // If this future is dropped while `put_index` is in flight, storage may already have
+        // committed `index`. Mark the cached entry discarded on drop so the next access reloads
+        // from storage instead of cloning stale metadata.
+        let discard_guard = DiscardOnDrop::new(locked_index);
 
-        let put_result = put_index(&*self.storage, &index).await;
-        match put_result {
-            Ok(()) => {
-                locked_index.replace(index);
+        match put_fn(index).await {
+            Ok(index) => {
+                discard_guard.commit(index);
                 Ok(value)
             }
             Err(error) => {
@@ -236,21 +292,30 @@ impl FileBackedMetastore {
                 // whether the content was written or not.
                 //
                 // Just to be sure, let's discard the cache.
-                let mut state_wlock_guard = self.state.write().await;
-
-                // At this point, we hold both locks.
-                state_wlock_guard.indexes.insert(
-                    index_id.to_string(),
-                    LazyIndexStatus::Active(LazyFileBackedIndex::new(
-                        self.storage.clone(),
-                        index_id.to_string(),
-                        self.polling_interval_opt,
-                        None,
-                    )),
-                );
-                locked_index.discarded = true;
+                let index_mutex = discard_guard.discard();
+                self.evict_discarded_index(index_id, &index_mutex).await;
                 Err(error)
             }
+        }
+    }
+
+    async fn evict_discarded_index(
+        &self,
+        index_id: &str,
+        discarded_index: &Arc<Mutex<FileBackedIndex>>,
+    ) {
+        let mut state_wlock_guard = self.state.write().await;
+        if let Some(LazyIndexStatus::Active(lazy_index)) =
+            state_wlock_guard.indexes.get_mut(index_id)
+            && lazy_index.is_same_index(discarded_index)
+        {
+            let previous_polling_task = lazy_index.abort_and_take_polling_task();
+            *lazy_index = LazyFileBackedIndex::new_after_eviction(
+                self.storage.clone(),
+                index_id.to_string(),
+                self.polling_interval_opt,
+                previous_polling_task,
+            );
         }
     }
 
@@ -298,6 +363,9 @@ impl FileBackedMetastore {
             if !locked_index.discarded {
                 return Ok(locked_index);
             }
+            let discarded_index = OwnedMutexGuard::mutex(&locked_index).clone();
+            drop(locked_index);
+            self.evict_discarded_index(index_id, &discarded_index).await;
         }
     }
 
@@ -615,8 +683,13 @@ impl MetastoreService for FileBackedMetastore {
             }
             return Err(error);
         }
-        // Evict the index before deleting it so that in-flight polls are discarded.
-        drop(index_state_opt);
+        // Evict the index and wait for its aborted polling task before deleting it so that
+        // in-flight polls cannot race with deletion or subsequent reads.
+        if let Some(LazyIndexStatus::Active(mut lazy_index)) = index_state_opt
+            && let Some(polling_task) = lazy_index.abort_and_take_polling_task()
+        {
+            let _ = polling_task.await;
+        }
 
         let delete_result = delete_index(&*self.storage, index_id).await;
 
@@ -2435,5 +2508,137 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_canceled_mutation_does_not_get_overwritten_by_later_mutation() {
+        let index_id = "test-index";
+        let storage = Arc::new(RamStorage::default());
+        let metastore =
+            FileBackedMetastore::try_new(storage.clone(), Some(Duration::from_millis(10)))
+                .await
+                .unwrap();
+
+        let index_config = IndexConfig::for_test(index_id, "ram:///indexes/test-index");
+        let index_uid = metastore
+            .create_index(CreateIndexRequest::try_from_index_config(&index_config).unwrap())
+            .await
+            .unwrap()
+            .index_uid()
+            .clone();
+
+        // Commit `split-1` to storage, then pause before `mutate` returns and cancel the task.
+        let (put_committed_tx, put_committed_rx) = tokio::sync::oneshot::channel();
+        let metastore_clone = metastore.clone();
+        let index_uid_clone = index_uid.clone();
+        let storage_clone = storage.clone();
+        let canceled_mutation = tokio::spawn(async move {
+            let split_1 = SplitMetadata::for_test("split-1".into());
+            let _ = metastore_clone
+                .mutate_with_put(
+                    &index_uid_clone,
+                    |index| {
+                        index.stage_split(split_1)?;
+                        Ok(MutationOccurred::Yes(()))
+                    },
+                    |index| async move {
+                        put_index(&*storage_clone, &index).await?;
+                        let _ = put_committed_tx.send(());
+                        futures::future::pending::<()>().await;
+                        Ok(index)
+                    },
+                )
+                .await;
+        });
+
+        put_committed_rx.await.unwrap();
+        canceled_mutation.abort();
+        let _ = canceled_mutation.await;
+
+        // A subsequent mutation must reload from storage instead of cloning stale cache and
+        // overwriting `split-1`.
+        let split_2 = SplitMetadata::for_test("split-2".into());
+        let request =
+            StageSplitsRequest::try_from_split_metadata(index_uid.clone(), &split_2).unwrap();
+        metastore.stage_splits(request).await.unwrap();
+
+        let list_splits_request =
+            ListSplitsRequest::try_from_list_splits_query(&ListSplitsQuery::for_index(index_uid))
+                .unwrap();
+        let mut split_ids: Vec<String> = metastore
+            .list_splits(list_splits_request)
+            .await
+            .unwrap()
+            .collect_splits()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|split| split.split_id().to_string())
+            .collect();
+        split_ids.sort();
+        assert_eq!(split_ids, vec!["split-1", "split-2"]);
+    }
+
+    #[tokio::test]
+    async fn test_put_error_after_commit_recovers_committed_metadata_with_polling() {
+        let index_id = "test-index";
+        let ram_storage = RamStorage::default();
+        let ram_for_put = ram_storage.clone();
+        let ram_for_get = ram_storage.clone();
+        let fail_next_index_put = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_flag_for_put = fail_next_index_put.clone();
+
+        let mut mock_storage = MockStorage::default();
+        mock_storage
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///indexes"));
+        mock_storage.expect_exists().returning(|_| Ok(false));
+        mock_storage
+            .expect_put()
+            .returning(move |path, put_payload| {
+                block_on(ram_for_put.put(path, put_payload))?;
+                if path == metastore_filepath(index_id)
+                    && fail_flag_for_put.swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return Err(StorageErrorKind::Io
+                        .with_error(anyhow::anyhow!("injected error after commit")));
+                }
+                Ok(())
+            });
+        mock_storage
+            .expect_get_all()
+            .returning(move |path| block_on(ram_for_get.get_all(path)));
+
+        let metastore =
+            FileBackedMetastore::try_new(Arc::new(mock_storage), Some(Duration::from_millis(10)))
+                .await
+                .unwrap();
+
+        let index_config = IndexConfig::for_test(index_id, "ram:///indexes/test-index");
+        let index_uid = metastore
+            .create_index(CreateIndexRequest::try_from_index_config(&index_config).unwrap())
+            .await
+            .unwrap()
+            .index_uid()
+            .clone();
+
+        fail_next_index_put.store(true, std::sync::atomic::Ordering::Release);
+        let split_1 = SplitMetadata::for_test("split-1".into());
+        let stage_request =
+            StageSplitsRequest::try_from_split_metadata(index_uid.clone(), &split_1).unwrap();
+        metastore.stage_splits(stage_request).await.unwrap_err();
+
+        let list_splits_request =
+            ListSplitsRequest::try_from_list_splits_query(&ListSplitsQuery::for_index(index_uid))
+                .unwrap();
+        let splits = metastore
+            .list_splits(list_splits_request)
+            .await
+            .unwrap()
+            .collect_splits()
+            .await
+            .unwrap();
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].split_id(), "split-1");
     }
 }
