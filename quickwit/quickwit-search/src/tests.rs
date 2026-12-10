@@ -1249,6 +1249,16 @@ async fn phrase_query_leaf_search_with_config(
     index_id: &str,
     searcher_config: SearcherConfig,
 ) -> LeafSearchResponse {
+    let searcher_context = SearcherContext::new_without_invoker(searcher_config, None);
+    phrase_query_leaf_search_with_context(index_id, searcher_context).await
+}
+
+/// Indexes 1,000 documents in a single split, and runs a phrase query leaf search on it with
+/// `searcher_context`.
+async fn phrase_query_leaf_search_with_context(
+    index_id: &str,
+    searcher_context: SearcherContext,
+) -> LeafSearchResponse {
     let doc_mapping_yaml = r#"
             field_mappings:
               - name: body
@@ -1280,9 +1290,8 @@ async fn phrase_query_leaf_search_with_config(
         max_hits: 10,
         ..Default::default()
     });
-    let searcher_context = Arc::new(SearcherContext::new_without_invoker(searcher_config, None));
     let leaf_search_response = single_doc_mapping_leaf_search(
-        searcher_context,
+        Arc::new(searcher_context),
         request,
         test_sandbox.storage(),
         splits_offsets,
@@ -1315,6 +1324,28 @@ async fn test_leaf_search_fails_when_warmup_exceeds_split_max_allocation() {
         "unexpected split error: {split_error}"
     );
     // Running out of warmup memory is not retried on another searcher.
+    assert!(!leaf_search_response.failed_splits[0].retryable_error);
+}
+
+#[tokio::test]
+async fn test_leaf_search_fails_when_split_exceeds_max_num_storage_requests() {
+    let mut searcher_context =
+        SearcherContext::new_without_invoker(SearcherConfig::default(), None);
+    // Opening the split fetches the footer and the hotcache in 1 request. The warmup needs more.
+    searcher_context.split_search_max_num_storage_requests = 1;
+    let leaf_search_response = phrase_query_leaf_search_with_context(
+        "leaf_search_split_max_num_storage_requests",
+        searcher_context,
+    )
+    .await;
+
+    assert_eq!(leaf_search_response.failed_splits.len(), 1);
+    let split_error = &leaf_search_response.failed_splits[0].error;
+    assert!(
+        split_error.contains("too many storage read requests"),
+        "unexpected split error: {split_error}"
+    );
+    // Going over the storage request limit is not retried on another searcher.
     assert!(!leaf_search_response.failed_splits[0].retryable_error);
 }
 
