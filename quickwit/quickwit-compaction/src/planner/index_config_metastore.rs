@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use quickwit_config::{IndexConfig, build_doc_mapper};
 use quickwit_indexing::merge_policy::{MergePolicy, merge_policy_from_settings};
@@ -25,9 +24,6 @@ use quickwit_proto::types::{DocMappingUid, IndexUid};
 use tracing::error;
 
 use crate::planner::metrics::{METASTORE_ERRORS, OPERATION};
-
-const MAX_UNKNOWN_DOC_MAPPING_UIDS: usize = 1024;
-pub(crate) const UNKNOWN_DOC_MAPPING_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 struct CachedDocMapping {
@@ -40,8 +36,9 @@ struct CachedDocMapping {
 pub struct IndexEntry {
     config: IndexConfig,
     merge_policy: Arc<dyn MergePolicy>,
-    doc_mappings: HashMap<DocMappingUid, CachedDocMapping>,
-    unknown_doc_mapping_uids: HashMap<DocMappingUid, Instant>,
+    // This map grows unboundedly, which is acceptable because doc mappings change infrequently
+    // and removed mappings never come back.
+    doc_mappings: HashMap<DocMappingUid, Option<CachedDocMapping>>,
 }
 
 impl IndexEntry {
@@ -58,18 +55,20 @@ impl IndexEntry {
     }
 
     pub fn has_doc_mapping(&self, doc_mapping_uid: &DocMappingUid) -> bool {
-        self.doc_mappings.contains_key(doc_mapping_uid)
+        matches!(self.doc_mappings.get(doc_mapping_uid), Some(Some(_)))
     }
 
     pub fn doc_mapping_json_for(&self, doc_mapping_uid: &DocMappingUid) -> Option<String> {
         self.doc_mappings
             .get(doc_mapping_uid)
+            .and_then(|cached| cached.as_ref())
             .map(|cached| cached.doc_mapping_json.clone())
     }
 
     pub fn search_settings_json_for(&self, doc_mapping_uid: &DocMappingUid) -> Option<String> {
         self.doc_mappings
             .get(doc_mapping_uid)
+            .and_then(|cached| cached.as_ref())
             .map(|cached| cached.search_settings_json.clone())
     }
 
@@ -114,7 +113,6 @@ impl IndexConfigMetastore {
         &mut self,
         index_uid: &IndexUid,
         doc_mapping_uid: &DocMappingUid,
-        now: Instant,
     ) -> anyhow::Result<()> {
         let response = self
             .metastore_client
@@ -154,62 +152,43 @@ impl IndexConfigMetastore {
                 config: index_metadata.index_config.clone(),
                 merge_policy: merge_policy.clone(),
                 doc_mappings: HashMap::new(),
-                unknown_doc_mapping_uids: HashMap::new(),
             });
         entry.config = index_metadata.index_config;
         entry.merge_policy = merge_policy;
-        entry.doc_mappings.insert(fetched_uid, cached_doc_mapping);
-        entry.unknown_doc_mapping_uids.remove(&fetched_uid);
-        if !entry.doc_mappings.contains_key(doc_mapping_uid) {
-            if entry.unknown_doc_mapping_uids.len() >= MAX_UNKNOWN_DOC_MAPPING_UIDS {
-                entry
-                    .unknown_doc_mapping_uids
-                    .retain(|_, retry_at| now < *retry_at);
-            }
-            if entry.unknown_doc_mapping_uids.contains_key(doc_mapping_uid)
-                || entry.unknown_doc_mapping_uids.len() < MAX_UNKNOWN_DOC_MAPPING_UIDS
-            {
-                entry
-                    .unknown_doc_mapping_uids
-                    .insert(*doc_mapping_uid, now + UNKNOWN_DOC_MAPPING_RETRY_INTERVAL);
-            }
-        }
+        entry
+            .doc_mappings
+            .insert(fetched_uid, Some(cached_doc_mapping));
+        entry.doc_mappings.entry(*doc_mapping_uid).or_insert(None);
         Ok(())
     }
 
     /// Gets the index entry, fetching from the metastore if `doc_mapping_uid`
-    /// has not been observed yet or its negative cache entry has expired.
-    #[cfg(test)]
+    /// has not been looked up yet.
     pub async fn get_or_fetch(
         &mut self,
         index_uid: &IndexUid,
         doc_mapping_uid: &DocMappingUid,
     ) -> anyhow::Result<&IndexEntry> {
-        self.get_or_fetch_at(index_uid, doc_mapping_uid, Instant::now())
-            .await
-    }
-
-    pub(crate) async fn get_or_fetch_at(
-        &mut self,
-        index_uid: &IndexUid,
-        doc_mapping_uid: &DocMappingUid,
-        now: Instant,
-    ) -> anyhow::Result<&IndexEntry> {
         let should_fetch = match self.indexes.get(index_uid) {
-            Some(entry) => {
-                !entry.doc_mappings.contains_key(doc_mapping_uid)
-                    && match entry.unknown_doc_mapping_uids.get(doc_mapping_uid) {
-                        Some(retry_at) => now >= *retry_at,
-                        None => true,
-                    }
-            }
+            Some(entry) => !entry.doc_mappings.contains_key(doc_mapping_uid),
             None => true,
         };
         if should_fetch {
-            self.fetch_index_config(index_uid, doc_mapping_uid, now)
-                .await?;
+            self.fetch_index_config(index_uid, doc_mapping_uid).await?;
         }
         Ok(&self.indexes[index_uid])
+    }
+
+    pub fn unavailable_doc_mapping_uids(&self) -> HashSet<DocMappingUid> {
+        self.indexes
+            .values()
+            .flat_map(|entry| {
+                entry
+                    .doc_mappings
+                    .iter()
+                    .filter_map(|(uid, cached)| cached.is_none().then_some(*uid))
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -469,65 +448,9 @@ mod tests {
         // Second lookup for the same missing UID does not re-query metastore.
         let entry = store.get_or_fetch(&index_uid, &uid_missing).await.unwrap();
         assert!(entry.doc_mapping_json_for(&uid_missing).is_none());
-    }
-
-    #[tokio::test]
-    async fn test_rechecks_unknown_doc_mapping_uid_after_ttl() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let uid_v2 = DocMappingUid::for_test(2);
-        let uid_v1 = DocMappingUid::for_test(1);
-
-        let mut meta_v2 = test_index_metadata();
-        meta_v2.index_config.doc_mapping.doc_mapping_uid = uid_v2;
-        let resp_v2 = test_index_metadata_response(&meta_v2);
-
-        let mut meta_v1 = test_index_metadata();
-        meta_v1.index_config.doc_mapping.doc_mapping_uid = uid_v1;
-        let resp_v1 = test_index_metadata_response(&meta_v1);
-
-        let index_uid = meta_v2.index_uid.clone();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = calls.clone();
-
-        let mut mock = MockMetastoreService::new();
-        mock.expect_index_metadata().times(2).returning(move |_| {
-            match calls_clone.fetch_add(1, Ordering::Relaxed) {
-                0 => Ok(resp_v2.clone()),
-                _ => Ok(resp_v1.clone()),
-            }
-        });
-
-        let mut store = IndexConfigMetastore::new(MetastoreServiceClient::from_mock(mock));
-        let start = Instant::now();
-
-        let entry = store
-            .get_or_fetch_at(&index_uid, &uid_v1, start)
-            .await
-            .unwrap();
-        assert!(!entry.has_doc_mapping(&uid_v1));
-
-        // Before TTL expires, cached miss avoids another RPC.
-        let entry = store
-            .get_or_fetch_at(
-                &index_uid,
-                &uid_v1,
-                start + UNKNOWN_DOC_MAPPING_RETRY_INTERVAL - Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-        assert!(!entry.has_doc_mapping(&uid_v1));
-
-        // After TTL expires, schema rollback to uid_v1 is discovered.
-        let entry = store
-            .get_or_fetch_at(
-                &index_uid,
-                &uid_v1,
-                start + UNKNOWN_DOC_MAPPING_RETRY_INTERVAL,
-            )
-            .await
-            .unwrap();
-        assert!(entry.has_doc_mapping(&uid_v1));
+        assert_eq!(
+            store.unavailable_doc_mapping_uids(),
+            HashSet::from([uid_missing])
+        );
     }
 }
