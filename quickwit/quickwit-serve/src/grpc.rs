@@ -60,10 +60,10 @@ pub(crate) async fn start_grpc_server(
     let mut server = Server::builder();
 
     if let Some(max_connection_age) = &grpc_config.max_connection_age {
-        server = server.max_connection_age(**max_connection_age);
+        server = server.max_connection_age(max_connection_age.as_duration());
 
         if let Some(max_connection_age_grace) = &grpc_config.max_connection_age_grace {
-            server = server.max_connection_age_grace(**max_connection_age_grace);
+            server = server.max_connection_age_grace(max_connection_age_grace.as_duration());
         }
     }
     let cluster_grpc_service = cluster_grpc_server(services.cluster.clone());
