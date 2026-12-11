@@ -128,12 +128,16 @@ pub(crate) async fn compute_cluster_change_events(
         };
     }
     for cluster_event in &cluster_events {
-        if let ClusterChange::Add(ready_node) = cluster_event {
-            for other_node in find_ready_nodes_sharing_grpc_addr(ready_node, previous_nodes) {
+        // Skips `Add` events superseded later in the batch by a newer generation of the same node.
+        if let ClusterChange::Add(added_node) = cluster_event
+            && let Some(previous_node) = previous_nodes.get(&added_node.node_id)
+            && previous_node.chitchat_id() == added_node.chitchat_id()
+        {
+            for other_node in find_ready_nodes_sharing_grpc_addr(previous_node, previous_nodes) {
                 error!(
                     "nodes `{}` and `{}` advertise the same gRPC address: the address of a dead \
                      node was likely reused before Chitchat declared it dead",
-                    other_node.node_id, ready_node.node_id,
+                    other_node.node_id, previous_node.node_id,
                 );
                 GRPC_ADDRESS_REUSE_TOTAL.inc();
             }
@@ -1058,7 +1062,26 @@ pub(crate) mod tests {
         let self_chitchat_id = ChitchatId::for_local_test(1234);
         let channel_factory = for_test::channel_factory_for_test();
 
-        // Both nodes advertise the default gRPC address of `NodeStateBuilder`.
+        let summarize = |events: Vec<ClusterChange>| -> Vec<String> {
+            events
+                .into_iter()
+                .map(|event| {
+                    let (verb, node) = match event {
+                        ClusterChange::Add(node) => ("add", node),
+                        ClusterChange::Update { updated, .. } => ("update", updated),
+                        ClusterChange::Remove(node) => ("remove", node),
+                    };
+                    format!(
+                        "{verb} {}:{}",
+                        node.node_id,
+                        node.chitchat_id().generation_id
+                    )
+                })
+                .collect()
+        };
+
+        // A replacement node reuses the gRPC address of a dead node. Both nodes advertise the
+        // default gRPC address of `NodeStateBuilder`.
         let dead_chitchat_id = ChitchatId::new("searcher-a", 1, ([127, 0, 0, 1], 7280).into());
         let replacement_chitchat_id =
             ChitchatId::new("searcher-b", 2, ([127, 0, 0, 1], 7280).into());
@@ -1068,16 +1091,6 @@ pub(crate) mod tests {
             .with_key_value("my-key", "my-value")
             .build();
 
-        let summarize = |events: Vec<ClusterChange>| -> Vec<String> {
-            events
-                .into_iter()
-                .map(|event| match event {
-                    ClusterChange::Add(node) => format!("add {}", node.node_id),
-                    ClusterChange::Update { updated, .. } => format!("update {}", updated.node_id),
-                    ClusterChange::Remove(node) => format!("remove {}", node.node_id),
-                })
-                .collect()
-        };
         let mut previous_nodes = BTreeMap::new();
         let node_states = [
             BTreeMap::new(),
@@ -1097,11 +1110,11 @@ pub(crate) mod tests {
             BTreeMap::from_iter([(replacement_chitchat_id.clone(), ready_node_state.clone())]),
         ];
         let expected_events: [&[&str]; 4] = [
-            &["add searcher-a"],
+            &["add searcher-a:1"],
             &[],
             // The dead node is only reported, not evicted.
-            &["add searcher-b"],
-            &["remove searcher-a"],
+            &["add searcher-b:2"],
+            &["remove searcher-a:1"],
         ];
         let expected_nodes_sharing_grpc_addr: [&[&str]; 4] = [&[], &[], &["searcher-a"], &[]];
 
@@ -1137,5 +1150,52 @@ pub(crate) mod tests {
                 .unwrap_or_default();
             assert_eq!(node_ids, expected_node_ids);
         }
+
+        // In a single batch, `searcher-a` restarts at a new address and `searcher-b` takes over the
+        // address of its first generation. The first generation is superseded, so this is not a
+        // reuse.
+        let reused_grpc_addr: SocketAddr = "10.0.0.1:7281".parse().unwrap();
+        let ready_node_state_at = |grpc_advertise_addr: SocketAddr| -> NodeState {
+            NodeStateBuilder::default()
+                .with_grpc_advertise_addr(grpc_advertise_addr)
+                .with_readiness(true)
+                .build()
+        };
+        let new_node_states = BTreeMap::from_iter([
+            (
+                ChitchatId::new("searcher-a", 1, ([127, 0, 0, 1], 7280).into()),
+                ready_node_state_at(reused_grpc_addr),
+            ),
+            (
+                ChitchatId::new("searcher-a", 2, ([127, 0, 0, 1], 7280).into()),
+                ready_node_state_at("10.0.0.2:7281".parse().unwrap()),
+            ),
+            (
+                ChitchatId::new("searcher-b", 1, ([127, 0, 0, 1], 7280).into()),
+                ready_node_state_at(reused_grpc_addr),
+            ),
+        ]);
+        let mut previous_nodes = BTreeMap::new();
+        let num_reuses_before = GRPC_ADDRESS_REUSE_TOTAL.get();
+
+        let events = compute_cluster_change_events(
+            &cluster_id,
+            &self_chitchat_id,
+            &mut previous_nodes,
+            &BTreeMap::new(),
+            &new_node_states,
+            &channel_factory,
+        )
+        .await;
+        assert_eq!(
+            summarize(events),
+            [
+                "add searcher-a:1",
+                "remove searcher-a:1",
+                "add searcher-a:2",
+                "add searcher-b:1",
+            ]
+        );
+        assert_eq!(GRPC_ADDRESS_REUSE_TOTAL.get(), num_reuses_before);
     }
 }
