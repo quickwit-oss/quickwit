@@ -48,7 +48,9 @@ use tracing::{debug, error, info, instrument, warn};
 use crate::actors::Packager;
 use crate::controlled_directory::ControlledDirectory;
 use crate::merge_policy::{MergeOperationType, MergeSource};
-use crate::models::{IndexedSplit, IndexedSplitBatch, MergeScratch, PublishLock, SplitAttrs};
+use crate::models::{
+    IndexedSplit, IndexedSplitBatch, MergeScratch, PublishLock, SplitAttrs, SplitBatchContext,
+};
 use crate::no_fsync_mmap_directory::open_split_scratch_directory;
 
 #[derive(Clone)]
@@ -174,10 +176,12 @@ impl Handler<MergeScratch> for MergeExecutor {
                 &self.merge_packager_mailbox,
                 IndexedSplitBatch {
                     splits: vec![indexed_split],
-                    checkpoint_delta_opt: Default::default(),
-                    publish_lock: PublishLock::default(),
-                    batch_parent_span,
-                    merge_task_opt,
+                    context: SplitBatchContext {
+                        checkpoint_delta_opt: None,
+                        publish_lock: PublishLock::default(),
+                        merge_task_opt,
+                        batch_parent_span,
+                    },
                 },
             )
             .await?;
