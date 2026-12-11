@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::time::Duration;
 
@@ -49,6 +50,10 @@ const SCAN_PAGE_SIZE: usize = 5_000;
 /// Cap on the size of the `excluded_split_ids` list we send to the metastore.
 /// It's a sanity max rather than some invariant.
 const MAX_EXCLUDED_SPLIT_IDS: usize = 50_000;
+
+/// Cap on sequential pages fetched in a single tick when tracked/quarantined splits overflow
+/// `MAX_EXCLUDED_SPLIT_IDS` and fill the leading metastore page.
+const MAX_SCAN_OVERFLOW_PAGES: usize = 16;
 
 #[derive(Debug)]
 pub struct CompactionPlanner {
@@ -194,35 +199,81 @@ impl CompactionPlanner {
     }
 
     async fn scan_metastore(&self) -> Result<Vec<Split>> {
-        let excluded_split_ids = self.state.tracked_split_ids(MAX_EXCLUDED_SPLIT_IDS);
-        let query = ListSplitsQuery::for_all_indexes()
-            .with_split_state(SplitState::Published)
-            .retain_immature(OffsetDateTime::now_utc())
-            .sort_by_maturity_timestamp()
-            .with_limit(SCAN_PAGE_SIZE)
-            .with_excluded_split_ids(excluded_split_ids);
-        let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
-        let splits = self
-            .metastore
-            .list_splits(request)
+        self.scan_metastore_with_limits(SCAN_PAGE_SIZE, MAX_EXCLUDED_SPLIT_IDS)
             .await
-            .inspect_err(|error| {
-                error!(%error, "failed to list splits from metastore");
-                let labels = label_values!(OPERATION => "scan");
-                counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-            })?
-            .collect_splits()
-            .await
-            .inspect_err(|error| {
-                error!(%error, "failed to deserialize splits from metastore");
-                let labels = label_values!(OPERATION => "collect_splits");
-                counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-            })?;
-        emit_metastore_scan_metrics(&splits);
-        Ok(splits)
+    }
+
+    async fn scan_metastore_with_limits(
+        &self,
+        page_size: usize,
+        max_excluded_split_ids: usize,
+    ) -> Result<Vec<Split>> {
+        let excluded_split_ids = self.state.tracked_split_ids(max_excluded_split_ids);
+        let now = OffsetDateTime::now_utc();
+        let mut collected = Vec::new();
+        let mut seen_split_ids = HashSet::new();
+        let mut offset = 0;
+
+        for _ in 0..MAX_SCAN_OVERFLOW_PAGES {
+            let mut query = ListSplitsQuery::for_all_indexes()
+                .with_split_state(SplitState::Published)
+                .retain_immature(now)
+                .sort_by_maturity_timestamp()
+                .with_limit(page_size)
+                .with_excluded_split_ids(excluded_split_ids.clone());
+            if offset > 0 {
+                query = query.with_offset(offset);
+            }
+            let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
+            let page_result = async {
+                self.metastore
+                    .list_splits(request)
+                    .await
+                    .inspect_err(|error| {
+                        error!(%error, "failed to list splits from metastore");
+                        let labels = label_values!(OPERATION => "scan");
+                        counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                    })?
+                    .collect_splits()
+                    .await
+                    .inspect_err(|error| {
+                        error!(%error, "failed to deserialize splits from metastore");
+                        let labels = label_values!(OPERATION => "collect_splits");
+                        counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                    })
+            }
+            .await;
+            let page = match page_result {
+                Ok(page) => page,
+                Err(_) if !collected.is_empty() => break,
+                Err(error) => return Err(error.into()),
+            };
+            let page_len = page.len();
+            let mut saw_new_split = false;
+            for split in page {
+                if !seen_split_ids.insert(split.split_metadata.split_id.clone()) {
+                    continue;
+                }
+                saw_new_split = true;
+                if !self
+                    .state
+                    .is_split_tracked(split.split_metadata.split_id.as_str())
+                {
+                    collected.push(split);
+                }
+            }
+            if page_len < page_size || collected.len() >= page_size || !saw_new_split {
+                break;
+            }
+            offset += page_len;
+        }
+        collected.truncate(page_size);
+        emit_metastore_scan_metrics(&collected);
+        Ok(collected)
     }
 
     async fn scan_and_plan(&mut self) -> Result<()> {
+        self.state.release_expired_backoffs();
         let new_splits = self.scan_metastore().await?;
         self.ingest_splits(new_splits).await;
         self.run_merge_policies();
@@ -310,7 +361,7 @@ fn build_task_assignment(
 mod tests {
     use std::collections::HashSet;
     use std::ops::Bound;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test};
     use quickwit_common::ServiceStream;
@@ -578,11 +629,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_failed_task_is_retracked_on_next_scan() {
-        // After a worker reports failure (or times out), planner-local
-        // tracking is cleared. Because there is no cursor, the next scan
-        // rediscovers the still-Published, still-immature splits and
-        // re-tracks them.
+    async fn test_failed_task_is_retracked_after_backoff_and_quarantined() {
+        // After a worker reports failure (or times out), the splits enter
+        // exponential backoff so they are not re-planned immediately. Once the
+        // backoff expires, the next scan rediscovers them until they reach
+        // MAX_COMPACTION_FAILURES and are quarantined.
         let index_metadata = test_index_metadata_with_merge_factor_2();
         let index_metadata_response = test_index_metadata_response(&index_metadata);
         let index_uid = index_metadata.index_uid.clone();
@@ -594,8 +645,18 @@ mod tests {
         let splits_clone = splits.clone();
 
         let mut mock = MockMetastoreService::new();
-        mock.expect_list_splits().returning(move |_| {
-            let response = ListSplitsResponse::try_from_splits(splits_clone.clone()).unwrap();
+        mock.expect_list_splits().returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            let remaining: Vec<Split> = splits_clone
+                .iter()
+                .filter(|s| {
+                    !query
+                        .excluded_split_ids
+                        .contains(&s.split_metadata.split_id)
+                })
+                .cloned()
+                .collect();
+            let response = ListSplitsResponse::try_from_splits(remaining).unwrap();
             Ok(ServiceStream::from(vec![Ok(response)]))
         });
         mock.expect_index_metadata()
@@ -607,27 +668,37 @@ mod tests {
         );
         let node_id = NodeId::from_str("worker-1");
 
-        planner.scan_and_plan().await.unwrap();
-        let assignments = planner.assign_tasks(&node_id, 10);
-        assert_eq!(assignments.len(), 1);
-        let task_id = assignments[0].task_id.clone();
-        assert!(planner.state.is_split_tracked("s1"));
-        assert!(planner.state.is_split_tracked("s2"));
+        for attempt in 1..=crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+            planner.scan_and_plan().await.unwrap();
+            let assignments = planner.assign_tasks(&node_id, 10);
+            assert_eq!(assignments.len(), 1);
+            let task_id = assignments[0].task_id.clone();
 
-        // Worker reports failure; planner forgets the splits.
+            planner
+                .state
+                .process_failures(&[quickwit_proto::compaction::CompactionFailure {
+                    task_id,
+                    error_message: "boom".to_string(),
+                }]);
+            // Immediately after failure, splits are backed off and excluded from scans.
+            planner.scan_and_plan().await.unwrap();
+            assert!(planner.assign_tasks(&node_id, 10).is_empty());
+
+            if attempt < crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+                let backoff = crate::planner::compaction_state::INITIAL_FAILURE_BACKOFF
+                    .saturating_mul(2u32.saturating_pow(attempt - 1));
+                planner
+                    .state
+                    .release_expired_backoffs_at(Instant::now() + backoff);
+            }
+        }
+
+        // Even after a long wait, quarantined splits are not re-assigned.
         planner
             .state
-            .process_failures(&[quickwit_proto::compaction::CompactionFailure {
-                task_id,
-                error_message: "boom".to_string(),
-            }]);
-        assert!(!planner.state.is_split_tracked("s1"));
-        assert!(!planner.state.is_split_tracked("s2"));
-
-        // Next scan rediscovers them and re-tracks them.
+            .release_expired_backoffs_at(Instant::now() + Duration::from_hours(24));
         planner.scan_and_plan().await.unwrap();
-        assert!(planner.state.is_split_tracked("s1"));
-        assert!(planner.state.is_split_tracked("s2"));
+        assert!(planner.assign_tasks(&node_id, 10).is_empty());
     }
 
     /// Helper: creates a planner with merge_factor=2, ingests the given splits,
@@ -792,5 +863,127 @@ mod tests {
 
         drop(new_indexer_1);
         drop(new_indexer_2);
+    }
+
+    #[tokio::test]
+    async fn test_scan_metastore_paginates_past_unexcluded_quarantined_splits() {
+        let index_metadata = test_index_metadata_with_merge_factor_2();
+        let index_uid = index_metadata.index_uid.clone();
+
+        let tracked_1 = test_split("tracked-1", &index_uid, 100);
+        let tracked_2 = test_split("tracked-2", &index_uid, 200);
+        let quar_1 = test_split("quar-1", &index_uid, 300);
+        let quar_2 = test_split("quar-2", &index_uid, 400);
+        let fresh_1 = test_split("fresh-1", &index_uid, 500);
+        let fresh_2 = test_split("fresh-2", &index_uid, 600);
+        let all_splits = [
+            tracked_1.clone(),
+            tracked_2.clone(),
+            quar_1,
+            quar_2,
+            fresh_1,
+            fresh_2,
+        ];
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            let offset = query.offset.unwrap_or(0);
+            let limit = query.limit.unwrap_or(usize::MAX);
+            let page: Vec<Split> = all_splits
+                .iter()
+                .filter(|s| {
+                    !query
+                        .excluded_split_ids
+                        .contains(&s.split_metadata.split_id)
+                })
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect();
+            let response = ListSplitsResponse::try_from_splits(page).unwrap();
+            Ok(ServiceStream::from(vec![Ok(response)]))
+        });
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+        planner.state.track_split(tracked_1.split_metadata);
+        planner.state.track_split(tracked_2.split_metadata);
+        let node_id = NodeId::from_str("worker-1");
+        for q in ["quar-1", "quar-2"] {
+            for attempt in 1..=crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+                let task_id = format!("{q}-{attempt}");
+                planner.state.record_assignment(
+                    task_id.clone(),
+                    HashSet::from([quickwit_proto::types::SplitId::from(q)]),
+                    node_id.clone(),
+                );
+                planner
+                    .state
+                    .process_failures(&[quickwit_proto::compaction::CompactionFailure {
+                        task_id,
+                        error_message: "boom".to_string(),
+                    }]);
+            }
+        }
+
+        // Only 2 excluded IDs fit, leaving quar-1 and quar-2 unexcluded at the front of the scan.
+        let scanned = planner.scan_metastore_with_limits(2, 2).await.unwrap();
+        let scanned_ids: Vec<&str> = scanned
+            .iter()
+            .map(|s| s.split_metadata.split_id.as_str())
+            .collect();
+        assert_eq!(scanned_ids, vec!["fresh-1", "fresh-2"]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_metastore_preserves_collected_splits_when_overflow_page_fails() {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let quar_1 = test_split("quar-1", &index_uid, 100);
+        let fresh_1 = test_split("fresh-1", &index_uid, 200);
+        let first_page = vec![quar_1, fresh_1];
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().times(2).returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            if query.offset.unwrap_or(0) == 0 {
+                let response = ListSplitsResponse::try_from_splits(first_page.clone()).unwrap();
+                Ok(ServiceStream::from(vec![Ok(response)]))
+            } else {
+                Err(MetastoreError::Internal {
+                    message: "transient error".to_string(),
+                    cause: String::new(),
+                })
+            }
+        });
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+        let node_id = NodeId::from_str("worker-1");
+        for attempt in 1..=crate::planner::compaction_state::MAX_COMPACTION_FAILURES {
+            let task_id = format!("quar-1-{attempt}");
+            planner.state.record_assignment(
+                task_id.clone(),
+                HashSet::from([quickwit_proto::types::SplitId::from("quar-1")]),
+                node_id.clone(),
+            );
+            planner
+                .state
+                .process_failures(&[quickwit_proto::compaction::CompactionFailure {
+                    task_id,
+                    error_message: "boom".to_string(),
+                }]);
+        }
+
+        let scanned = planner.scan_metastore_with_limits(2, 0).await.unwrap();
+        let scanned_ids: Vec<&str> = scanned
+            .iter()
+            .map(|s| s.split_metadata.split_id.as_str())
+            .collect();
+        assert_eq!(scanned_ids, vec!["fresh-1"]);
     }
 }
