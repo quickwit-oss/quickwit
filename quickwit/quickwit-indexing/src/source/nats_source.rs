@@ -1034,7 +1034,7 @@ mod nats_broker_tests {
         let checkpoint = batch.checkpoint_delta.get_source_checkpoint();
         source_handle
             .mailbox()
-            .send_message(SuggestTruncate(checkpoint))
+            .send_message(SuggestTruncate::new(checkpoint))
             .await
             .unwrap();
 
@@ -1444,7 +1444,7 @@ mod nats_broker_tests {
         .get_source_checkpoint();
         source_handle
             .mailbox()
-            .send_message(SuggestTruncate(partial_checkpoint))
+            .send_message(SuggestTruncate::new(partial_checkpoint))
             .await
             .unwrap();
 
@@ -1463,7 +1463,7 @@ mod nats_broker_tests {
         let full_checkpoint = batch.checkpoint_delta.get_source_checkpoint();
         source_handle
             .mailbox()
-            .send_message(SuggestTruncate(full_checkpoint))
+            .send_message(SuggestTruncate::new(full_checkpoint))
             .await
             .unwrap();
         wait_for_consumer_ack_state(&mut consumer, 0, 10).await;
@@ -1525,7 +1525,7 @@ mod nats_broker_tests {
         // along with the valid ones.
         source_handle
             .mailbox()
-            .send_message(SuggestTruncate(
+            .send_message(SuggestTruncate::new(
                 batch.checkpoint_delta.get_source_checkpoint(),
             ))
             .await
