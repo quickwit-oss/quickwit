@@ -275,10 +275,14 @@ impl DocProcessorCounter {
             "index" => quickwit_common::metrics::index_label(index).to_string(),
             "docs_processed_status" => outcome
         );
+        let num_docs_metric = counter!(parent: PROCESSED_DOCS_TOTAL, labels: [labels]);
+        let num_bytes_metric = counter!(parent: PROCESSED_BYTES, labels: [labels]);
+        num_docs_metric.inc_by(0);
+        num_bytes_metric.inc_by(0);
         DocProcessorCounter {
             num_docs: Default::default(),
-            num_docs_metric: counter!(parent: PROCESSED_DOCS_TOTAL, labels: [labels]),
-            num_bytes_metric: counter!(parent: PROCESSED_BYTES, labels: [labels]),
+            num_docs_metric,
+            num_bytes_metric,
         }
     }
 

@@ -27,8 +27,7 @@ use quickwit_common::pretty::PrettyDisplay;
 use quickwit_common::rate_limiter::{RateLimiter, RateLimiterSettings};
 use quickwit_common::shared_consts::INGESTER_STATUS_KEY;
 use quickwit_doc_mapper::DocMapper;
-use quickwit_metrics::{gauge, histogram, labels};
-use quickwit_proto::control_plane::AdviseResetShardsResponse;
+use quickwit_metrics::{GaugeGuard, gauge, histogram, labels};
 use quickwit_proto::ingest::ingester::IngesterStatus;
 use quickwit_proto::ingest::{IngestV2Error, IngestV2Result, ShardIds, ShardState};
 use quickwit_proto::types::{DocMappingUid, IndexUid, Position, QueueId, SourceId, split_queue_id};
@@ -52,6 +51,7 @@ pub(super) struct IngesterState {
     // `inner` is a mutex because it's almost always accessed mutably.
     inner: Arc<Mutex<InnerIngesterState>>,
     mrecordlog: Arc<RwLock<Option<MultiRecordLogAsync>>>,
+    persist_gate: Arc<PersistGate>,
     pub status_rx: watch::Receiver<IngesterStatus>,
 }
 
@@ -104,7 +104,10 @@ impl InnerIngesterState {
         self.shards
             .values_mut()
             .filter(|shard| {
-                shard.is_open() && shard.index_uid == *index_uid && shard.source_id == *source_id
+                shard.is_open()
+                    && shard.is_advertisable
+                    && shard.index_uid == *index_uid
+                    && shard.source_id == *source_id
             })
             .map(|shard| (shard.rate_limiter.available_permits(), shard))
             .max_by_key(|(available_permits, _)| *available_permits)
@@ -166,10 +169,12 @@ impl IngesterState {
 
         let inner = Arc::new(Mutex::new(inner));
         let mrecordlog = Arc::new(RwLock::new(None));
+        let persist_gate = Arc::new(PersistGate::default());
 
         Self {
             inner,
             mrecordlog,
+            persist_gate,
             status_rx,
         }
     }
@@ -387,6 +392,12 @@ impl IngesterState {
         Ok(fully_locked_state)
     }
 
+    /// Locks fully for a persist, waiting on the persist gate first. See [`PersistGate`].
+    pub async fn acquire_persist_lock(&self) -> IngestV2Result<FullyLockedIngesterState<'_>> {
+        let _persist_gate_guard = self.persist_gate.acquire().await;
+        self.lock_fully("persist").await
+    }
+
     // Leaks the mrecordlog lock for use in fetch tasks. It's safe to do so because fetch tasks
     // never attempt to lock the inner state.
     pub fn mrecordlog(&self) -> Arc<RwLock<Option<MultiRecordLogAsync>>> {
@@ -397,8 +408,39 @@ impl IngesterState {
         WeakIngesterState {
             inner: Arc::downgrade(&self.inner),
             mrecordlog: Arc::downgrade(&self.mrecordlog),
+            persist_gate: Arc::downgrade(&self.persist_gate),
             status_rx: self.status_rx.clone(),
         }
+    }
+}
+
+/// The state RWLock is a FIFO queue. In cases of high persist traffic, this can starve out fetch
+/// streams and truncations, which are higher priority operations for the node to execute. The
+/// persist gate therefore makes it so that no more than one persist is sitting in the state lock
+/// queue at one time.
+#[derive(Default)]
+pub(super) struct PersistGate {
+    mutex: Mutex<()>,
+}
+
+impl PersistGate {
+    pub async fn acquire(&self) -> PersistGateGuard<'_> {
+        let (guard, acquired_at) = track_acquire_lock("persist", "gate", self.mutex.lock()).await;
+        PersistGateGuard {
+            _guard: guard,
+            acquired_at,
+        }
+    }
+}
+
+pub(super) struct PersistGateGuard<'a> {
+    _guard: MutexGuard<'a, ()>,
+    acquired_at: Instant,
+}
+
+impl Drop for PersistGateGuard<'_> {
+    fn drop(&mut self) {
+        warn_on_long_lock_hold("persist", "gate", self.acquired_at);
     }
 }
 
@@ -506,11 +548,11 @@ where
 {
     let labels = labels!("operation" => operation, "type" => lock_type);
 
-    gauge!(
+    let in_flight_gauge = gauge!(
         parent: crate::ingest_v2::metrics::WAL_ACQUIRE_LOCK_REQUESTS_IN_FLIGHT,
         labels: [labels],
-    )
-    .inc();
+    );
+    let in_flight_gauge_guard = GaugeGuard::new(&in_flight_gauge, 1.0);
 
     let now = Instant::now();
     let guard = acquire_future.await;
@@ -527,11 +569,7 @@ where
             elapsed.pretty_display()
         );
     }
-    gauge!(
-        parent: crate::ingest_v2::metrics::WAL_ACQUIRE_LOCK_REQUESTS_IN_FLIGHT,
-        labels: [labels],
-    )
-    .dec();
+    drop(in_flight_gauge_guard);
     histogram!(
         parent: crate::ingest_v2::metrics::WAL_ACQUIRE_LOCK_REQUEST_DURATION_SECS,
         labels: [labels],
@@ -631,34 +669,13 @@ impl FullyLockedIngesterState<'_> {
         shard.truncation_position_inclusive = truncate_up_to_position_inclusive;
         self.report_wal_usage();
     }
-
-    /// Deletes and truncates the shards as directed by the `advise_reset_shards_response` returned
-    /// by the control plane.
-    pub async fn reset_shards(&mut self, advise_reset_shards_response: &AdviseResetShardsResponse) {
-        info!("resetting shards");
-        for shard_ids in &advise_reset_shards_response.shards_to_delete {
-            for queue_id in shard_ids.queue_ids() {
-                self.delete_shard(&queue_id, "control-plane-reset-shards-rpc")
-                    .await;
-            }
-        }
-        for shard_id_positions in &advise_reset_shards_response.shards_to_truncate {
-            for (queue_id, publish_position) in shard_id_positions.queue_id_positions() {
-                self.truncate_shard(
-                    &queue_id,
-                    publish_position,
-                    "control-plane-reset-shards-rpc",
-                )
-                .await;
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
 pub(super) struct WeakIngesterState {
     inner: Weak<Mutex<InnerIngesterState>>,
     mrecordlog: Weak<RwLock<Option<MultiRecordLogAsync>>>,
+    persist_gate: Weak<PersistGate>,
     status_rx: watch::Receiver<IngesterStatus>,
 }
 
@@ -666,10 +683,12 @@ impl WeakIngesterState {
     pub fn upgrade(&self) -> Option<IngesterState> {
         let inner = self.inner.upgrade()?;
         let mrecordlog = self.mrecordlog.upgrade()?;
+        let persist_gate = self.persist_gate.upgrade()?;
         let status_rx = self.status_rx.clone();
         let state = IngesterState {
             inner,
             mrecordlog,
+            persist_gate,
             status_rx,
         };
         Some(state)
@@ -678,6 +697,8 @@ impl WeakIngesterState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use bytesize::ByteSize;
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test};
     use quickwit_config::service::QuickwitService;
@@ -730,6 +751,51 @@ mod tests {
 
         let error = state.lock_fully("test").await.unwrap_err().to_string();
         assert!(error.contains("failed to initialize ingester"));
+    }
+
+    #[tokio::test]
+    async fn test_acquire_persist_lock_does_not_starve_readers() {
+        let cluster = test_cluster().await;
+        let (_wal_dir, state) = IngesterState::for_test(cluster).await;
+        let num_persists = Arc::new(AtomicUsize::new(0));
+        let state_guard = state.lock_fully("test").await.unwrap();
+
+        for _ in 0..3 {
+            let state = state.clone();
+            let num_persists = num_persists.clone();
+            tokio::spawn(async move {
+                let _state_guard = state.acquire_persist_lock().await.unwrap();
+                num_persists.fetch_add(1, Ordering::Relaxed);
+            });
+            tokio::task::yield_now().await;
+        }
+        let mrecordlog = state.mrecordlog();
+        let reader = tokio::spawn(async move {
+            let _mrecordlog_guard = mrecordlog.read().await;
+            num_persists.load(Ordering::Relaxed)
+        });
+        tokio::task::yield_now().await;
+        drop(state_guard);
+
+        let num_persists_before_read = reader.await.unwrap();
+        assert!(num_persists_before_read <= 1);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_persist_lock_cancelled_wait_releases_gate() {
+        let cluster = test_cluster().await;
+        let (_wal_dir, state) = IngesterState::for_test(cluster).await;
+        let state_guard = state.lock_fully("test").await.unwrap();
+
+        timeout(Duration::from_millis(50), state.acquire_persist_lock())
+            .await
+            .unwrap_err();
+        drop(state_guard);
+
+        timeout(Duration::from_secs(1), state.acquire_persist_lock())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -869,6 +935,7 @@ mod tests {
     ) {
         let mut shard = IngesterShard::builder(index_uid, source_id, shard_id)
             .with_state(shard_state)
+            .advertisable()
             .build();
         shard.rate_limiter.acquire_bytes(used_capacity);
 

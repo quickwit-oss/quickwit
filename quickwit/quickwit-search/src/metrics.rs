@@ -97,17 +97,22 @@ impl SplitSearchOutcomeCounters {
     /// Create a new SplitSearchOutcomeCounters instance, registered in prometheus.
     pub fn new_global() -> Self {
         let counter = |category: &'static str| {
-            counter!(
+            let c = counter!(
                 parent: &SPLIT_SEARCH_OUTCOME,
                 "category" => category,
-            )
+            );
+            // Explicitly initialize a 0 baseline so PromQL `increase()` sees isolated first events.
+            c.inc_by(0);
+            c
         };
         let error_counter = |error: &'static str| {
-            counter!(
+            let c = counter!(
                 parent: &SPLIT_SEARCH_OUTCOME,
                 "category" => "error",
                 "error" => error,
-            )
+            );
+            c.inc_by(0);
+            c
         };
         SplitSearchOutcomeCounters {
             cancel_before_warmup: counter("cancel_before_warmup"),
@@ -256,10 +261,25 @@ pub(crate) static LEAF_SEARCH_SINGLE_SPLIT_WARMUP_NUM_BYTES: LazyHistogram = laz
     buckets: pseudo_exponential_bytes_buckets(),
 );
 
+pub(crate) static LEAF_SEARCH_WARMUP_BUDGET_NUM_BYTES: LazyGauge = lazy_gauge!(
+    name: "leaf_search_warmup_budget_num_bytes",
+    description: "Node-wide warmup memory budget in bytes, configured by \
+                  `searcher.warmup_memory_budget`.",
+    subsystem: "search",
+);
+
 pub(crate) static LEAF_SEARCH_WARMUP_ONGOING_NUM_BYTES: LazyGauge = lazy_gauge!(
     name: "leaf_search_warmup_ongoing_num_bytes",
     description: "Warmup memory currently reserved by split searches, including the initial \
-                  allocation of granted permits.",
+                  allocation of granted permits. It never goes over \
+                  `searcher.warmup_memory_budget`.",
+    subsystem: "search",
+);
+
+pub(crate) static LEAF_SEARCH_SPLIT_WARMUP_OUT_OF_MEMORY_TOTAL: LazyCounter = lazy_counter!(
+    name: "leaf_search_split_warmup_out_of_memory_total",
+    description: "Number of split searches that failed because their warmup would have gone over \
+                  `searcher.warmup_single_split_max_allocation`.",
     subsystem: "search",
 );
 

@@ -247,11 +247,11 @@ pub(crate) async fn start_rest_server(
             .max_connection_age
             .as_ref()
             .map(|max_connection_age| MaxConnectionAge {
-                age: **max_connection_age,
+                age: max_connection_age.as_duration(),
                 grace: rest_config
                     .max_connection_age_grace
                     .as_ref()
-                    .map(|max_connection_age_grace| **max_connection_age_grace),
+                    .map(|max_connection_age_grace| max_connection_age_grace.as_duration()),
             });
     serve_warp_routes(
         "REST",

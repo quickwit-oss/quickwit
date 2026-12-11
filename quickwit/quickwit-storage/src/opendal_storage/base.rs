@@ -14,7 +14,9 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::LazyLock;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -25,7 +27,7 @@ use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
 use quickwit_common::get_from_env_cached;
 use quickwit_common::uri::Uri;
 use quickwit_metrics::HistogramTimer;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as TokioAsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as TokioAsyncWriteExt, ReadBuf};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::instrument;
 
@@ -39,6 +41,29 @@ use crate::{
 
 const GCS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(3);
 const GCS_READ_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const GCS_WRITE_IO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+struct OpendalAsyncRead<R: AsyncRead + Send + Unpin> {
+    read: R,
+    _timer: HistogramTimer,
+}
+
+impl<R: AsyncRead + Send + Unpin> AsyncRead for OpendalAsyncRead<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let filled_before = buf.filled().len();
+        let poll_result = Pin::new(&mut this.read).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll_result {
+            let num_bytes_read = buf.filled().len() - filled_before;
+            crate::metrics::OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.inc_by(num_bytes_read as u64);
+        }
+        poll_result
+    }
+}
 
 /// OpenDAL based storage implementation.
 /// # TODO
@@ -51,7 +76,6 @@ pub struct OpendalStorage {
     // or gets killed. Large reads end up in many non-contiguous buffers and so don't suffer
     // from this issue)
     op_read: Operator,
-    // same as op, but without any timeout, which makes it suitable to upload large bodies
     op_write: Operator,
     multipart_policy: MultiPartPolicy,
 }
@@ -76,6 +100,7 @@ impl OpendalStorage {
         let base = Operator::new(cfg)?;
         let op_write = base
             .clone()
+            .layer(gcs_write_timeout_layer())
             .layer(gcs_retry_layer())
             .layer(GCS_CONCURRENT_LIMIT_LAYER.clone());
         let op_read = base
@@ -107,6 +132,7 @@ impl OpendalStorage {
         let base = Operator::new(cfg)?.with_context(ctx);
         let op_write = base
             .clone()
+            .layer(gcs_write_timeout_layer())
             .layer(gcs_retry_layer())
             .layer(GCS_CONCURRENT_LIMIT_LAYER.clone());
         let op = base
@@ -145,6 +171,12 @@ fn gcs_timeout_layer() -> TimeoutLayer {
     TimeoutLayer::new()
         .with_timeout(GCS_CONTROL_OP_TIMEOUT)
         .with_io_timeout(GCS_READ_IO_TIMEOUT)
+}
+
+fn gcs_write_timeout_layer() -> TimeoutLayer {
+    TimeoutLayer::new()
+        .with_timeout(GCS_WRITE_IO_TIMEOUT)
+        .with_io_timeout(GCS_WRITE_IO_TIMEOUT)
 }
 
 /// We spotted a ever growing usage of RAM in the opendal GCS implementation.
@@ -239,6 +271,19 @@ impl Storage for OpendalStorage {
         Ok(into_owned_bytes(storage_content))
     }
 
+    async fn get_slice_into(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        buffer: &mut [u8],
+    ) -> StorageResult<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
+        crate::default_get_slice_into(self, path, range, buffer).await
+    }
+
     #[instrument(name = "storage.gcs.get_slice_stream", level = "debug", skip(self, range), fields(range.start = range.start, range.end = range.end))]
     async fn get_slice_stream(
         &self,
@@ -247,6 +292,8 @@ impl Storage for OpendalStorage {
     ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
         let path = path.as_os_str().to_string_lossy();
         let range = range.start as u64..range.end as u64;
+        crate::metrics::OBJECT_STORAGE_GET_TOTAL.inc();
+        let timer = HistogramTimer::new(&crate::metrics::OBJECT_STORAGE_GET_OBJECT_DURATION);
         let storage_reader = self
             .op_read
             .reader_with(&path)
@@ -254,7 +301,10 @@ impl Storage for OpendalStorage {
             .into_futures_async_read(range)
             .await?
             .compat();
-        Ok(Box::new(storage_reader))
+        Ok(Box::new(OpendalAsyncRead {
+            read: storage_reader,
+            _timer: timer,
+        }))
     }
 
     #[instrument(name = "storage.gcs.get_all", level = "debug", skip(self))]
@@ -531,5 +581,51 @@ mod tests {
             .unwrap();
         assert_eq!(writer.data, chunk);
         assert_eq!(writer.writes, vec![2 * WRITE_THRESHOLD]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gcs_put_times_out_and_retries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HangingHttpTransport {
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl opendal::HttpTransport for HangingHttpTransport {
+            async fn fetch(
+                &self,
+                _req: http::Request<opendal::Buffer>,
+            ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let cfg = opendal::services::Gcs::default()
+            .bucket("quickwit-test-bucket")
+            .endpoint("http://127.0.0.1:1")
+            .skip_signature()
+            .disable_config_load()
+            .disable_vm_metadata();
+        let storage = OpendalStorage::new_google_cloud_storage_with_http_transport_for_test(
+            Uri::for_test("gs://quickwit-test-bucket"),
+            cfg,
+            opendal::HttpTransporter::new(HangingHttpTransport {
+                attempts: Arc::clone(&attempts),
+            }),
+        )
+        .unwrap();
+
+        let err = storage
+            .put(Path::new("test.split"), Box::new(b"payload".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 5);
+        assert!(
+            err.to_string().contains("timeout"),
+            "expected timeout error, got: {err}"
+        );
     }
 }

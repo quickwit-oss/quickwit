@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod common;
-
-use common::with_recorder;
 use metrics::with_local_recorder;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use quickwit_metrics::{Gauge, GaugeGuard, SYSTEM, gauge, label_names, label_values, labels};
+
+use super::common::with_recorder;
 
 #[test]
 fn set() {
@@ -67,9 +66,8 @@ fn parent_extends_labels() {
         child.set(99.0);
     });
 
-    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
-    assert!(child_entry.is_some(), "child metric not found");
-    let (name, labels, value) = child_entry.unwrap();
+    assert_eq!(entries.len(), 1, "unused parent should not be registered");
+    let (name, labels, value) = &entries[0];
     assert_eq!(name, "quickwit_test_g_parent");
     assert_eq!(
         labels,
@@ -79,6 +77,34 @@ fn parent_extends_labels() {
         ]
     );
     assert_eq!(*value, DebugValue::Gauge(99.0.into()));
+}
+
+#[test]
+fn lazy_parent_not_registered_when_unused() {
+    let entries = with_recorder(|| {
+        static BASE: quickwit_metrics::LazyGauge = quickwit_metrics::lazy_gauge!(
+            name: "g_lazy_parent_only",
+            description: "lazy parent gauge",
+            subsystem: "test",
+        );
+        static MID: quickwit_metrics::LazyGauge =
+            quickwit_metrics::lazy_gauge!(parent: BASE, "state" => "open");
+        assert_eq!(BASE.get(), 0.0);
+        assert_eq!(MID.get(), 0.0);
+        gauge!(parent: MID, "version" => "v0.1.37").set(1.0);
+    });
+
+    assert_eq!(entries.len(), 1);
+    let (name, labels, value) = &entries[0];
+    assert_eq!(name, "quickwit_test_g_lazy_parent_only");
+    assert_eq!(
+        labels,
+        &[
+            ("state".to_string(), "open".to_string()),
+            ("version".to_string(), "v0.1.37".to_string()),
+        ]
+    );
+    assert_eq!(*value, DebugValue::Gauge(1.0.into()));
 }
 
 #[test]

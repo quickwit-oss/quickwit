@@ -126,6 +126,8 @@ pub struct ListFieldsMetadata {
     #[prost(message, repeated, tag = "1")]
     pub entries: ::prost::alloc::vec::Vec<ListFieldsEntry>,
 }
+/// Counts, capabilities, and index IDs describe the splits examined by the leaves.
+/// Each leaf stops after collecting the effective limit of distinct (name, type) pairs.
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListFieldsEntry {
@@ -154,7 +156,7 @@ pub struct ListFieldsEntry {
     pub non_aggregatable_index_ids: ::prost::alloc::vec::Vec<
         ::prost::alloc::string::String,
     >,
-    /// Number of splits whose fields metadata contains this field.
+    /// Number of examined splits whose fields metadata contains this field.
     #[prost(uint64, tag = "8")]
     pub num_splits: u64,
 }
@@ -227,6 +229,23 @@ pub struct SearchRequest {
     #[prost(string, tag = "23")]
     #[serde(default)]
     pub query_source: ::prost::alloc::string::String,
+    /// Fields computed from fast fields using a jitexpr expression.
+    /// Aggregations can reference them by name.
+    #[prost(message, repeated, tag = "24")]
+    #[serde(default)]
+    pub calculated_fields: ::prost::alloc::vec::Vec<CalculatedField>,
+}
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CalculatedField {
+    /// Name of the calculated field, as used in the aggregation request.
+    /// A calculated field shadows a fast field with the same name.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// Jitexpr expression, serialized as a string. For example: `(MULTIPLY price stock)`.
+    /// Variables refer to fast fields.
+    #[prost(string, tag = "2")]
+    pub expression: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

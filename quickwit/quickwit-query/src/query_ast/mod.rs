@@ -41,7 +41,10 @@ mod visitor;
 mod wildcard_query;
 
 pub use bool_query::BoolQuery;
-pub use cache_node::{CacheNode, HitSet, PredicateCache, PredicateCacheInjector};
+pub use cache_node::{
+    CacheNode, CacheState, HitSet, MarkAutomatonCacheMisses, PredicateCache,
+    PredicateCacheInjector, wrap_automaton_predicates,
+};
 pub use calc_field_query::CalcFieldQuery;
 pub use field_presence::FieldPresenceQuery;
 pub use full_text_query::{FullTextMode, FullTextParams, FullTextQuery};
@@ -54,7 +57,7 @@ use tantivy_query_ast::TantivyQueryAst;
 pub use term_query::TermQuery;
 pub use term_set_query::TermSetQuery;
 pub use user_input_query::UserInputQuery;
-pub use visitor::{QueryAstTransformer, QueryAstVisitor};
+pub use visitor::{QueryAstTransformer, QueryAstVisitor, QueryAstVisitorMut};
 pub use wildcard_query::WildcardQuery;
 
 use crate::{BooleanOperand, InvalidQuery, NotNaNf32};
