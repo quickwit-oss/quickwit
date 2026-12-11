@@ -376,8 +376,8 @@ mod serde_datetime {
 
 #[cfg(test)]
 mod tests {
+    use quickwit_common::time::now_unix_timestamp_nanos;
     use tantivy::DateTime;
-    use tantivy::time::OffsetDateTime;
 
     use super::*;
     use crate::collector::QuickwitAggregations;
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_span_serde() {
-        let span_timestamp_nanos = OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+        let span_timestamp_nanos = now_unix_timestamp_nanos();
         let expected_span = Span::for_test(b"trace_id", span_timestamp_nanos);
         let span_json = serde_json::to_string(&expected_span).unwrap();
         let span = serde_json::from_str::<Span>(&span_json).unwrap();

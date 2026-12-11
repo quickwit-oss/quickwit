@@ -394,7 +394,9 @@ mod tests {
                 .checkpoint_delta
                 .extend(batch.checkpoint_delta)?;
         }
-        merged_batch.docs.sort();
+        merged_batch
+            .docs
+            .sort_by(|left, right| left.doc.cmp(&right.doc));
         Ok(merged_batch)
     }
 
@@ -547,7 +549,7 @@ mod tests {
                 "Record #20",
                 "Record #21",
             ];
-            assert_eq!(batch.docs, expected_docs);
+            assert_eq!(batch.docs_for_test(), expected_docs);
 
             let mut expected_checkpoint_delta = SourceCheckpointDelta::default();
             for shard_id in 0..3 {
@@ -607,7 +609,7 @@ mod tests {
 
             let batch = merge_doc_batches(messages).unwrap();
             let expected_docs = vec!["Record #00", "Record #01", "Record #11"];
-            assert_eq!(batch.docs, expected_docs);
+            assert_eq!(batch.docs_for_test(), expected_docs);
 
             let mut expected_checkpoint_delta = SourceCheckpointDelta::default();
             for (shard_id, from_position) in [

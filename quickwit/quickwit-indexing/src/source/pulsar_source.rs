@@ -517,7 +517,9 @@ mod pulsar_broker_tests {
                 .extend(batch.checkpoint_delta)
                 .unwrap();
         }
-        merged_batch.docs.sort();
+        merged_batch
+            .docs
+            .sort_by(|left, right| left.doc.cmp(&right.doc));
         merged_batch
     }
 
@@ -669,8 +671,8 @@ mod pulsar_broker_tests {
         let message_ids_topic: HashSet<String> = batches
             .iter()
             .flat_map(|batch| &batch.docs)
-            .map(|doc| {
-                let json_doc = serde_json::from_slice::<serde_json::Value>(doc).unwrap();
+            .map(|raw_doc| {
+                let json_doc = serde_json::from_slice::<serde_json::Value>(&raw_doc.doc).unwrap();
                 let id: &str = json_doc.get("id").unwrap().as_str().unwrap();
                 let topic: &str = json_doc.get("topic").unwrap().as_str().unwrap();
                 format!("{id}-{topic}")
@@ -855,7 +857,7 @@ mod pulsar_broker_tests {
         assert!(!messages.is_empty());
 
         let batch = merge_doc_batches(messages);
-        assert_eq!(batch.docs, expected_docs[0].messages);
+        assert_eq!(batch.docs_for_test(), expected_docs[0].messages);
         assert_eq!(
             batch.checkpoint_delta,
             checkpoints!(topic.as_str() => expected_docs[0].expected_position.clone())
@@ -919,7 +921,7 @@ mod pulsar_broker_tests {
         assert!(!messages.is_empty());
 
         let batch = merge_doc_batches(messages);
-        assert_eq!(batch.docs, combined_messages);
+        assert_eq!(batch.docs_for_test(), combined_messages);
         assert_eq!(
             batch.checkpoint_delta,
             checkpoints! {
@@ -980,7 +982,7 @@ mod pulsar_broker_tests {
         assert!(!messages.is_empty());
 
         let batch = merge_doc_batches(messages);
-        assert_eq!(batch.docs, expected_docs[0].messages);
+        assert_eq!(batch.docs_for_test(), expected_docs[0].messages);
 
         let num_bytes = expected_docs[0].num_bytes();
         let expected_state = json!({
@@ -1060,10 +1062,10 @@ mod pulsar_broker_tests {
         assert!(!messages2.is_empty());
 
         let batch1 = merge_doc_batches(messages1);
-        assert_eq!(batch1.docs, expected_docs[0].messages);
+        assert_eq!(batch1.docs_for_test(), expected_docs[0].messages);
 
         let batch2 = merge_doc_batches(messages2);
-        assert_eq!(batch2.docs, expected_docs[1].messages);
+        assert_eq!(batch2.docs_for_test(), expected_docs[1].messages);
 
         let num_bytes = expected_docs[1].num_bytes();
         let expected_state = json!({

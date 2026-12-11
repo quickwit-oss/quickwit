@@ -18,6 +18,7 @@ use std::ops::Bound;
 
 use assert_json_diff::{assert_json_eq, assert_json_include};
 use bytesize::ByteSize;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::SearcherConfig;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
@@ -32,7 +33,6 @@ use quickwit_query::query_ast::{
 };
 use serde_json::{Value as JsonValue, json};
 use tantivy::schema::OwnedValue as TantivyValue;
-use tantivy::time::OffsetDateTime;
 use tantivy::{DocSet, Term};
 
 use self::leaf::single_doc_mapping_leaf_search;
@@ -348,7 +348,7 @@ async fn test_single_node_filtering() -> anyhow::Result<()> {
     .await?;
 
     let mut docs = Vec::new();
-    let start_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let start_timestamp = now_unix_timestamp_secs();
     for i in 0..30 {
         let body = format!("info @ t:{}", i + 1);
         docs.push(json!({"body": body, "ts": start_timestamp + i + 1}));
@@ -454,7 +454,7 @@ async fn test_single_node_without_timestamp_with_query_start_timestamp_enabled()
     .await?;
 
     let mut docs = Vec::new();
-    let start_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let start_timestamp = now_unix_timestamp_secs();
     for i in 0..30 {
         let body = format!("info @ t:{}", i + 1);
         docs.push(json!({ "body": body }));

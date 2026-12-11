@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use prost::Message;
 use quickwit_common::thread_pool::run_cpu_intensive;
+use quickwit_common::time::{now_unix_timestamp_millis, now_unix_timestamp_nanos};
 use quickwit_common::uri::Uri;
 use quickwit_config::{ConfigFormat, IndexConfig, load_index_config_from_user_config};
 use quickwit_ingest::{CommitType, JsonDocBatchV2Builder};
@@ -30,7 +31,6 @@ use quickwit_proto::opentelemetry::proto::collector::logs::v1::{
 use quickwit_proto::types::{DocUidGenerator, IndexId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 use tracing::field::Empty;
 use tracing::{Span as RuntimeSpan, error, instrument, warn};
@@ -223,6 +223,7 @@ impl OtlpGrpcLogsService {
         request: ExportLogsServiceRequest,
         index_id: IndexId,
     ) -> Result<ExportLogsServiceResponse, Status> {
+        let arrival_timestamp_millis = now_unix_timestamp_millis();
         let ParsedLogRecords {
             doc_batch,
             num_log_records,
@@ -241,7 +242,8 @@ impl OtlpGrpcLogsService {
             return Err(tonic::Status::internal(error_message));
         }
         let num_bytes = doc_batch.num_bytes() as u64;
-        self.store_logs(index_id.clone(), doc_batch).await?;
+        self.store_logs(index_id.clone(), doc_batch, arrival_timestamp_millis)
+            .await?;
 
         let labels =
             label_values!(OTLP_GRPC_LABEL_NAMES => "logs", "logs", index_id, "grpc", "protobuf");
@@ -298,12 +300,14 @@ impl OtlpGrpcLogsService {
         &mut self,
         index_id: String,
         doc_batch: DocBatchV2,
+        arrival_timestamp_millis: i64,
     ) -> Result<(), tonic::Status> {
         ingest_doc_batch_v2(
             self.ingest_router.clone(),
             index_id,
             doc_batch,
             CommitType::Auto,
+            arrival_timestamp_millis,
         )
         .await?;
         Ok(())
@@ -408,7 +412,7 @@ fn parse_otlp_logs(request: ExportLogsServiceRequest) -> Result<Vec<LogRecord>, 
                     // As per OTEL model spec, this field SHOULD be set once the
                     // event is observed by OpenTelemetry. If it's not set, we
                     // consider ourselves as the first OTEL observers.
-                    OffsetDateTime::now_utc().unix_timestamp_nanos() as u64
+                    now_unix_timestamp_nanos() as u64
                 } else {
                     log_record.observed_time_unix_nano
                 };

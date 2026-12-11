@@ -224,11 +224,11 @@ mod tests {
 
     use bytesize::ByteSize;
     use quickwit_common::io::IoControls;
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_metastore::{SplitMaturity, SplitMetadata};
     use quickwit_proto::types::SplitId;
     use quickwit_storage::{PutPayload, RamStorage, SplitPayloadBuilder};
     use tempfile::tempdir;
-    use time::OffsetDateTime;
     use tokio::fs;
 
     use super::IndexingSplitStore;
@@ -237,7 +237,7 @@ mod tests {
     fn create_test_split_metadata(split_id: &SplitId) -> SplitMetadata {
         SplitMetadata {
             split_id: split_id.clone(),
-            create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+            create_timestamp: now_unix_timestamp_secs(),
             maturity: SplitMaturity::Immature {
                 maturation_period: Duration::from_hours(1),
             },

@@ -406,7 +406,7 @@ mod gcp_pubsub_emulator_tests {
             "Message 4",
             "Message 5",
         ];
-        assert_eq!(messages[0].docs, expected_docs);
+        assert_eq!(messages[0].docs_for_test(), expected_docs);
         let expected_exit_state = json!({
             "index_id": index_id,
             "source_id": source_id,

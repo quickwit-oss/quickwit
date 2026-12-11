@@ -21,6 +21,7 @@ use anyhow::Context;
 use futures::{Future, StreamExt};
 use itertools::Itertools;
 use quickwit_common::pretty::PrettySample;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_common::{Progress, rate_limited_info};
 use quickwit_metastore::{
     ListSplitsQuery, ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitInfo,
@@ -34,7 +35,6 @@ use quickwit_proto::metastore::{
 use quickwit_proto::types::{IndexUid, SplitId};
 use quickwit_storage::Storage;
 use thiserror::Error;
-use time::OffsetDateTime;
 use tracing::{error, instrument};
 
 /// The maximum number of splits that the GC should delete per attempt.
@@ -110,8 +110,7 @@ pub async fn run_garbage_collect(
     progress_opt: Option<&Progress>,
     metrics: Option<GcMetrics>,
 ) -> anyhow::Result<SplitRemovalInfo> {
-    let grace_period_timestamp =
-        OffsetDateTime::now_utc().unix_timestamp() - staged_grace_period.as_secs() as i64;
+    let grace_period_timestamp = now_unix_timestamp_secs() - staged_grace_period.as_secs() as i64;
 
     let index_uids: Vec<IndexUid> = indexes.keys().cloned().collect();
 
@@ -177,7 +176,7 @@ pub async fn run_garbage_collect(
     // We delete splits marked for deletion that have an update timestamp anterior
     // to `now - deletion_grace_period`.
     let updated_before_timestamp =
-        OffsetDateTime::now_utc().unix_timestamp() - deletion_grace_period.as_secs() as i64;
+        now_unix_timestamp_secs() - deletion_grace_period.as_secs() as i64;
 
     Ok(delete_splits_marked_for_deletion_several_indexes(
         updated_before_timestamp,

@@ -32,7 +32,6 @@ use super::router::PersistRequestSummary;
 
 /// A helper struct for managing the state of the subrequests of an ingest request during multiple
 /// persist attempts.
-#[derive(Default)]
 pub(super) struct IngestWorkbench {
     pub subworkbenches: BTreeMap<SubrequestId, IngestSubworkbench>,
     pub num_successes: usize,
@@ -49,6 +48,9 @@ pub(super) struct IngestWorkbench {
     pub unavailable_ingesters: HashSet<NodeId>,
     pub closed_shards: Vec<ShardIds>,
     publish_tracker: Option<PublishTracker>,
+    /// Time at which the ingest API handler received the request, in milliseconds since the Unix
+    /// epoch. Shared by all persist attempts.
+    pub arrival_timestamp_millis_opt: Option<i64>,
 }
 
 /// Returns an iterator of pending of subrequests, sorted by sub request id.
@@ -82,9 +84,13 @@ impl IngestWorkbench {
 
         Self {
             subworkbenches,
+            num_successes: 0,
+            num_attempts: 0,
             max_num_attempts,
+            unavailable_ingesters: HashSet::new(),
+            closed_shards: Vec::new(),
             publish_tracker,
-            ..Default::default()
+            arrival_timestamp_millis_opt: None,
         }
     }
 

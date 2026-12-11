@@ -1028,7 +1028,9 @@ mod kafka_broker_tests {
                 .checkpoint_delta
                 .extend(batch.checkpoint_delta)?;
         }
-        merged_batch.docs.sort();
+        merged_batch
+            .docs
+            .sort_by(|left, right| left.doc.cmp(&right.doc));
         Ok(merged_batch)
     }
 
@@ -1094,7 +1096,7 @@ mod kafka_broker_tests {
             .unwrap();
 
         assert_eq!(batch_builder.docs.len(), 1);
-        assert_eq!(batch_builder.docs[0], "test-doc");
+        assert_eq!(batch_builder.docs[0].doc, "test-doc");
         assert_eq!(batch_builder.num_bytes, 8);
         assert_eq!(
             kafka_source.state.current_positions.get(&1).unwrap(),
@@ -1116,7 +1118,7 @@ mod kafka_broker_tests {
             .unwrap();
 
         assert_eq!(batch_builder.docs.len(), 2);
-        assert_eq!(batch_builder.docs[1], "test-doc");
+        assert_eq!(batch_builder.docs[1].doc, "test-doc");
         assert_eq!(batch_builder.num_bytes, 16);
         assert_eq!(
             kafka_source.state.current_positions.get(&2).unwrap(),
@@ -1474,7 +1476,7 @@ mod kafka_broker_tests {
                 "Message #200",
                 "Message #202",
             ];
-            assert_eq!(batch.docs, expected_docs);
+            assert_eq!(batch.docs_for_test(), expected_docs);
 
             let mut expected_checkpoint_delta = SourceCheckpointDelta::default();
             for partition in 0u64..3u64 {
@@ -1542,7 +1544,7 @@ mod kafka_broker_tests {
 
             let batch = merge_doc_batches(messages)?;
             let expected_docs = vec!["Message #002", "Message #200", "Message #202"];
-            assert_eq!(batch.docs, expected_docs);
+            assert_eq!(batch.docs_for_test(), expected_docs);
 
             let mut expected_checkpoint_delta = SourceCheckpointDelta::default();
             expected_checkpoint_delta.record_partition_delta(

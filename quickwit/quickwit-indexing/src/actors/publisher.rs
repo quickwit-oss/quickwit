@@ -26,7 +26,7 @@ use serde::Serialize;
 use tracing::{error, info, instrument, warn};
 
 use crate::actors::MergePlanner;
-use crate::metrics::record_published_split;
+use crate::metrics::{record_published_split, record_time_to_search};
 use crate::models::{NewSplits, PublishLock, SharedPublishToken, SplitBatchContext, SplitsUpdate};
 use crate::source::{SourceActor, SuggestTruncate};
 
@@ -246,6 +246,7 @@ impl Handler<SplitsUpdate> for Publisher {
         } = split_update;
         let SplitBatchContext {
             checkpoint_delta_opt,
+            min_arrival_timestamp_millis_opt,
             publish_lock,
             ..
         } = context;
@@ -304,6 +305,15 @@ impl Handler<SplitsUpdate> for Publisher {
             num_splits = new_splits.len(),
             num_docs, split_size_bytes, "publish-new-splits"
         );
+        if let Some(min_arrival_timestamp_millis) = min_arrival_timestamp_millis_opt
+            && let Some(checkpoint_delta) = &checkpoint_delta_opt
+        {
+            record_time_to_search(
+                &index_id,
+                &checkpoint_delta.source_id,
+                min_arrival_timestamp_millis,
+            );
+        }
         suggest_truncate(ctx, &self.source_mailbox_opt, checkpoint_delta_opt).await;
 
         if !new_splits.is_empty() {

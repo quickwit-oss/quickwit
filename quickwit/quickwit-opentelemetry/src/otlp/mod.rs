@@ -217,6 +217,7 @@ pub async fn ingest_doc_batch_v2(
     index_id: String,
     doc_batch: DocBatchV2,
     commit_type: CommitType,
+    arrival_timestamp_millis: i64,
 ) -> Result<(), IngestServiceError> {
     let subrequest = IngestSubrequest {
         subrequest_id: 0,
@@ -227,6 +228,7 @@ pub async fn ingest_doc_batch_v2(
     let request = IngestRequestV2 {
         commit_type: commit_type.into(),
         subrequests: vec![subrequest],
+        arrival_timestamp_millis: Some(arrival_timestamp_millis),
     };
     let mut response = ingest_router.ingest(request).await?;
     let num_responses = response.successes.len() + response.failures.len();

@@ -124,7 +124,7 @@ pub use void_source::{VoidSource, VoidSourceFactory};
 use self::doc_file_reader::dir_and_filename;
 use self::stdin_source::StdinSourceFactory;
 use crate::actors::DocProcessor;
-use crate::models::{RawDocBatch, SharedPublishToken};
+use crate::models::{RawDoc, RawDocBatch, SharedPublishToken};
 use crate::source::ingest::IngestSourceFactory;
 use crate::source::ingest_api_source::IngestApiSourceFactory;
 
@@ -567,8 +567,8 @@ impl Handler<SuggestTruncate> for SourceActor {
 
 pub(super) struct BatchBuilder {
     // Do not directly append documents to this vector; otherwise, in-flight metrics will be
-    // incorrect. Use `add_doc` instead.
-    docs: Vec<Bytes>,
+    // incorrect. Use `add_doc` or `add_raw_doc` instead.
+    docs: Vec<RawDoc>,
     num_bytes: u64,
     checkpoint_delta: SourceCheckpointDelta,
     force_commit: bool,
@@ -602,8 +602,12 @@ impl BatchBuilder {
     }
 
     pub fn add_doc(&mut self, doc: Bytes) {
-        let num_bytes = doc.len();
-        self.docs.push(doc);
+        self.add_raw_doc(RawDoc::from(doc));
+    }
+
+    pub fn add_raw_doc(&mut self, raw_doc: RawDoc) {
+        let num_bytes = raw_doc.doc.len();
+        self.docs.push(raw_doc);
         self.num_bytes += num_bytes as u64;
         self.gauge_guard.increment(num_bytes as f64);
     }
