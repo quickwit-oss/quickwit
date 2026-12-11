@@ -64,7 +64,9 @@ where E: AwsRetryable
                     )
             }
             SdkError::ResponseError(_) => true,
-            SdkError::ServiceError(error) => error.err().is_retryable(),
+            SdkError::ServiceError(error) => {
+                error.err().is_retryable() || is_retryable_status(error.raw().status().as_u16())
+            }
             _ => false,
         }
     }
@@ -72,6 +74,16 @@ where E: AwsRetryable
     fn retry_after(&self) -> Option<std::time::Duration> {
         retry_after_from_sdk_error(self)
     }
+}
+
+/// HTTP status codes that are retryable regardless of the error code in the response body.
+///
+/// Error codes alone are not enough: S3 sometimes answers with an empty-body 503 (always the case
+/// for HEAD requests), from which the SDK cannot extract any error code.
+const RETRYABLE_STATUS_CODES: &[u16] = &[429, 500, 502, 503, 504];
+
+fn is_retryable_status(status: u16) -> bool {
+    RETRYABLE_STATUS_CODES.contains(&status)
 }
 
 fn is_retryable(meta: &aws_sdk_s3::error::ErrorMetadata) -> bool {

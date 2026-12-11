@@ -197,6 +197,10 @@ impl CacheMetrics {
     pub fn for_component(component_name: &str) -> Self {
         let component_name = component_name.to_string();
         let labels = label_values!(COMPONENT_NAME => component_name.clone());
+        let evict_num_items = counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]);
+        let evict_num_bytes = counter!(parent: CACHE_EVICT_BYTES, labels: [labels]);
+        evict_num_items.inc_by(0);
+        evict_num_bytes.inc_by(0);
         CacheMetrics {
             component_name,
             cache_metrics: SingleCacheMetrics {
@@ -205,8 +209,8 @@ impl CacheMetrics {
                 hits_num_items: counter!(parent: CACHE_HITS_TOTAL, labels: [labels]),
                 hits_num_bytes: counter!(parent: CACHE_HITS_BYTES, labels: [labels]),
                 misses_num_items: counter!(parent: CACHE_MISSES_TOTAL, labels: [labels]),
-                evict_num_items: counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]),
-                evict_num_bytes: counter!(parent: CACHE_EVICT_BYTES, labels: [labels]),
+                evict_num_items,
+                evict_num_bytes,
             },
             virtual_caches_metrics: RwLock::default(),
         }
