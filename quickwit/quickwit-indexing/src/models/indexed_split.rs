@@ -28,9 +28,8 @@ use tracing::{Span, error, instrument};
 
 use crate::controlled_directory::ControlledDirectory;
 use crate::docs_clustering::DocIdClusterer;
-use crate::merge_policy::MergeTask;
 use crate::metrics::INDEX_SOURCE;
-use crate::models::{PublishLock, SplitAttrs};
+use crate::models::{PublishLock, SplitAttrs, SplitBatchContext};
 use crate::no_fsync_mmap_directory::open_split_scratch_directory;
 
 pub struct IndexedSplitBuilder {
@@ -211,14 +210,7 @@ impl IndexedSplitBuilder {
 #[derive(Debug)]
 pub struct IndexedSplitBatch {
     pub splits: Vec<IndexedSplit>,
-    pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-    pub publish_lock: PublishLock,
-    /// A [`MergeTask`] tracked by either the `MergePlanner` or the `DeleteTaskPlanner`
-    /// in the `MergePipeline` or `DeleteTaskPipeline`.
-    /// See planners docs to understand the usage.
-    /// If `None`, the split batch was built in the `IndexingPipeline`.
-    pub merge_task_opt: Option<MergeTask>,
-    pub batch_parent_span: Span,
+    pub context: SplitBatchContext,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,10 +226,8 @@ pub enum CommitTrigger {
 #[derive(Debug)]
 pub struct IndexedSplitBatchBuilder {
     pub splits: Vec<IndexedSplitBuilder>,
-    pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-    pub publish_lock: PublishLock,
+    pub context: SplitBatchContext,
     pub commit_trigger: CommitTrigger,
-    pub batch_parent_span: Span,
     pub memory_usage: GaugeGuard,
     pub _split_builders_guard: GaugeGuard,
 }

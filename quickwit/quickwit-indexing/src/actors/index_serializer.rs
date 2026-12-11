@@ -68,7 +68,7 @@ impl Handler<IndexedSplitBatchBuilder> for IndexSerializer {
 
     #[instrument(
         name="serialize_split_batch"
-        parent=batch_builder.batch_parent_span.id(),
+        parent=batch_builder.context.batch_parent_span.id(),
         skip_all,
     )]
     async fn handle(
@@ -95,10 +95,7 @@ impl Handler<IndexedSplitBatchBuilder> for IndexSerializer {
         }
         let indexed_split_batch = IndexedSplitBatch {
             splits,
-            checkpoint_delta_opt: batch_builder.checkpoint_delta_opt,
-            publish_lock: batch_builder.publish_lock,
-            merge_task_opt: None,
-            batch_parent_span: batch_builder.batch_parent_span,
+            context: batch_builder.context,
         };
         ctx.send_message(&self.packager_mailbox, indexed_split_batch)
             .await?;
