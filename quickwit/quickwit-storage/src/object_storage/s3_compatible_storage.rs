@@ -357,6 +357,88 @@ async fn compute_md5<T: AsyncRead + std::marker::Unpin>(mut read: T) -> io::Resu
     }
 }
 
+struct MultipartUploadAbortGuard {
+    s3_client: S3Client,
+    bucket: String,
+    key: String,
+    upload_id: Option<String>,
+    retry_params: RetryParams,
+}
+
+impl MultipartUploadAbortGuard {
+    fn new(
+        s3_client: S3Client,
+        bucket: String,
+        key: String,
+        upload_id: String,
+        retry_params: RetryParams,
+    ) -> Self {
+        Self {
+            s3_client,
+            bucket,
+            key,
+            upload_id: Some(upload_id),
+            retry_params,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.upload_id = None;
+    }
+}
+
+impl Drop for MultipartUploadAbortGuard {
+    fn drop(&mut self) {
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        let s3_client = self.s3_client.clone();
+        let bucket = self.bucket.clone();
+        let key = self.key.clone();
+        let retry_params = self.retry_params;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _permit = REQUEST_SEMAPHORE.acquire().await;
+                if let Err(abort_error) = abort_multipart_upload_request(
+                    &s3_client,
+                    &bucket,
+                    &key,
+                    &upload_id,
+                    &retry_params,
+                )
+                .await
+                {
+                    warn!(
+                        key = %key,
+                        error = ?abort_error,
+                        "Failed to abort multipart upload on cancellation."
+                    );
+                }
+            });
+        }
+    }
+}
+
+async fn abort_multipart_upload_request(
+    s3_client: &S3Client,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    retry_params: &RetryParams,
+) -> StorageResult<()> {
+    aws_retry(retry_params, || async {
+        s3_client
+            .abort_multipart_upload()
+            .bucket(bucket.to_string())
+            .key(key)
+            .upload_id(upload_id)
+            .send()
+            .await
+    })
+    .await?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 struct MultipartUploadId(pub String);
 
@@ -624,6 +706,13 @@ impl S3CompatibleObjectStorage {
         total_len: u64,
     ) -> StorageResult<()> {
         let upload_id = self.create_multipart_upload(key).await?;
+        let mut abort_guard = MultipartUploadAbortGuard::new(
+            self.s3_client.clone(),
+            self.bucket.clone(),
+            key.to_string(),
+            upload_id.0.clone(),
+            self.retry_params,
+        );
         let parts = self
             .create_multipart_requests(payload.as_ref(), total_len, part_len)
             .await?;
@@ -644,12 +733,28 @@ impl S3CompatibleObjectStorage {
             .collect();
         match completed_parts_res {
             Ok(completed_parts) => {
-                self.complete_multipart_upload(key, completed_parts, &upload_id.0)
-                    .await
+                let complete_res = self
+                    .complete_multipart_upload(key, completed_parts, &upload_id.0)
+                    .await;
+                if complete_res.is_ok() {
+                    abort_guard.disarm();
+                } else {
+                    let abort_res = self.abort_multipart_upload(key, &upload_id.0).await;
+                    abort_guard.disarm();
+                    if let Err(abort_error) = abort_res {
+                        warn!(
+                            key = %key,
+                            error = ?abort_error,
+                            "Failed to abort multipart upload."
+                        );
+                    }
+                }
+                complete_res
             }
             Err(upload_error) => {
                 let abort_multipart_upload_res: StorageResult<()> =
                     self.abort_multipart_upload(key, &upload_id.0).await;
+                abort_guard.disarm();
                 if let Err(abort_error) = abort_multipart_upload_res {
                     warn!(
                         key = %key,
@@ -686,17 +791,14 @@ impl S3CompatibleObjectStorage {
     }
 
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> StorageResult<()> {
-        aws_retry(&self.retry_params, || async {
-            self.s3_client
-                .abort_multipart_upload()
-                .bucket(self.bucket.clone())
-                .key(key)
-                .upload_id(upload_id)
-                .send()
-                .await
-        })
-        .await?;
-        Ok(())
+        abort_multipart_upload_request(
+            &self.s3_client,
+            &self.bucket,
+            key,
+            upload_id,
+            &self.retry_params,
+        )
+        .await
     }
 
     #[allow(clippy::result_large_err)] // AWS SDK error type
@@ -1977,6 +2079,100 @@ mod tests {
             requests[0].headers().get("content-md5").is_none(),
             "Content-MD5 header must not be set for crc32c checksum algorithm"
         );
+    }
+
+    #[tokio::test]
+    async fn test_put_multipart_cancellation_aborts_upload() {
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct HangingMultipartPayload {
+            len: u64,
+            part_started: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl crate::PutPayload for HangingMultipartPayload {
+            fn len(&self) -> u64 {
+                self.len
+            }
+
+            async fn range_byte_stream(&self, _range: Range<u64>) -> io::Result<ByteStream> {
+                self.part_started.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let create_multipart_xml = concat!(
+            "<InitiateMultipartUploadResult>",
+            "<Bucket>bucket</Bucket>",
+            "<Key>test-multipart-key</Key>",
+            "<UploadId>test-upload-id</UploadId>",
+            "</InitiateMultipartUploadResult>",
+        );
+        let client = StaticReplayClient::new(vec![
+            ReplayEvent::new(
+                http::Request::builder().body(SdkBody::empty()).unwrap(),
+                http::Response::builder()
+                    .status(200)
+                    .body(SdkBody::from(create_multipart_xml))
+                    .unwrap(),
+            ),
+            ReplayEvent::new(
+                http::Request::builder().body(SdkBody::empty()).unwrap(),
+                http::Response::builder()
+                    .status(204)
+                    .body(SdkBody::empty())
+                    .unwrap(),
+            ),
+        ]);
+        let mut s3_storage =
+            make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
+        s3_storage.disable_multipart_upload = false;
+        s3_storage.multipart_policy = MultiPartPolicy {
+            target_part_num_bytes: ByteSize::b(4),
+            max_num_parts: 100,
+            multipart_threshold_num_bytes: ByteSize::b(4),
+            max_object_num_bytes: ByteSize::b(1024),
+            max_concurrent_uploads: 2,
+        };
+
+        let part_started = Arc::new(tokio::sync::Notify::new());
+        let payload = HangingMultipartPayload {
+            len: 10,
+            part_started: Arc::clone(&part_started),
+        };
+
+        {
+            let put_fut = s3_storage.put(Path::new("test-multipart-key"), Box::new(payload));
+            tokio::pin!(put_fut);
+            tokio::select! {
+                _ = &mut put_fut => panic!("put should have blocked on hanging part"),
+                _ = part_started.notified() => {}
+            }
+        }
+
+        // Wait for the spawned Drop cleanup task to issue AbortMultipartUpload.
+        let abort_observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if client.actual_requests().count() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            abort_observed.is_ok(),
+            "expected AbortMultipartUpload request after put_multipart cancellation"
+        );
+
+        let requests = client.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method(), "POST");
+        assert!(requests[0].uri().contains("uploads"));
+        assert_eq!(requests[1].method(), "DELETE");
+        assert!(requests[1].uri().contains("uploadId=test-upload-id"));
     }
 }
 
