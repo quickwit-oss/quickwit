@@ -41,9 +41,9 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
-    BoolQuery, CacheNode, HitSet, MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector,
-    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, TermQuery,
-    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
+    BoolQuery, CacheNode, CacheState, HitSet, MarkAutomatonCacheMisses, PredicateCache,
+    PredicateCacheInjector, QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery,
+    TermQuery, get_or_compile_cached_fst_regex, wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -715,6 +715,64 @@ async fn warm_up_automatons(
         .collect())
 }
 
+fn is_fast_field_covered(
+    candidate: &FastFieldWarmupInfo,
+    warmed: &HashSet<FastFieldWarmupInfo>,
+) -> bool {
+    warmed.iter().any(|existing| {
+        if existing.name == candidate.name {
+            existing.with_subfields || !candidate.with_subfields
+        } else {
+            existing.with_subfields
+                && candidate.name.len() > existing.name.len()
+                && candidate.name.starts_with(&existing.name)
+                && candidate.name.as_bytes()[existing.name.len()] == b'.'
+        }
+    })
+}
+
+fn query_always_matches(ast: &QueryAst) -> bool {
+    match ast {
+        QueryAst::MatchAll => true,
+        QueryAst::Cache(cache_node) => match &cache_node.state {
+            CacheState::CacheHit(entry) => entry.has_hits(),
+            _ => query_always_matches(&cache_node.inner),
+        },
+        QueryAst::Boost { underlying, .. } => query_always_matches(underlying),
+        QueryAst::Bool(bool_query) => {
+            bool_query.must_not.is_empty()
+                && bool_query.should.is_empty()
+                && bool_query.filter.is_empty()
+                && !bool_query.must.is_empty()
+                && bool_query.must.iter().all(query_always_matches)
+        }
+        _ => false,
+    }
+}
+
+fn query_has_any_match(
+    searcher: &Searcher,
+    query: &dyn tantivy::query::Query,
+) -> tantivy::Result<bool> {
+    let weight = query.weight(tantivy::query::EnableScoring::disabled_from_schema(
+        searcher.schema(),
+    ))?;
+    for segment_reader in searcher.segment_readers() {
+        let mut scorer = weight.scorer(segment_reader, 1.0)?;
+        if let Some(alive_bitset) = segment_reader.alive_bitset() {
+            while scorer.doc() != tantivy::TERMINATED {
+                if alive_bitset.is_alive(scorer.doc()) {
+                    return Ok(true);
+                }
+                scorer.advance();
+            }
+        } else if scorer.doc() != tantivy::TERMINATED {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn warm_up_fieldnorms(searcher: &Searcher, requires_scoring: bool) -> crate::Result<()> {
     if !requires_scoring {
         return Ok(());
@@ -804,7 +862,7 @@ pub(crate) fn term_absence_cache_key(term: &Term) -> String {
 
 /// Apply a leaf search on a single split.
 async fn leaf_search_single_split(
-    search_request: SearchRequest,
+    mut search_request: SearchRequest,
     ctx: Arc<LeafSearchContext>,
     storage: Arc<dyn Storage>,
     split: SplitIdAndFooterOffsets,
@@ -924,7 +982,19 @@ async fn leaf_search_single_split(
         .map_err(|_| SearchError::Internal("query compilation task panicked".to_string()))??;
 
     let collector_warmup_info = collector.warmup_info();
-    warmup_info.merge(collector_warmup_info);
+    let defer_collector_warmup = !collector.requires_scoring()
+        && !collector.has_zero_min_doc_count_terms_agg()
+        && !query_always_matches(&resolved_query_ast);
+    let mut deferred_fast_fields: HashSet<FastFieldWarmupInfo> = if defer_collector_warmup {
+        collector_warmup_info
+            .fast_fields
+            .into_iter()
+            .filter(|fast_field| !is_fast_field_covered(fast_field, &warmup_info.fast_fields))
+            .collect()
+    } else {
+        warmup_info.merge(collector_warmup_info);
+        HashSet::new()
+    };
     warmup_info.simplify();
 
     let warmup_start = Instant::now();
@@ -954,8 +1024,9 @@ async fn leaf_search_single_split(
         .collect::<FuturesUnordered<_>>()
         .any(|entry| ready(matches!(entry, Some((_segment_id, hits)) if hits.is_empty())))
         .await;
-    let warmup_outcome = if cached_known_empty {
-        WarmupOutcome::NoMatches
+    const BYTES_PER_MB: f64 = 1_000_000.0;
+    let (warmup_outcome, mut warmup_span) = if cached_known_empty {
+        (WarmupOutcome::NoMatches, None)
     } else {
         // Record every required term proven absent during warmup, so any future query
         // carrying one of them prunes before warmup. Absence is per `(split, term)`,
@@ -975,7 +1046,6 @@ async fn leaf_search_single_split(
         // sits above both and records every miss it has to resolve below. Both are deltas since
         // `warmup_start`, so index-open reads are not attributed here, and are recorded
         // after warmup, before the search adds to either.
-        const BYTES_PER_MB: f64 = 1_000_000.0;
         let warmup_span = info_span!(
             "warmup",
             downloaded_mb = tracing::field::Empty,
@@ -996,24 +1066,9 @@ async fn leaf_search_single_split(
         .inspect_err(|_| {
             leaf_search_state_guard.set_state(SplitSearchState::Error(SplitSearchErrorKind::Warmup))
         })?;
-        warmup_span.record(
-            "downloaded_mb",
-            download_counters
-                .snapshot()
-                .0
-                .saturating_sub(downloaded_bytes_before_warmup) as f64
-                / BYTES_PER_MB,
-        );
-        warmup_span.record(
-            "total_mb",
-            byte_range_cache
-                .get_num_bytes()
-                .saturating_sub(cache_bytes_before_warmup) as f64
-                / BYTES_PER_MB,
-        );
-        warmup_outcome
+        (warmup_outcome, Some(warmup_span))
     };
-    let skip_search = matches!(warmup_outcome, WarmupOutcome::NoMatches);
+    let mut skip_search = matches!(warmup_outcome, WarmupOutcome::NoMatches);
     if let WarmupOutcome::Ready(warmed_hits) = warmup_outcome
         && !warmed_hits.is_empty()
     {
@@ -1032,8 +1087,85 @@ async fn leaf_search_single_split(
             .await
             .map_err(|_| SearchError::Internal("query compilation task panicked".to_string()))??;
     }
+    let mut precheck_wait = Duration::ZERO;
+    let mut precheck_cpu = Duration::ZERO;
+    if !skip_search && !deferred_fast_fields.is_empty() {
+        let Some(simplified) = simplify_search_request(search_request, &split, &ctx.split_filter)
+        else {
+            search_permit.release_unused_memory();
+            search_permit.free_warmup_slot();
+            leaf_search_state_guard.set_state(SplitSearchState::PrunedAfterWarmup);
+            return Ok(None);
+        };
+        search_request = simplified;
+        collector.update_search_param(&search_request);
+        deferred_fast_fields = collector
+            .warmup_info()
+            .fast_fields
+            .into_iter()
+            .filter(|fast_field| !is_fast_field_covered(fast_field, &warmup_info.fast_fields))
+            .collect();
+    }
+    if !skip_search && !deferred_fast_fields.is_empty() {
+        let precheck_wait_start = Instant::now();
+        let searcher_clone = searcher.clone();
+        let (checked_query, has_match, wait_duration, cpu_duration) = crate::search_thread_pool()
+            .run_cpu_intensive_with_priority(priority, move || {
+                let cpu_start = Instant::now();
+                let wait_duration = cpu_start.duration_since(precheck_wait_start);
+                let _span = debug_span!("match_precheck").entered();
+                let has_match = query_has_any_match(&searcher_clone, query.as_ref())?;
+                Result::<_, TantivyError>::Ok((
+                    query,
+                    has_match,
+                    wait_duration,
+                    cpu_start.elapsed(),
+                ))
+            })
+            .await
+            .map_err(|_| SearchError::Internal("match precheck task panicked".to_string()))
+            .and_then(|res| res.map_err(SearchError::from))
+            .inspect_err(|_| {
+                leaf_search_state_guard
+                    .set_state(SplitSearchState::Error(SplitSearchErrorKind::TantivySearch))
+            })?;
+        query = checked_query;
+        precheck_wait = wait_duration;
+        precheck_cpu = cpu_duration;
+        if has_match {
+            warm_up_fastfields(&searcher, &deferred_fast_fields)
+                .instrument(debug_span!("warm_up_fastfields"))
+                .instrument(warmup_span.clone().unwrap_or_else(Span::none))
+                .await
+                .inspect_err(|_| {
+                    leaf_search_state_guard
+                        .set_state(SplitSearchState::Error(SplitSearchErrorKind::Warmup))
+                })?;
+        } else {
+            skip_search = true;
+        }
+    }
+    if let Some(warmup_span) = warmup_span.take() {
+        warmup_span.record(
+            "downloaded_mb",
+            download_counters
+                .snapshot()
+                .0
+                .saturating_sub(downloaded_bytes_before_warmup) as f64
+                / BYTES_PER_MB,
+        );
+        warmup_span.record(
+            "total_mb",
+            byte_range_cache
+                .get_num_bytes()
+                .saturating_sub(cache_bytes_before_warmup) as f64
+                / BYTES_PER_MB,
+        );
+    }
     let warmup_end = Instant::now();
-    let warmup_duration: Duration = warmup_end.duration_since(warmup_start);
+    let warmup_duration: Duration = warmup_end
+        .duration_since(warmup_start)
+        .saturating_sub(precheck_wait + precheck_cpu);
     let warmup_size = ByteSize(byte_range_cache.get_num_bytes());
     LEAF_SEARCH_SINGLE_SPLIT_WARMUP_NUM_BYTES.observe(warmup_size.as_u64() as f64);
     // The memory for the warmup data was reserved while it was downloaded. We give back what the
@@ -1064,8 +1196,8 @@ async fn leaf_search_single_split(
             wait_for_search_permit_microsecs: search_permit.wait_for_acquisition().as_micros()
                 as u64,
             warmup_microsecs: warmup_duration.as_micros() as u64,
-            wait_for_cpu_pool_microsecs: 0,
-            cpu_search_microsecs: 0,
+            wait_for_cpu_pool_microsecs: precheck_wait.as_micros() as u64,
+            cpu_search_microsecs: precheck_cpu.as_micros() as u64,
         };
         let mut leaf_search_response = get_leaf_resp_from_count(0);
         leaf_search_response.resource_stats = Some(leaf_resource_stats_for_split(split_stats));
@@ -1147,8 +1279,9 @@ async fn leaf_search_single_split(
                     download_num_requests,
                     wait_for_search_permit_microsecs: wait_for_search_permit.as_micros() as u64,
                     warmup_microsecs: warmup_duration.as_micros() as u64,
-                    wait_for_cpu_pool_microsecs: cpu_thread_pool_wait_microsecs.as_micros() as u64,
-                    cpu_search_microsecs: cpu_start.elapsed().as_micros() as u64,
+                    wait_for_cpu_pool_microsecs: (precheck_wait + cpu_thread_pool_wait_microsecs)
+                        .as_micros() as u64,
+                    cpu_search_microsecs: (precheck_cpu + cpu_start.elapsed()).as_micros() as u64,
                 };
                 leaf_search_response.resource_stats =
                     Some(leaf_resource_stats_for_split(split_stats));
