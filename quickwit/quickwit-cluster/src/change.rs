@@ -27,10 +27,11 @@ use quickwit_transport::ChannelFactory;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::ClusterNode;
 use crate::member::NodeStateExt;
+use crate::metrics::GRPC_ADDRESS_REUSE_TOTAL;
 
 /// Describes a change in the cluster.
 #[derive(Debug, Clone)]
@@ -126,7 +127,37 @@ pub(crate) async fn compute_cluster_change_events(
             }
         };
     }
+    for cluster_event in &cluster_events {
+        // Skips `Add` events superseded later in the batch by a newer generation of the same node.
+        if let ClusterChange::Add(added_node) = cluster_event
+            && let Some(previous_node) = previous_nodes.get(&added_node.node_id)
+            && previous_node.chitchat_id() == added_node.chitchat_id()
+        {
+            for other_node in find_ready_nodes_sharing_grpc_addr(previous_node, previous_nodes) {
+                error!(
+                    "nodes `{}` and `{}` advertise the same gRPC address: the address of a dead \
+                     node was likely reused before Chitchat declared it dead",
+                    other_node.node_id, previous_node.node_id,
+                );
+                GRPC_ADDRESS_REUSE_TOTAL.inc();
+            }
+        }
+    }
     cluster_events
+}
+
+/// Returns the ready nodes other than `ready_node` that advertise the same gRPC address. Only one
+/// process can serve an address, so at least one of them is dead, e.g. a pod whose IP got reused
+/// before Chitchat declared it dead.
+fn find_ready_nodes_sharing_grpc_addr<'a>(
+    ready_node: &'a ClusterNode,
+    nodes: &'a BTreeMap<NodeId, ClusterNode>,
+) -> impl Iterator<Item = &'a ClusterNode> {
+    nodes.values().filter(move |node| {
+        node.is_ready
+            && node.node_id != ready_node.node_id
+            && node.grpc_advertise_addr == ready_node.grpc_advertise_addr
+    })
 }
 
 async fn compute_cluster_change_events_on_added(
@@ -1023,5 +1054,148 @@ pub(crate) mod tests {
                 );
             };
         }
+    }
+
+    #[tokio::test]
+    async fn test_compute_cluster_change_events_detects_grpc_addr_reuse() {
+        let cluster_id = "test-cluster".to_string();
+        let self_chitchat_id = ChitchatId::for_local_test(1234);
+        let channel_factory = for_test::channel_factory_for_test();
+
+        let summarize = |events: Vec<ClusterChange>| -> Vec<String> {
+            events
+                .into_iter()
+                .map(|event| {
+                    let (verb, node) = match event {
+                        ClusterChange::Add(node) => ("add", node),
+                        ClusterChange::Update { updated, .. } => ("update", updated),
+                        ClusterChange::Remove(node) => ("remove", node),
+                    };
+                    format!(
+                        "{verb} {}:{}",
+                        node.node_id,
+                        node.chitchat_id().generation_id
+                    )
+                })
+                .collect()
+        };
+
+        // A replacement node reuses the gRPC address of a dead node. Both nodes advertise the
+        // default gRPC address of `NodeStateBuilder`.
+        let dead_chitchat_id = ChitchatId::new("searcher-a", 1, ([127, 0, 0, 1], 7280).into());
+        let replacement_chitchat_id =
+            ChitchatId::new("searcher-b", 2, ([127, 0, 0, 1], 7280).into());
+        let not_ready_node_state = NodeStateBuilder::default().with_readiness(false).build();
+        let ready_node_state = NodeStateBuilder::default()
+            .with_readiness(true)
+            .with_key_value("my-key", "my-value")
+            .build();
+
+        let mut previous_nodes = BTreeMap::new();
+        let node_states = [
+            BTreeMap::new(),
+            BTreeMap::from_iter([(dead_chitchat_id.clone(), ready_node_state.clone())]),
+            // The replacement joins before Chitchat declares the dead node dead.
+            BTreeMap::from_iter([
+                (dead_chitchat_id.clone(), ready_node_state.clone()),
+                (
+                    replacement_chitchat_id.clone(),
+                    not_ready_node_state.clone(),
+                ),
+            ]),
+            BTreeMap::from_iter([
+                (dead_chitchat_id.clone(), ready_node_state.clone()),
+                (replacement_chitchat_id.clone(), ready_node_state.clone()),
+            ]),
+            BTreeMap::from_iter([(replacement_chitchat_id.clone(), ready_node_state.clone())]),
+        ];
+        let expected_events: [&[&str]; 4] = [
+            &["add searcher-a:1"],
+            &[],
+            // The dead node is only reported, not evicted.
+            &["add searcher-b:2"],
+            &["remove searcher-a:1"],
+        ];
+        let expected_nodes_sharing_grpc_addr: [&[&str]; 4] = [&[], &[], &["searcher-a"], &[]];
+
+        for ((window, expected_events), expected_node_ids) in node_states
+            .windows(2)
+            .zip(expected_events)
+            .zip(expected_nodes_sharing_grpc_addr)
+        {
+            let num_reuses_before = GRPC_ADDRESS_REUSE_TOTAL.get();
+            let events = compute_cluster_change_events(
+                &cluster_id,
+                &self_chitchat_id,
+                &mut previous_nodes,
+                &window[0],
+                &window[1],
+                &channel_factory,
+            )
+            .await;
+            assert_eq!(summarize(events), expected_events);
+            assert_eq!(
+                GRPC_ADDRESS_REUSE_TOTAL.get() - num_reuses_before,
+                expected_node_ids.len() as u64
+            );
+
+            let node_ids: Vec<&str> = previous_nodes
+                .get("searcher-b")
+                .filter(|node| node.is_ready)
+                .map(|replacement_node| {
+                    find_ready_nodes_sharing_grpc_addr(replacement_node, &previous_nodes)
+                        .map(|node| node.node_id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(node_ids, expected_node_ids);
+        }
+
+        // In a single batch, `searcher-a` restarts at a new address and `searcher-b` takes over the
+        // address of its first generation. The first generation is superseded, so this is not a
+        // reuse.
+        let reused_grpc_addr: SocketAddr = "10.0.0.1:7281".parse().unwrap();
+        let ready_node_state_at = |grpc_advertise_addr: SocketAddr| -> NodeState {
+            NodeStateBuilder::default()
+                .with_grpc_advertise_addr(grpc_advertise_addr)
+                .with_readiness(true)
+                .build()
+        };
+        let new_node_states = BTreeMap::from_iter([
+            (
+                ChitchatId::new("searcher-a", 1, ([127, 0, 0, 1], 7280).into()),
+                ready_node_state_at(reused_grpc_addr),
+            ),
+            (
+                ChitchatId::new("searcher-a", 2, ([127, 0, 0, 1], 7280).into()),
+                ready_node_state_at("10.0.0.2:7281".parse().unwrap()),
+            ),
+            (
+                ChitchatId::new("searcher-b", 1, ([127, 0, 0, 1], 7280).into()),
+                ready_node_state_at(reused_grpc_addr),
+            ),
+        ]);
+        let mut previous_nodes = BTreeMap::new();
+        let num_reuses_before = GRPC_ADDRESS_REUSE_TOTAL.get();
+
+        let events = compute_cluster_change_events(
+            &cluster_id,
+            &self_chitchat_id,
+            &mut previous_nodes,
+            &BTreeMap::new(),
+            &new_node_states,
+            &channel_factory,
+        )
+        .await;
+        assert_eq!(
+            summarize(events),
+            [
+                "add searcher-a:1",
+                "remove searcher-a:1",
+                "add searcher-a:2",
+                "add searcher-b:1",
+            ]
+        );
+        assert_eq!(GRPC_ADDRESS_REUSE_TOTAL.get(), num_reuses_before);
     }
 }
