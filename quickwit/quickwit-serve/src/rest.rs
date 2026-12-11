@@ -27,7 +27,7 @@ use quickwit_common::tower::BoxFutureInfaillible;
 use quickwit_config::{disable_ingest_v1, enable_ingest_v2};
 use quickwit_metrics::{counter, histogram, labels};
 use quickwit_search::SearchService;
-use tokio::net::{TcpListener, TcpStream};
+use quickwit_transport::{BoxedNetStream, NetListener};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -120,7 +120,7 @@ impl Predicate for CompressionPredicate {
 
 /// A ready-to-serve connection: TLS-terminated (`Left`) or plaintext (`Right`). Both implement
 /// `AsyncRead`/`AsyncWrite`, so the serve loop handles them uniformly.
-type MaybeTlsStream = Either<TlsStream<TcpStream>, TcpStream>;
+type MaybeTlsStream = Either<TlsStream<BoxedNetStream>, BoxedNetStream>;
 
 /// Wraps a stream of accepted TCP connections into the stream of connections the serve loop reads.
 ///
@@ -129,7 +129,7 @@ type MaybeTlsStream = Either<TlsStream<TcpStream>, TcpStream>;
 /// cannot block new connections; otherwise the plaintext stream is served directly. Either way the
 /// result is a single stream of [`MaybeTlsStream`]s.
 fn accept_connections(
-    tcp_incoming: impl Stream<Item = io::Result<TcpStream>> + Send + 'static,
+    tcp_incoming: impl Stream<Item = io::Result<BoxedNetStream>> + Send + 'static,
     tls_acceptor_opt: Option<TlsAcceptor>,
 ) -> Pin<Box<dyn Stream<Item = io::Result<MaybeTlsStream>> + Send>> {
     match tls_acceptor_opt {
@@ -143,7 +143,7 @@ fn accept_connections(
 
 /// Starts REST services.
 pub(crate) async fn start_rest_server(
-    tcp_listener: TcpListener,
+    tcp_listener: Box<dyn NetListener>,
     quickwit_services: Arc<QuickwitServices>,
     readiness_trigger: BoxFutureInfaillible<()>,
     shutdown_signal: BoxFutureInfaillible<()>,
@@ -272,7 +272,7 @@ pub(crate) async fn start_rest_server(
 /// (no TLS). It lets liveness/readiness probes reach the node even when the main REST API is put
 /// behind mTLS. The same routes remain mounted on the main REST server.
 pub(crate) async fn start_health_check_server(
-    tcp_listener: TcpListener,
+    tcp_listener: Box<dyn NetListener>,
     quickwit_services: Arc<QuickwitServices>,
     readiness_trigger: BoxFutureInfaillible<()>,
     shutdown_signal: BoxFutureInfaillible<()>,
@@ -319,7 +319,7 @@ struct MaxConnectionAge {
 #[allow(clippy::too_many_arguments)]
 async fn serve_warp_routes<F>(
     server_name: &str,
-    tcp_listener: TcpListener,
+    tcp_listener: Box<dyn NetListener>,
     routes: F,
     cors_allow_origins: Vec<String>,
     tls_acceptor_opt: Option<TlsAcceptor>,
@@ -373,13 +373,7 @@ where
     readiness_trigger.await;
 
     // A stream of accepted TCP connections, preserving the previous raw-`accept` semantics.
-    let tcp_incoming = futures_util::stream::unfold(tcp_listener, |tcp_listener| async move {
-        let tcp_accept_res = tcp_listener
-            .accept()
-            .await
-            .map(|(tcp_stream, _remote_addr)| tcp_stream);
-        Some((tcp_accept_res, tcp_listener))
-    });
+    let tcp_incoming = quickwit_transport::listener_incoming(tcp_listener);
     let mut incoming_connections = accept_connections(tcp_incoming, tls_acceptor_opt);
 
     loop {

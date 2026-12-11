@@ -16,6 +16,7 @@ use std::fmt;
 use std::time::Duration;
 
 use anyhow::Context;
+use quickwit_common::RuntimeEnv;
 use quickwit_common::runtimes::metrics::task_monitor;
 use quickwit_metrics::Counter;
 use sync_wrapper::SyncWrapper;
@@ -36,15 +37,53 @@ pub struct SpawnContext {
     pub(crate) scheduler_client: SchedulerClient,
     pub(crate) kill_switch: KillSwitch,
     pub(crate) registry: ActorRegistry,
+    /// Optional explicit Tokio runtime handle overriding `Actor::runtime_handle()` for every
+    /// actor spawned in this context (and its children). Used in DST (for example `turmoil`) so
+    /// all actors of a simulated host execute inside that host's single-threaded runtime.
+    pub(crate) runtime_handle_override: Option<tokio::runtime::Handle>,
+    /// Injectable clock and RNG environment shared across actors in this universe.
+    pub(crate) runtime_env: RuntimeEnv,
 }
 
 impl SpawnContext {
     pub fn new(scheduler_client: SchedulerClient) -> Self {
+        Self::with_runtime_env(scheduler_client, RuntimeEnv::default())
+    }
+
+    pub fn with_runtime_env(scheduler_client: SchedulerClient, runtime_env: RuntimeEnv) -> Self {
         SpawnContext {
             scheduler_client,
             kill_switch: Default::default(),
             registry: ActorRegistry::default(),
+            runtime_handle_override: None,
+            runtime_env,
         }
+    }
+
+    pub fn with_runtime_handle(
+        scheduler_client: SchedulerClient,
+        runtime_handle: tokio::runtime::Handle,
+    ) -> Self {
+        Self::with_runtime_handle_and_env(scheduler_client, runtime_handle, RuntimeEnv::default())
+    }
+
+    pub fn with_runtime_handle_and_env(
+        scheduler_client: SchedulerClient,
+        runtime_handle: tokio::runtime::Handle,
+        runtime_env: RuntimeEnv,
+    ) -> Self {
+        SpawnContext {
+            scheduler_client,
+            kill_switch: Default::default(),
+            registry: ActorRegistry::default(),
+            runtime_handle_override: Some(runtime_handle),
+            runtime_env,
+        }
+    }
+
+    /// Returns the injectable [`RuntimeEnv`] (clock + RNG) for actors in this context.
+    pub fn runtime_env(&self) -> &RuntimeEnv {
+        &self.runtime_env
     }
 
     pub fn spawn_builder<A: Actor>(&self) -> SpawnBuilder<A> {
@@ -68,6 +107,8 @@ impl SpawnContext {
             scheduler_client: self.scheduler_client.clone(),
             kill_switch: self.kill_switch.child(),
             registry: self.registry.clone(),
+            runtime_handle_override: self.runtime_handle_override.clone(),
+            runtime_env: self.runtime_env.clone(),
         }
     }
 
@@ -168,7 +209,11 @@ impl<A: Actor> SpawnBuilder<A> {
     pub fn spawn(self, actor: A) -> (Mailbox<A>, ActorHandle<A>) {
         // We prevent fast forward of the scheduler during  initialization.
         let no_advance_time_guard = self.spawn_ctx.scheduler_client.no_advance_time_guard();
-        let runtime_handle = actor.runtime_handle();
+        let runtime_handle = self
+            .spawn_ctx
+            .runtime_handle_override
+            .clone()
+            .unwrap_or_else(|| actor.runtime_handle());
         let task_label = actor.task_metrics_label();
         let monitor = task_monitor(task_label, &runtime_handle);
         let (ctx, inbox, state_rx) = self.create_actor_context_and_inbox(&actor);

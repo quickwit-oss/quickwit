@@ -18,11 +18,12 @@ use std::collections::binary_heap::PeekMut;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use quickwit_common::spawn_named_task;
+use quickwit_common::{spawn_named_task, spawn_named_task_on};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 type Callback = Box<dyn FnOnce() + Sync + Send + 'static>;
 
@@ -187,6 +188,16 @@ impl Drop for NoAdvanceTimeGuard {
 }
 
 pub fn start_scheduler() -> SchedulerClient {
+    start_scheduler_impl(None)
+}
+
+/// Starts a scheduler task pinned to `runtime_handle` so actor timers stay on the same Tokio
+/// runtime (and virtual clock) as the actors spawned with that handle.
+pub fn start_scheduler_on(runtime_handle: &tokio::runtime::Handle) -> SchedulerClient {
+    start_scheduler_impl(Some(runtime_handle))
+}
+
+fn start_scheduler_impl(runtime_handle_opt: Option<&tokio::runtime::Handle>) -> SchedulerClient {
     let (tx, rx) = flume::unbounded::<SchedulerMessage>();
     let scheduler_client = SchedulerClient {
         inner: Arc::new(SchedulerClientInner {
@@ -196,19 +207,24 @@ pub fn start_scheduler() -> SchedulerClient {
         }),
     };
     let mut scheduler = Scheduler::new(&scheduler_client);
-    spawn_named_task(
-        async move {
-            while let Ok(scheduler_message) = rx.recv_async().await {
-                match scheduler_message {
-                    SchedulerMessage::ProcessTime => scheduler.process_time(),
-                    SchedulerMessage::Schedule { callback, timeout } => {
-                        scheduler.process_schedule(callback, timeout);
-                    }
+    let scheduler_future = async move {
+        while let Ok(scheduler_message) = rx.recv_async().await {
+            match scheduler_message {
+                SchedulerMessage::ProcessTime => scheduler.process_time(),
+                SchedulerMessage::Schedule { callback, timeout } => {
+                    scheduler.process_schedule(callback, timeout);
                 }
             }
-        },
-        "scheduler",
-    );
+        }
+    };
+    match runtime_handle_opt {
+        Some(runtime_handle) => {
+            spawn_named_task_on(scheduler_future, "scheduler", runtime_handle);
+        }
+        None => {
+            spawn_named_task(scheduler_future, "scheduler");
+        }
+    }
     scheduler_client
 }
 

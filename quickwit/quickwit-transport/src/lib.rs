@@ -21,8 +21,12 @@
 
 mod accept;
 mod channel;
+mod net;
 mod tls;
 
 pub use accept::accept_tls_incoming;
 pub use channel::ChannelFactory;
+pub use net::{
+    BoxedNetStream, NetListener, NetListenerResolver, NetStream, TcpConnector, listener_incoming,
+};
 pub use tls::{make_tls_client_config, make_tls_server_config, reload_tls_cert};
