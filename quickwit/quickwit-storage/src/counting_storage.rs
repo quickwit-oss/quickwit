@@ -23,7 +23,9 @@ use tantivy::directory::OwnedBytes;
 use tokio::io::AsyncRead;
 
 use crate::storage::SendableAsync;
-use crate::{BulkDeleteError, ListObjectsStream, PutPayload, Storage, StorageResult};
+use crate::{
+    BulkDeleteError, ListObjectsStream, PutPayload, Storage, StorageErrorKind, StorageResult,
+};
 
 /// Per-request download counters tracked by [`CountingStorage`].
 ///
@@ -34,6 +36,8 @@ use crate::{BulkDeleteError, ListObjectsStream, PutPayload, Storage, StorageResu
 #[derive(Debug, Default)]
 pub struct DownloadCounters {
     bytes: AtomicU64,
+    /// Read requests started, including the ones that failed or are still in flight.
+    /// Used to enforce `CountingStorage::max_num_read_requests`.
     requests: AtomicU64,
 }
 
@@ -48,7 +52,6 @@ impl DownloadCounters {
 
     fn record_read(&self, num_bytes: u64) {
         self.bytes.fetch_add(num_bytes, Ordering::Relaxed);
-        self.requests.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -59,6 +62,11 @@ impl DownloadCounters {
 /// hotcache, short-lived cache) return before reaching this wrapper, so the counters
 /// measure downloads from object storage.
 ///
+/// It can also cap the number of read requests: once `max_num_read_requests` reads have been
+/// started, every new read fails right away with [`StorageErrorKind::RequestLimitExceeded`]. Reads
+/// count when they start, so failed and in-flight reads count too. The point is to fail
+/// pathological requests that would emit far too many GET requests.
+///
 /// Write methods (`put`, `delete`, `bulk_delete`) and metadata methods
 /// (`exists`, `file_num_bytes`, `check_connectivity`) are passed through
 /// without counting; we only record reads that materialise data.
@@ -66,6 +74,7 @@ impl DownloadCounters {
 pub struct CountingStorage {
     inner: Arc<dyn Storage>,
     counters: Arc<DownloadCounters>,
+    max_num_read_requests: u64,
 }
 
 impl CountingStorage {
@@ -73,12 +82,47 @@ impl CountingStorage {
     pub fn instrument_storage(
         inner: Arc<dyn Storage>,
     ) -> (Arc<dyn Storage>, Arc<DownloadCounters>) {
+        Self::instrument_storage_with_request_limit(inner, u64::MAX)
+    }
+
+    /// Same as [`CountingStorage::instrument_storage`], but reads fail with
+    /// [`StorageErrorKind::RequestLimitExceeded`] after `max_num_read_requests` reads.
+    pub fn instrument_storage_with_request_limit(
+        inner: Arc<dyn Storage>,
+        max_num_read_requests: u64,
+    ) -> (Arc<dyn Storage>, Arc<DownloadCounters>) {
         let counters = Arc::new(DownloadCounters::default());
         let instrumented_storage = Self {
             inner,
             counters: counters.clone(),
+            max_num_read_requests,
         };
         (Arc::new(instrumented_storage), counters)
+    }
+
+    /// Must be called once before each read request.
+    ///
+    /// Returns an error if the read would go over `max_num_read_requests`.
+    fn start_read_request(&self, path: &Path) -> StorageResult<()> {
+        let num_started_requests = self.counters.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        if num_started_requests <= self.max_num_read_requests {
+            return Ok(());
+        }
+        // Only the first rejected read logs, so a pathological request logs once.
+        if num_started_requests == self.max_num_read_requests + 1 {
+            quickwit_common::rate_limited_warn!(
+                limit_per_min = 10,
+                max_num_read_requests = self.max_num_read_requests,
+                path = %path.display(),
+                "request went over its limit of read requests"
+            );
+        }
+        Err(
+            StorageErrorKind::RequestLimitExceeded.with_error(anyhow::anyhow!(
+                "too many storage read requests: limit of {} read requests exceeded",
+                self.max_num_read_requests
+            )),
+        )
     }
 }
 
@@ -97,17 +141,19 @@ impl Storage for CountingStorage {
         // so we conservatively count the request only. `copy_to` is not on the
         // hot path of leaf search (only `get_slice` is), so this approximation
         // is acceptable.
-        self.counters.requests.fetch_add(1, Ordering::Relaxed);
+        self.start_read_request(path)?;
         self.inner.copy_to(path, output).await
     }
 
     async fn copy_to_file(&self, path: &Path, output_path: &Path) -> StorageResult<u64> {
+        self.start_read_request(path)?;
         let num_bytes = self.inner.copy_to_file(path, output_path).await?;
         self.counters.record_read(num_bytes);
         Ok(num_bytes)
     }
 
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
+        self.start_read_request(path)?;
         let bytes = self.inner.get_slice(path, range).await?;
         self.counters.record_read(bytes.len() as u64);
         Ok(bytes)
@@ -119,6 +165,7 @@ impl Storage for CountingStorage {
         range: Range<usize>,
         buffer: &mut [u8],
     ) -> StorageResult<()> {
+        self.start_read_request(path)?;
         self.inner.get_slice_into(path, range, buffer).await?;
         self.counters.record_read(buffer.len() as u64);
         Ok(())
@@ -132,6 +179,7 @@ impl Storage for CountingStorage {
         // We approximate the bytes by the requested range length on success.
         // The stream may yield fewer bytes if the caller drops it early, but
         // that is rare and the over-count is bounded by the requested range.
+        self.start_read_request(path)?;
         let range_len = range.len() as u64;
         let stream = self.inner.get_slice_stream(path, range).await?;
         self.counters.record_read(range_len);
@@ -139,6 +187,7 @@ impl Storage for CountingStorage {
     }
 
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
+        self.start_read_request(path)?;
         let bytes = self.inner.get_all(path).await?;
         self.counters.record_read(bytes.len() as u64);
         Ok(bytes)
@@ -213,8 +262,8 @@ mod tests {
         );
         assert_eq!(
             counters.snapshot(),
-            (5, 1),
-            "failed reads must not count as downloads"
+            (5, 2),
+            "failed reads count as requests, but not as downloaded bytes"
         );
     }
 
@@ -242,5 +291,41 @@ mod tests {
         let (download_num_bytes, download_num_requests) = counters.snapshot();
         assert_eq!(download_num_bytes, 0);
         assert_eq!(download_num_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn test_counting_storage_request_limit() {
+        let inner = RamStorageBuilder::default()
+            .put("foo", b"hello world")
+            .build();
+        let (storage, counters) =
+            CountingStorage::instrument_storage_with_request_limit(Arc::new(inner), 2);
+        storage.get_slice(Path::new("foo"), 0..5).await.unwrap();
+        // Failed reads count against the limit.
+        storage
+            .get_slice(Path::new("missing"), 0..5)
+            .await
+            .unwrap_err();
+        let storage_error = storage.get_all(Path::new("foo")).await.unwrap_err();
+        assert_eq!(storage_error.kind(), StorageErrorKind::RequestLimitExceeded);
+        // Every following read fails too, whatever the read method.
+        let storage_error = storage
+            .get_slice_stream(Path::new("foo"), 0..5)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(storage_error.kind(), StorageErrorKind::RequestLimitExceeded);
+        // Failed and rejected reads count as requests, but not as downloaded bytes.
+        assert_eq!(counters.snapshot(), (5, 4));
+    }
+
+    #[tokio::test]
+    async fn test_counting_storage_request_limit_error_to_io_error() {
+        let inner = RamStorageBuilder::default().put("foo", b"hello").build();
+        let (storage, _counters) =
+            CountingStorage::instrument_storage_with_request_limit(Arc::new(inner), 0);
+        let storage_error = storage.get_all(Path::new("foo")).await.unwrap_err();
+        let io_error = std::io::Error::from(storage_error);
+        assert_eq!(io_error.kind(), std::io::ErrorKind::QuotaExceeded);
     }
 }

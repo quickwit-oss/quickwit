@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -423,6 +423,32 @@ pub struct SearcherContext {
     pub aggregation_limit: AggregationLimitsGuard,
     /// Optional Lambda invoker for offloading leaf search to serverless functions.
     pub lambda_invoker: Option<Arc<dyn LambdaLeafSearchInvoker>>,
+    /// Maximum number of storage read requests (GET requests) a single split search can emit.
+    /// Past this limit, the split search fails with `SearchError::TooManyStorageRequests`.
+    ///
+    /// Reads served by a cache do not count. See [`split_search_max_num_storage_requests`].
+    pub split_search_max_num_storage_requests: u64,
+}
+
+/// Default of [`SearcherContext::split_search_max_num_storage_requests`].
+///
+/// A regular split search emits from a few to a few dozen read requests, so this limit is only
+/// reached by pathological queries.
+const DEFAULT_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS: u64 = 200;
+
+/// Reads the per-split limit of storage read requests from the
+/// `QW_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS` environment variable.
+///
+/// The environment variable is only read and parsed once. Later changes to it are ignored.
+fn split_search_max_num_storage_requests() -> u64 {
+    static SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS: OnceLock<u64> = OnceLock::new();
+    *SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS.get_or_init(|| {
+        quickwit_common::get_from_env(
+            "QW_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS",
+            DEFAULT_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS,
+            false,
+        )
+    })
 }
 
 impl std::fmt::Debug for SearcherContext {
@@ -494,6 +520,7 @@ impl SearcherContext {
             storage_cache_opt,
             aggregation_limit,
             lambda_invoker,
+            split_search_max_num_storage_requests: split_search_max_num_storage_requests(),
         }
     }
 

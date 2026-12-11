@@ -54,6 +54,9 @@ pub enum SearchError {
     /// The split search would have gone over a warmup memory limit.
     #[error("{0}")]
     OutOfWarmupMemory(String),
+    /// The split search would have gone over its limit of storage read requests.
+    #[error("{0}")]
+    TooManyStorageRequests(String),
 }
 
 impl SearchError {
@@ -69,6 +72,8 @@ impl SearchError {
             // TODO In the future, we might want to consider making a difference between
             // split/global errors. Right now the max split error is too conservative.
             SearchError::OutOfWarmupMemory(_) => false,
+            // The split search would emit the same storage requests on another searcher.
+            SearchError::TooManyStorageRequests(_) => false,
             // The request and the indexes are the same on every searcher, so these errors would
             // happen again.
             SearchError::IndexesNotFound { .. }
@@ -85,8 +90,8 @@ impl SearchError {
 
     /// Prefixes the error message with `context`, keeping the variant.
     ///
-    /// Only `Internal` and `OutOfWarmupMemory` get the context. The other variants are returned
-    /// unchanged.
+    /// Only `Internal`, `OutOfWarmupMemory` and `TooManyStorageRequests` get the context. The other
+    /// variants are returned unchanged.
     pub fn with_context(self, context: &str) -> SearchError {
         match self {
             SearchError::Internal(message) => {
@@ -94,6 +99,9 @@ impl SearchError {
             }
             SearchError::OutOfWarmupMemory(message) => {
                 SearchError::OutOfWarmupMemory(format!("{context}: {message}"))
+            }
+            SearchError::TooManyStorageRequests(message) => {
+                SearchError::TooManyStorageRequests(format!("{context}: {message}"))
             }
             other => other,
         }
@@ -137,6 +145,7 @@ impl ServiceError for SearchError {
             Self::TooManyRequests => ServiceErrorCode::TooManyRequests,
             Self::Unavailable(_) => ServiceErrorCode::Unavailable,
             Self::OutOfWarmupMemory(_) => ServiceErrorCode::Internal,
+            Self::TooManyStorageRequests(_) => ServiceErrorCode::Internal,
         }
     }
 }
@@ -185,14 +194,13 @@ pub fn parse_grpc_error(grpc_error: &tonic::Status) -> SearchError {
 
 impl From<TantivyError> for SearchError {
     fn from(tantivy_error: TantivyError) -> Self {
-        // Reading data can run out of warmup memory, for instance when opening the inverted index
-        // of a field.
-        if let TantivyError::IoError(io_error) = &tantivy_error
-            && io_error.kind() == io::ErrorKind::OutOfMemory
-        {
-            return SearchError::OutOfWarmupMemory(io_error.to_string());
+        // Reading data can run out of warmup memory or go over the storage request limit, for
+        // instance when opening the inverted index of a field.
+        if let TantivyError::IoError(io_error) = &tantivy_error {
+            search_error_from_io_error_kind(io_error)
+        } else {
+            SearchError::Internal(format!("tantivy error: {tantivy_error}"))
         }
-        SearchError::Internal(format!("tantivy error: {tantivy_error}"))
     }
 }
 
@@ -202,16 +210,28 @@ impl From<quickwit_directories::OutOfMemoryError> for SearchError {
     }
 }
 
-/// Hidden contract: in the search path, only the `CachingDirectory` returns
-/// `io::ErrorKind::OutOfMemory`, when the split search would go over its warmup memory limit. If
-/// another source ever returned that kind, the split would not be
-/// retried either, which is fine for a memory problem.
+/// Maps the io error kinds used to signal a split search limit to their `SearchError`.
+///
+/// Hidden contract: in the search path,
+/// - only the `CachingDirectory` returns `io::ErrorKind::OutOfMemory`, when the split search would
+///   go over its warmup memory limit.
+/// - only the `CountingStorage` returns `io::ErrorKind::QuotaExceeded` (through
+///   `StorageErrorKind::RequestLimitExceeded`), when the split search would go over its limit of
+///   storage read requests.
+///
+/// If another source ever returned one of these kinds, the split would not be retried either,
+/// which is fine for a resource problem.
+fn search_error_from_io_error_kind(io_error: &io::Error) -> SearchError {
+    match io_error.kind() {
+        io::ErrorKind::OutOfMemory => SearchError::OutOfWarmupMemory(io_error.to_string()),
+        io::ErrorKind::QuotaExceeded => SearchError::TooManyStorageRequests(io_error.to_string()),
+        _ => SearchError::Internal(format!("tantivy io error: {io_error}")),
+    }
+}
+
 impl From<io::Error> for SearchError {
     fn from(io_error: io::Error) -> Self {
-        if io_error.kind() == io::ErrorKind::OutOfMemory {
-            return SearchError::OutOfWarmupMemory(io_error.to_string());
-        }
-        SearchError::Internal(format!("io error: {io_error}"))
+        search_error_from_io_error_kind(&io_error)
     }
 }
 
@@ -325,6 +345,30 @@ mod tests {
         let search_error = SearchError::from(tantivy_error);
         assert!(matches!(search_error, SearchError::Internal(_)));
         assert!(search_error.is_retryable_on_another_searcher());
+    }
+
+    #[test]
+    fn test_storage_request_limit_error_is_not_retryable() {
+        use quickwit_storage::StorageErrorKind;
+        let storage_error =
+            StorageErrorKind::RequestLimitExceeded.with_error(anyhow::anyhow!("too many reads"));
+        let io_error = io::Error::from(storage_error);
+        let search_error = SearchError::from(io_error);
+        assert!(matches!(
+            search_error,
+            SearchError::TooManyStorageRequests(_)
+        ));
+        assert!(!search_error.is_retryable_on_another_searcher());
+
+        let storage_error =
+            StorageErrorKind::RequestLimitExceeded.with_error(anyhow::anyhow!("too many reads"));
+        let tantivy_error = TantivyError::IoError(Arc::new(io::Error::from(storage_error)));
+        let search_error = SearchError::from(tantivy_error);
+        assert!(matches!(
+            search_error,
+            SearchError::TooManyStorageRequests(_)
+        ));
+        assert!(!search_error.is_retryable_on_another_searcher());
     }
 
     #[test]
