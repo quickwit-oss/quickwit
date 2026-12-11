@@ -95,6 +95,13 @@ pub(crate) static GRPC_GOSSIP_ROUNDS_TOTAL: LazyCounter = lazy_counter!(
         subsystem: "cluster",
 );
 
+pub(crate) static GRPC_ADDRESS_REUSE_TOTAL: LazyCounter = lazy_counter!(
+        name: "grpc_address_reuse_total",
+        description: "Total number of times a node became ready while another ready node \
+                      advertised the same gRPC address.",
+        subsystem: "cluster",
+);
+
 pub(crate) fn spawn_metrics_task(
     weak_chitchat: Weak<Mutex<Chitchat>>,
     self_chitchat_id: ChitchatId,

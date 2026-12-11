@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 
 use crate::ClusterNode;
 use crate::member::NodeStateExt;
+use crate::metrics::GRPC_ADDRESS_REUSE_TOTAL;
 
 /// Describes a change in the cluster.
 #[derive(Debug, Clone)]
@@ -134,6 +135,7 @@ pub(crate) async fn compute_cluster_change_events(
                      node was likely reused before Chitchat declared it dead",
                     other_node.node_id, ready_node.node_id,
                 );
+                GRPC_ADDRESS_REUSE_TOTAL.inc();
             }
         }
     }
@@ -1108,6 +1110,7 @@ pub(crate) mod tests {
             .zip(expected_events)
             .zip(expected_nodes_sharing_grpc_addr)
         {
+            let num_reuses_before = GRPC_ADDRESS_REUSE_TOTAL.get();
             let events = compute_cluster_change_events(
                 &cluster_id,
                 &self_chitchat_id,
@@ -1118,6 +1121,10 @@ pub(crate) mod tests {
             )
             .await;
             assert_eq!(summarize(events), expected_events);
+            assert_eq!(
+                GRPC_ADDRESS_REUSE_TOTAL.get() - num_reuses_before,
+                expected_node_ids.len() as u64
+            );
 
             let node_ids: Vec<&str> = previous_nodes
                 .get("searcher-b")
