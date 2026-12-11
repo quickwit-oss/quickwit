@@ -1024,7 +1024,6 @@ pub trait MetastoreService: std::fmt::Debug + Send + Sync + 'static {
         request: GetClusterIdentityRequest,
     ) -> crate::metastore::MetastoreResult<GetClusterIdentityResponse>;
     async fn check_connectivity(&self) -> anyhow::Result<()>;
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri>;
 }
 #[derive(Debug, Clone)]
 pub struct MetastoreServiceClient {
@@ -1063,14 +1062,11 @@ impl MetastoreServiceClient {
             .max_encoding_message_size(max_message_size.0 as usize)
     }
     pub fn from_channel(
-        addr: std::net::SocketAddr,
         channel: tonic::transport::Channel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> Self {
-        let (_, connection_keys_watcher) = tokio::sync::watch::channel(
-            std::collections::HashSet::from_iter([addr]),
-        );
+        let (_, num_connections_rx) = tokio::sync::watch::channel::<usize>(1);
         let mut client = metastore_service_grpc_client::MetastoreServiceGrpcClient::new(
                 channel,
             )
@@ -1081,18 +1077,15 @@ impl MetastoreServiceClient {
                 .accept_compressed(compression_encoding)
                 .send_compressed(compression_encoding);
         }
-        let adapter = MetastoreServiceGrpcClientAdapter::new(
-            client,
-            connection_keys_watcher,
-        );
+        let adapter = MetastoreServiceGrpcClientAdapter::new(client, num_connections_rx);
         Self::new(adapter)
     }
     pub fn from_balance_channel(
-        balance_channel: quickwit_common::tower::BalanceChannel<std::net::SocketAddr>,
+        balance_channel: quickwit_common::tower::BalanceChannel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> MetastoreServiceClient {
-        let connection_keys_watcher = balance_channel.connection_keys_watcher();
+        let num_connections_rx = balance_channel.num_connections_watcher();
         let mut client = metastore_service_grpc_client::MetastoreServiceGrpcClient::new(
                 balance_channel,
             )
@@ -1103,10 +1096,7 @@ impl MetastoreServiceClient {
                 .accept_compressed(compression_encoding)
                 .send_compressed(compression_encoding);
         }
-        let adapter = MetastoreServiceGrpcClientAdapter::new(
-            client,
-            connection_keys_watcher,
-        );
+        let adapter = MetastoreServiceGrpcClientAdapter::new(client, num_connections_rx);
         Self::new(adapter)
     }
     pub fn from_mailbox<A>(mailbox: quickwit_actors::Mailbox<A>) -> Self
@@ -1367,9 +1357,6 @@ impl MetastoreService for MetastoreServiceClient {
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         self.inner.0.check_connectivity().await
     }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        self.inner.0.endpoints()
-    }
 }
 #[cfg(any(test, feature = "testsuite"))]
 pub mod mock_metastore_service {
@@ -1584,9 +1571,6 @@ pub mod mock_metastore_service {
         }
         async fn check_connectivity(&self) -> anyhow::Result<()> {
             self.inner.lock().await.check_connectivity().await
-        }
-        fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-            futures::executor::block_on(self.inner.lock()).endpoints()
         }
     }
 }
@@ -2494,9 +2478,6 @@ impl MetastoreService for MetastoreServiceTowerServiceStack {
     }
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         self.inner.0.check_connectivity().await
-    }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        self.inner.0.endpoints()
     }
 }
 type CreateIndexLayer = quickwit_common::tower::BoxLayer<
@@ -4446,13 +4427,11 @@ impl MetastoreServiceTowerLayerStack {
     }
     pub fn build_from_channel(
         self,
-        addr: std::net::SocketAddr,
         channel: tonic::transport::Channel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> MetastoreServiceClient {
         let client = MetastoreServiceClient::from_channel(
-            addr,
             channel,
             max_message_size,
             compression_encoding_opt,
@@ -4462,7 +4441,7 @@ impl MetastoreServiceTowerLayerStack {
     }
     pub fn build_from_balance_channel(
         self,
-        balance_channel: quickwit_common::tower::BalanceChannel<std::net::SocketAddr>,
+        balance_channel: quickwit_common::tower::BalanceChannel,
         max_message_size: bytesize::ByteSize,
         compression_encoding_opt: Option<tonic::codec::CompressionEncoding>,
     ) -> MetastoreServiceClient {
@@ -5299,31 +5278,21 @@ where
         }
         Ok(())
     }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        vec![
-            quickwit_common::uri::Uri::from_str(& format!("actor://localhost/{}", self
-            .inner.actor_instance_id())).expect("URI should be valid")
-        ]
-    }
 }
 #[derive(Debug, Clone)]
 pub struct MetastoreServiceGrpcClientAdapter<T> {
     inner: T,
     #[allow(dead_code)]
-    connection_addrs_rx: tokio::sync::watch::Receiver<
-        std::collections::HashSet<std::net::SocketAddr>,
-    >,
+    num_connections_rx: tokio::sync::watch::Receiver<usize>,
 }
 impl<T> MetastoreServiceGrpcClientAdapter<T> {
     pub fn new(
         instance: T,
-        connection_addrs_rx: tokio::sync::watch::Receiver<
-            std::collections::HashSet<std::net::SocketAddr>,
-        >,
+        num_connections_rx: tokio::sync::watch::Receiver<usize>,
     ) -> Self {
         Self {
             inner: instance,
-            connection_addrs_rx,
+            num_connections_rx,
         }
     }
 }
@@ -5943,19 +5912,10 @@ where
             ))
     }
     async fn check_connectivity(&self) -> anyhow::Result<()> {
-        if self.connection_addrs_rx.borrow().is_empty() {
+        if *self.num_connections_rx.borrow() == 0 {
             anyhow::bail!("no server currently available")
         }
         Ok(())
-    }
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        self.connection_addrs_rx
-            .borrow()
-            .iter()
-            .flat_map(|addr| quickwit_common::uri::Uri::from_str(
-                &format!("grpc://{addr}/{}.{}", "quickwit.metastore", "MetastoreService"),
-            ))
-            .collect()
     }
 }
 #[derive(Debug)]

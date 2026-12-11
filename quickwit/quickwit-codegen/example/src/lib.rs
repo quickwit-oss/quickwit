@@ -25,7 +25,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use quickwit_common::ServiceStream;
-use quickwit_common::uri::Uri;
 use tower::{Layer, Service};
 
 pub use crate::error::HelloError;
@@ -147,10 +146,6 @@ impl Hello for HelloImpl {
 
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         Ok(())
-    }
-
-    fn endpoints(&self) -> Vec<Uri> {
-        Vec::new()
     }
 }
 
@@ -280,7 +275,7 @@ mod tests {
             }
         });
         let channel = BalanceChannel::from_channel(
-            "127.0.0.1:6666".parse().unwrap(),
+            "127.0.0.1:6666".parse::<SocketAddr>().unwrap(),
             Endpoint::from_static("http://127.0.0.1:6666").connect_lazy(),
         );
         let grpc_client = HelloClient::from_balance_channel(channel, MAX_GRPC_MESSAGE_SIZE, None);
@@ -335,13 +330,9 @@ mod tests {
         assert!(matches!(error, TrySendError::Closed(_)));
 
         grpc_client.check_connectivity().await.unwrap();
-        assert_eq!(
-            grpc_client.endpoints(),
-            vec![Uri::from_str("grpc://127.0.0.1:6666/hello.Hello").unwrap()]
-        );
 
         // The connectivity check fails if there is no client behind the channel.
-        let (balance_channel, _): (BalanceChannel<SocketAddr>, _) = BalanceChannel::new();
+        let (balance_channel, _change_tx) = BalanceChannel::new::<SocketAddr>();
         let grpc_client =
             HelloClient::from_balance_channel(balance_channel, MAX_GRPC_MESSAGE_SIZE, None);
         assert_eq!(
@@ -435,7 +426,7 @@ mod tests {
             }
         });
         let channel = BalanceChannel::from_channel(
-            "127.0.0.1:33333".parse().unwrap(),
+            "127.0.0.1:33333".parse::<SocketAddr>().unwrap(),
             Endpoint::from_static("http://127.0.0.1:33333").connect_lazy(),
         );
         let grpc_client = HelloClient::from_balance_channel(
@@ -566,16 +557,6 @@ mod tests {
         );
 
         actor_client.check_connectivity().await.unwrap();
-        assert_eq!(
-            actor_client.endpoints(),
-            vec![
-                Uri::from_str(&format!(
-                    "actor://localhost/{}",
-                    actor_mailbox.actor_instance_id()
-                ))
-                .unwrap()
-            ]
-        );
 
         let (ping_stream_tx, ping_stream) = ServiceStream::new_bounded(1);
         let mut pong_stream = actor_client.ping(ping_stream).await.unwrap();
@@ -786,7 +767,7 @@ mod tests {
     #[tokio::test]
     async fn test_from_channel() {
         let balance_channed = BalanceChannel::from_channel(
-            "127.0.0.1:7777".parse().unwrap(),
+            "127.0.0.1:7777".parse::<SocketAddr>().unwrap(),
             Endpoint::from_static("http://127.0.0.1:7777").connect_lazy(),
         );
         HelloClient::from_balance_channel(balance_channed, MAX_GRPC_MESSAGE_SIZE, None);
@@ -872,12 +853,11 @@ mod tests {
     async fn test_transport_errors_handling() {
         quickwit_common::setup_logging_for_tests();
 
-        let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let channel = Endpoint::from_static("http://127.0.0.1:9999")
             .timeout(Duration::from_millis(100))
             .connect_lazy();
         let max_message_size = ByteSize::mib(1);
-        let grpc_client = HelloClient::from_channel(addr, channel, max_message_size, None);
+        let grpc_client = HelloClient::from_channel(channel, max_message_size, None);
 
         let error = grpc_client
             .hello(HelloRequest {

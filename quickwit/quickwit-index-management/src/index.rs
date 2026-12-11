@@ -443,7 +443,7 @@ impl IndexService {
             .mark_splits_for_deletion(mark_splits_for_deletion_request)
             .await?;
         // FIXME: return an error.
-        if let Err(err) = delete_splits_from_storage_and_metastore(
+        if let Err(error) = delete_splits_from_storage_and_metastore(
             index_uid.clone(),
             storage,
             self.metastore.clone(),
@@ -452,7 +452,7 @@ impl IndexService {
         )
         .await
         {
-            error!(metastore_endpoints=?self.metastore.endpoints(), index_id=%index_id, error=?err, "failed to delete all the split files during garbage collection");
+            error!(%index_id, ?error, "failed to delete split files during garbage collection");
         }
         for source_id in index_metadata.sources.keys() {
             let reset_source_checkpoint_request = ResetSourceCheckpointRequest {
