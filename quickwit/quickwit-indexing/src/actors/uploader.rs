@@ -148,7 +148,7 @@ impl SplitsUpdateSender {
                 {
                     bail!(
                         "failed to send upload split `{:?}`. the publisher is probably dead",
-                        &publisher_message
+                        publisher_message
                     );
                 }
             }
@@ -256,6 +256,14 @@ impl Actor for Uploader {
 
     fn name(&self) -> String {
         format!("{:?}", self.uploader_type)
+    }
+
+    fn task_metrics_label(&self) -> &'static str {
+        match self.uploader_type {
+            UploaderType::IndexUploader => "index_uploader",
+            UploaderType::MergeUploader => "merge_uploader",
+            UploaderType::DeleteUploader => "delete_uploader",
+        }
     }
 }
 
@@ -390,6 +398,9 @@ impl Handler<PackagedSplitBatch> for Uploader {
                         )));
                         return;
                     }
+                    packaged_split
+                        .split_stats
+                        .log(&metadata, &packaged_split.split_attrs.replaced_split_ids);
                     packaged_splits_and_metadata.push((packaged_split, metadata));
                 }
 
@@ -694,6 +705,7 @@ mod tests {
                     tags: Default::default(),
                     hotcache_bytes: Vec::new(),
                     split_files: Vec::new(),
+                    split_stats: Default::default(),
                 }],
                 checkpoint_delta_opt,
                 PublishLock::default(),
@@ -807,6 +819,7 @@ mod tests {
             tags: Default::default(),
             split_files: Vec::new(),
             hotcache_bytes: Vec::new(),
+            split_stats: Default::default(),
         };
         let package_split_2 = PackagedSplit {
             split_attrs: SplitAttrs {
@@ -834,6 +847,7 @@ mod tests {
             tags: Default::default(),
             split_files: Vec::new(),
             hotcache_bytes: Vec::new(),
+            split_stats: Default::default(),
         };
         uploader_mailbox
             .send_message(PackagedSplitBatch::new(
@@ -953,6 +967,7 @@ mod tests {
                     tags: Default::default(),
                     hotcache_bytes: Vec::new(),
                     split_files: Vec::new(),
+                    split_stats: Default::default(),
                 }],
                 checkpoint_delta_opt,
                 PublishLock::default(),
@@ -1133,6 +1148,7 @@ mod tests {
                     tags: Default::default(),
                     hotcache_bytes: Vec::new(),
                     split_files: Vec::new(),
+                    split_stats: Default::default(),
                 }],
                 checkpoint_delta_opt,
                 PublishLock::default(),

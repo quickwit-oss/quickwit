@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use aws_sdk_s3::Client as S3Client;
+use lru::LruCache;
 use quickwit_common::uri::Uri;
 use quickwit_config::{S3StorageConfig, StorageBackend};
 use tokio::sync::OnceCell;
 
 use super::s3_compatible_storage::create_s3_client;
+use crate::storage_factory::STORAGE_CACHE_CAPACITY;
 use crate::{
     DebouncedStorage, S3CompatibleObjectStorage, Storage, StorageFactory, StorageResolverError,
 };
@@ -34,6 +36,10 @@ pub struct S3CompatibleObjectStorageFactory {
     // end up being used, or if something like azure, gcs, or even local files, will be used
     // instead.
     s3_client: OnceCell<S3Client>,
+    // Bounded LRU cache of per-URI `DebouncedStorage` instances so concurrent requests targeting
+    // the same S3 URI share a debouncer without retaining unbounded entries for transient
+    // prefixes.
+    storage_cache: Mutex<LruCache<Uri, Arc<DebouncedStorage<S3CompatibleObjectStorage>>>>,
 }
 
 impl S3CompatibleObjectStorageFactory {
@@ -42,6 +48,7 @@ impl S3CompatibleObjectStorageFactory {
         Self {
             storage_config,
             s3_client: OnceCell::new(),
+            storage_cache: Mutex::new(LruCache::new(STORAGE_CACHE_CAPACITY)),
         }
     }
 }
@@ -53,6 +60,15 @@ impl StorageFactory for S3CompatibleObjectStorageFactory {
     }
 
     async fn resolve(&self, uri: &Uri) -> Result<Arc<dyn Storage>, StorageResolverError> {
+        if let Some(storage) = self
+            .storage_cache
+            .lock()
+            .expect("lock poisoned")
+            .get(uri)
+            .cloned()
+        {
+            return Ok(storage);
+        }
         let s3_client = self
             .s3_client
             .get_or_init(|| create_s3_client(&self.storage_config))
@@ -61,6 +77,67 @@ impl StorageFactory for S3CompatibleObjectStorageFactory {
         let storage =
             S3CompatibleObjectStorage::from_uri_and_client(&self.storage_config, uri, s3_client)
                 .await?;
-        Ok(Arc::new(DebouncedStorage::new(storage)))
+        let storage = self
+            .storage_cache
+            .lock()
+            .expect("lock poisoned")
+            .get_or_insert(uri.clone(), || Arc::new(DebouncedStorage::new(storage)))
+            .clone();
+        Ok(storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn test_factory() -> S3CompatibleObjectStorageFactory {
+        let s3_client = S3Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .build(),
+        );
+        S3CompatibleObjectStorageFactory {
+            storage_config: S3StorageConfig::default(),
+            s3_client: OnceCell::from(s3_client),
+            storage_cache: Mutex::new(LruCache::new(STORAGE_CACHE_CAPACITY)),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_s3_factory_caches_debounced_storage_per_uri() {
+        let factory = test_factory();
+
+        let uri_a = Uri::from_str("s3://bucket/index-a").unwrap();
+        let uri_b = Uri::from_str("s3://bucket/index-b").unwrap();
+
+        let storage_a1 = factory.resolve(&uri_a).await.unwrap();
+        let storage_a2 = factory.resolve(&uri_a).await.unwrap();
+        let storage_b = factory.resolve(&uri_b).await.unwrap();
+
+        assert!(Arc::ptr_eq(&storage_a1, &storage_a2));
+        assert!(!Arc::ptr_eq(&storage_a1, &storage_b));
+    }
+
+    #[tokio::test]
+    async fn test_s3_factory_lru_evicts_oldest_uri() {
+        let factory = test_factory();
+
+        let first_uri = Uri::from_str("s3://bucket/index-0").unwrap();
+        let first_storage = factory.resolve(&first_uri).await.unwrap();
+
+        for i in 1..=STORAGE_CACHE_CAPACITY.get() {
+            let uri = Uri::from_str(&format!("s3://bucket/index-{i}")).unwrap();
+            factory.resolve(&uri).await.unwrap();
+        }
+        assert_eq!(
+            factory.storage_cache.lock().unwrap().len(),
+            STORAGE_CACHE_CAPACITY.get()
+        );
+
+        let re_resolved = factory.resolve(&first_uri).await.unwrap();
+        assert!(!Arc::ptr_eq(&first_storage, &re_resolved));
     }
 }

@@ -43,7 +43,7 @@ const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")
 
 use crate::actors::Uploader;
 use crate::models::{
-    EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch,
+    EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch, SplitStats,
 };
 
 /// The role of the packager is to get an index writer and
@@ -78,7 +78,7 @@ impl Packager {
         }
     }
 
-    pub async fn process_indexed_split(
+    pub fn process_indexed_split(
         &self,
         split: IndexedSplit,
         ctx: &ActorContext<Self>,
@@ -105,6 +105,10 @@ impl Actor for Packager {
 
     fn name(&self) -> String {
         self.actor_name.to_string()
+    }
+
+    fn task_metrics_label(&self) -> &'static str {
+        quickwit_actors::to_task_metrics_label(self.actor_name)
     }
 
     fn runtime_handle(&self) -> Handle {
@@ -142,7 +146,7 @@ impl Handler<IndexedSplitBatch> for Packager {
                 );
                 return Ok(());
             }
-            let packaged_split = self.process_indexed_split(split, ctx).await?;
+            let packaged_split = self.process_indexed_split(split, ctx)?;
             packaged_splits.push(packaged_split);
         }
         ctx.send_message(
@@ -308,6 +312,18 @@ fn create_packaged_split(
 
     let serialized_split_fields = serialize_fields_metadata(&fields_metadata);
 
+    let searcher = index_reader.searcher();
+    let split_stats = match searcher.segment_readers().first() {
+        Some(segment_reader) => SplitStats::compute(
+            segment_reader,
+            &fields_metadata,
+            &split_files,
+            serialized_split_fields.len() as u64,
+            hotcache_bytes.len() as u64,
+        )?,
+        None => SplitStats::default(),
+    };
+
     let packaged_split = PackagedSplit {
         serialized_split_fields,
         split_attrs: split.split_attrs,
@@ -315,6 +331,7 @@ fn create_packaged_split(
         tags,
         split_files,
         hotcache_bytes,
+        split_stats,
     };
     Ok(packaged_split)
 }
