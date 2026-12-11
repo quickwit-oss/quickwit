@@ -32,12 +32,14 @@ use quickwit_proto::indexing::{
     PIPELINE_THROUGHPUT,
 };
 use quickwit_proto::ingest::ingester::IngesterStatus;
-use quickwit_proto::types::NodeId;
+use quickwit_proto::types::{NodeId, ShardId};
 use scheduling::{
     Eligibility, IndexerInfo, SourceToSchedule, SourceToScheduleType,
-    compute_max_num_shards_per_pipeline, is_shard_in_same_zone,
+    compute_max_num_shards_per_pipeline, compute_max_num_shards_per_pipeline_for_load,
+    is_shard_in_same_zone,
 };
 use serde::Serialize;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use ulid::Ulid;
 
@@ -122,17 +124,16 @@ pub struct IndexingSchedulerState {
 /// plane will wait at least `MIN_DURATION_BETWEEN_SCHEDULING` before comparing the desired
 /// plan with the running plan.
 pub struct IndexingScheduler {
-    cluster_id: String,
     self_node_id: NodeId,
     indexer_pool: IndexerPool,
     state: IndexingSchedulerState,
     pub(crate) next_rebuild_tracker: RebuildNotifier,
+    shard_budget_tx: watch::Sender<Option<usize>>,
 }
 
 impl fmt::Debug for IndexingScheduler {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("IndexingScheduler")
-            .field("cluster_id", &self.cluster_id)
             .field("node_id", &self.self_node_id)
             .field(
                 "last_applied_plan_ts",
@@ -191,6 +192,93 @@ fn is_locality_aware_scheduling_enabled() -> bool {
     *IS_LOCALITY_AWARE_SCHEDULING_ENABLED
 }
 
+/// When enabled, sources that require a pipeline per shard skip the indexing scheduler and are
+/// instead scheduled directly onto the same indexer. Requires locality-aware scheduling.
+fn is_local_single_shard_pipelines_enabled() -> bool {
+    static IS_LOCAL_SINGLE_SHARD_PIPELINES_ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        quickwit_common::get_bool_from_env("QW_ENABLE_LOCAL_SINGLE_SHARD_PIPELINES", false)
+    });
+    *IS_LOCAL_SINGLE_SHARD_PIPELINES_ENABLED
+}
+
+/// When enabled, the total number of pipelines in the cluster cannot exceed the total number of
+/// indexer CPUs.
+fn is_cluster_pipeline_cap_enabled() -> bool {
+    static IS_CLUSTER_PIPELINE_CAP_ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        quickwit_common::get_bool_from_env("QW_ENABLE_CLUSTER_PIPELINE_CAP", false)
+    });
+    *IS_CLUSTER_PIPELINE_CAP_ENABLED
+}
+
+/// The "shard budget" is the remaining number of shards the ingest controller can open. This only
+/// applies if the cap limiting the number of pipelines to the number of CPUs is on. It's a shard
+/// budget because the way to control the number of pipelines is to control the number of shards.
+///
+/// Each pipeline has a max shard count. One simple parameter to compute is the max shard count x
+/// the number of remaining unused CPUs.
+///
+/// However, shard placement and pipeline scheduling happen separately and thus are not predictable.
+/// It is possible to end up with pipelines that are not full. This needs to be accounted for as
+/// well, or we'll open too many shards and end up with a lot more pipelines than the limit.
+///
+/// To do this, we need to take into account the worst case - an indexer receives a number of shards
+/// that doesn't divide evenly into full pipelines, which produces 'wasted' pipelines.
+/// Example: if we have 2 indexers with 4 vcpus each and 3 total pipelines, we have 5 free
+/// pipelines. At 3 shards per pipeline, that means our best case is 15 more shards. However, if we
+/// place them as 7 shards on one indexer and 8 on the other, we could end up with 3 more pipelines
+/// on the first indexer (3 in one pipeline, 3 in a second pipeline, and a third pipeline for the
+/// leftover shard), and 3 pipelines in the other (3, 3, 2), which is 6 more pipelines, and puts us
+/// over the cap.
+///
+/// So instead, we compute the max of:
+/// * while still packing pipelines, what would happen if every new pipeline on an indexer was as
+///   wasteful as possible: all pipelines full, except for a last one with one shard
+///
+/// * every pipeline only gets one shard (no packing, the worst case)
+///
+/// This is not airtight. The point is to provide a good, not best, effort to reasonably limit the
+/// number of pipelines in the cluster, rather than an airtight ceiling.
+fn compute_shard_budget(
+    physical_plan: &PhysicalIndexingPlan,
+    sources: &[SourceToSchedule],
+    indexers: &[IndexerPoolEntry],
+    is_cluster_pipeline_cap_enabled: bool,
+) -> Option<usize> {
+    if !is_cluster_pipeline_cap_enabled {
+        return None;
+    }
+    let mut num_indexers = 0;
+    let mut num_cpu_millis = 0;
+    for indexer in indexers {
+        if matches!(
+            indexer.ingester_status,
+            IngesterStatus::Ready | IngesterStatus::Retiring | IngesterStatus::Decommissioning
+        ) {
+            num_indexers += 1;
+            num_cpu_millis += indexer.indexing_capacity.cpu_millis() as usize;
+        }
+    }
+    let num_cpus = num_cpu_millis.div_ceil(1_000);
+    let num_pipelines: usize = physical_plan
+        .indexing_tasks_per_indexer()
+        .values()
+        .map(Vec::len)
+        .sum();
+    let num_slots_per_pipeline = sources
+        .iter()
+        .map(|source| compute_max_num_shards_per_pipeline(&source.source_type).get() as usize)
+        .min()
+        .unwrap_or(1);
+    let num_free_pipelines = num_cpus.saturating_sub(num_pipelines);
+    let num_free_slots = num_free_pipelines * num_slots_per_pipeline;
+    let num_wasted_slots = num_indexers * (num_slots_per_pipeline - 1);
+    Some(
+        num_free_slots
+            .saturating_sub(num_wasted_slots)
+            .max(num_free_pipelines),
+    )
+}
+
 /// Computes the CPU load associated to a single shard of a given index.
 ///
 /// The array passed contains all of data we have about the shard of the index.
@@ -232,9 +320,28 @@ fn get_default_load_per_shard() -> NonZeroU32 {
     NonZeroU32::new(default_load_per_shard).unwrap()
 }
 
+/// Ingest v2 sources whose shards each need a full pipeline are local when the local single-shard
+/// pipelines flag is enabled, and sharded otherwise.
+fn ingest_v2_source_type(
+    shard_ids: Vec<ShardId>,
+    load_per_shard: NonZeroU32,
+    local_single_shard_pipelines: bool,
+) -> SourceToScheduleType {
+    if local_single_shard_pipelines
+        && compute_max_num_shards_per_pipeline_for_load(load_per_shard) == NonZeroU32::MIN
+    {
+        return SourceToScheduleType::Local { shard_ids };
+    }
+    SourceToScheduleType::Sharded {
+        shard_ids,
+        load_per_shard,
+    }
+}
+
 fn get_sources_to_schedule(
     model: &ControlPlaneModel,
     disable_ingest_v1: bool,
+    local_single_shard_pipelines: bool,
 ) -> Vec<SourceToSchedule> {
     if disable_ingest_v1 {
         debug!("skipping scheduling of ingest API sources because ingest v1 is disabled");
@@ -289,10 +396,11 @@ fn get_sources_to_schedule(
                 let load_per_shard = compute_load_per_shard(&shard_entries[..]);
                 sources.push(SourceToSchedule {
                     source_uid,
-                    source_type: SourceToScheduleType::Sharded {
+                    source_type: ingest_v2_source_type(
                         shard_ids,
                         load_per_shard,
-                    },
+                        local_single_shard_pipelines,
+                    ),
                     params_fingerprint,
                 });
             }
@@ -375,14 +483,18 @@ fn is_locality_aware(indexers: &IndexerPool) -> bool {
 }
 
 impl IndexingScheduler {
-    pub fn new(cluster_id: String, self_node_id: NodeId, indexer_pool: IndexerPool) -> Self {
+    pub fn new(self_node_id: NodeId, indexer_pool: IndexerPool) -> Self {
         IndexingScheduler {
-            cluster_id,
             self_node_id,
             indexer_pool,
             state: IndexingSchedulerState::default(),
             next_rebuild_tracker: RebuildNotifier::default(),
+            shard_budget_tx: watch::Sender::new(None),
         }
+    }
+
+    pub(crate) fn shard_budget_rx(&self) -> watch::Receiver<Option<usize>> {
+        self.shard_budget_tx.subscribe()
     }
 
     pub fn observable_state(&self) -> IndexingSchedulerState {
@@ -410,9 +522,16 @@ impl IndexingScheduler {
 
         let notify_on_drop = self.next_rebuild_tracker.start_rebuild();
 
-        let sources = get_sources_to_schedule(model, disable_ingest_v1());
-
         let is_locality_aware = is_locality_aware(&self.indexer_pool);
+
+        let sources = get_sources_to_schedule(
+            model,
+            disable_ingest_v1(),
+            // These features are not technically coupled, but a local, single shard pipeline with
+            // locality off would not assign the shard for decommissioning, and that would cause
+            // the shard not to drain properly. So this needs to be fixed going forward.
+            is_locality_aware && is_local_single_shard_pipelines_enabled(),
+        );
 
         let indexer_infos: FnvHashMap<NodeId, IndexerInfo> =
             build_indexer_infos(&indexers, is_locality_aware);
@@ -438,6 +557,14 @@ impl IndexingScheduler {
             &shard_locations,
             can_optimize_plan,
         );
+        let shard_budget = compute_shard_budget(
+            &new_physical_plan,
+            &sources,
+            &indexers,
+            is_cluster_pipeline_cap_enabled(),
+        );
+        self.shard_budget_tx.send_replace(shard_budget);
+
         let shard_locality_metrics =
             get_shard_locality_metrics(&new_physical_plan, &shard_locations, &indexer_infos);
         shard_locality_metrics.publish();
@@ -1272,11 +1399,8 @@ mod tests {
             plan
         };
 
-        let mut scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            IndexerPool::default(),
-        );
+        let mut scheduler =
+            IndexingScheduler::new(NodeId::from_str("control-plane"), IndexerPool::default());
         let locality_aware = false;
 
         // With no previous plan, the build starts from scratch: affinity-based placement gives
@@ -1313,6 +1437,22 @@ mod tests {
             shard_ids_for_indexer(&retained_plan, &indexer1),
             vec![shard2.clone()]
         );
+    }
+
+    #[test]
+    fn test_ingest_v2_source_type() {
+        let shard_ids = vec![ShardId::from(1)];
+        let full_pipeline_load = NonZeroU32::new(3_200).unwrap();
+        let default_load = NonZeroU32::new(1_000).unwrap();
+
+        let source_type = ingest_v2_source_type(shard_ids.clone(), full_pipeline_load, true);
+        assert!(matches!(source_type, SourceToScheduleType::Local { .. }));
+
+        let source_type = ingest_v2_source_type(shard_ids.clone(), full_pipeline_load, false);
+        assert!(matches!(source_type, SourceToScheduleType::Sharded { .. }));
+
+        let source_type = ingest_v2_source_type(shard_ids, default_load, true);
+        assert!(matches!(source_type, SourceToScheduleType::Sharded { .. }));
     }
 
     #[test]
@@ -1420,11 +1560,13 @@ mod tests {
         model.insert_shards(&index_uid, &"ingest_v2".to_string(), vec![shard]);
 
         let disable_ingest_v1 = false;
-        let sources: Vec<SourceToSchedule> = get_sources_to_schedule(&model, disable_ingest_v1);
+        let sources: Vec<SourceToSchedule> =
+            get_sources_to_schedule(&model, disable_ingest_v1, false);
         assert_eq!(sources.len(), 3);
 
         let disable_ingest_v1 = true;
-        let sources: Vec<SourceToSchedule> = get_sources_to_schedule(&model, disable_ingest_v1);
+        let sources: Vec<SourceToSchedule> =
+            get_sources_to_schedule(&model, disable_ingest_v1, false);
         assert_eq!(sources.len(), 2);
 
         let contains_any_ingest_v1_source = sources
@@ -1545,7 +1687,7 @@ mod tests {
                 model.add_source(index_uid, source_config.clone()).unwrap();
             }
 
-            let sources: Vec<SourceToSchedule> = get_sources_to_schedule(&model, false);
+            let sources: Vec<SourceToSchedule> = get_sources_to_schedule(&model, false, false);
             let mut indexer_infos = FnvHashMap::default();
             for i in 0..num_indexers {
                 let indexer_id = format!("indexer-{i}");
@@ -1586,11 +1728,7 @@ mod tests {
         indexer_pool.insert(ready_indexer_2.node_id.clone(), ready_indexer_2);
         indexer_pool.insert(retiring_indexer.node_id.clone(), retiring_indexer);
 
-        let scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let selected = scheduler.select_ready_or_retiring_indexers();
 
         assert_eq!(selected.len(), 2);
@@ -1619,11 +1757,7 @@ mod tests {
         indexer_pool.insert(decommissioning_1.node_id.clone(), decommissioning_1);
         indexer_pool.insert(initializing_1.node_id.clone(), initializing_1);
 
-        let scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let selected = scheduler.select_ready_or_retiring_indexers();
 
         assert_eq!(selected.len(), 2);
@@ -1637,13 +1771,70 @@ mod tests {
     #[test]
     fn test_select_available_indexers_returns_empty_when_pool_is_empty() {
         let indexer_pool = IndexerPool::default();
-        let scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let selected = scheduler.select_ready_or_retiring_indexers();
         assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn test_compute_shard_budget() {
+        let indexers = vec![
+            mock_indexer_node_info("indexer-1", IngesterStatus::Ready),
+            mock_indexer_node_info("indexer-2", IngesterStatus::Ready),
+            mock_indexer_node_info("indexer-3", IngesterStatus::Retiring),
+            mock_indexer_node_info("indexer-4", IngesterStatus::Decommissioned),
+        ];
+        let source = |source_type| SourceToSchedule {
+            source_uid: SourceUid {
+                index_uid: IndexUid::for_test("test-index", 0),
+                source_id: "test-source".to_string(),
+            },
+            source_type,
+            params_fingerprint: 0,
+        };
+        let local = source(SourceToScheduleType::Local {
+            shard_ids: vec![ShardId::from(1)],
+        });
+        let sharded = source(SourceToScheduleType::Sharded {
+            shard_ids: vec![ShardId::from(1)],
+            load_per_shard: NonZeroU32::new(1_000).unwrap(),
+        });
+        let plan_with_pipelines = |num_pipelines| {
+            let mut physical_plan = PhysicalIndexingPlan::with_indexer_ids(&[]);
+            for _ in 0..num_pipelines {
+                physical_plan
+                    .add_indexing_task(&NodeId::from_str("indexer-1"), IndexingTask::default());
+            }
+            physical_plan
+        };
+        let sources = [local, sharded];
+        let three_pipelines = plan_with_pipelines(3);
+        let seven_pipelines = plan_with_pipelines(7);
+
+        assert_eq!(
+            compute_shard_budget(&three_pipelines, &sources, &indexers, false),
+            None
+        );
+        assert_eq!(
+            compute_shard_budget(&three_pipelines, &sources[..1], &indexers, true),
+            Some(9)
+        );
+        assert_eq!(
+            compute_shard_budget(&three_pipelines, &sources[1..], &indexers, true),
+            Some(21)
+        );
+        assert_eq!(
+            compute_shard_budget(&three_pipelines, &sources, &indexers, true),
+            Some(9)
+        );
+        assert_eq!(
+            compute_shard_budget(&seven_pipelines, &sources[1..], &indexers, true),
+            Some(9)
+        );
+        assert_eq!(
+            compute_shard_budget(&seven_pipelines, &sources[1..], &indexers[2..], true),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1664,11 +1855,7 @@ mod tests {
             indexer_pool.insert(indexer.node_id.clone(), indexer);
         }
 
-        let scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let selected = scheduler.select_ready_and_draining_indexers();
 
         let selected_statuses: FnvHashSet<IngesterStatus> = selected
@@ -1826,11 +2013,7 @@ mod tests {
             indexer_pool.insert(indexer.node_id.clone(), indexer);
         }
 
-        let mut scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let mut scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let physical_plan = PhysicalIndexingPlan::with_indexer_ids(&[]);
         let waiter = scheduler.next_rebuild_tracker.next_rebuild_waiter();
         let notify_on_drop = scheduler.next_rebuild_tracker.start_rebuild();
@@ -1851,11 +2034,7 @@ mod tests {
         indexer_pool.insert(ready_indexer.node_id.clone(), ready_indexer);
         indexer_pool.insert(retiring_indexer.node_id.clone(), retiring_indexer);
 
-        let mut scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let mut scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
 
         let index_uid = IndexUid::from_str("index-1:11111111111111111111111111").unwrap();
         let task = IndexingTask {
@@ -1955,11 +2134,7 @@ mod tests {
         let indexer_pool = IndexerPool::default();
         let indexer = hanging_indexer_node_info(status);
         indexer_pool.insert(indexer.node_id.clone(), indexer);
-        let mut scheduler = IndexingScheduler::new(
-            "test-cluster".to_string(),
-            NodeId::from_str("control-plane"),
-            indexer_pool,
-        );
+        let mut scheduler = IndexingScheduler::new(NodeId::from_str("control-plane"), indexer_pool);
         let physical_plan = PhysicalIndexingPlan::with_indexer_ids(&[]);
         let waiter = scheduler.next_rebuild_tracker.next_rebuild_waiter();
         let notify_on_drop = scheduler.next_rebuild_tracker.start_rebuild();

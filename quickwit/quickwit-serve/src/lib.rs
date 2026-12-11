@@ -81,7 +81,7 @@ use quickwit_compaction::{
     wait_for_compactor_decommission,
 };
 use quickwit_config::service::QuickwitService;
-use quickwit_config::{ClusterConfig, IngestApiConfig, NodeConfig, disable_ingest_v1};
+use quickwit_config::{IngestApiConfig, NodeConfig, disable_ingest_v1};
 use quickwit_control_plane::control_plane::{ControlPlane, ControlPlaneEventSubscriber};
 use quickwit_control_plane::{IndexerPool, IndexerPoolEntry};
 use quickwit_index_management::{IndexService as IndexManager, IndexServiceError};
@@ -425,7 +425,6 @@ async fn start_control_plane_if_needed(
             universe,
             event_broker,
             self_node_id,
-            cluster.clone(),
             indexer_pool.clone(),
             ingester_pool.clone(),
             primary_metastore_client.clone(),
@@ -764,7 +763,7 @@ pub async fn serve_quickwit(
         };
 
     // Initialize Lambda invoker if enabled and searcher service is running
-    let searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
+    let mut searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
         if let Some(lambda_config) = &node_config.searcher_config.lambda {
             #[cfg(feature = "lambda")]
             {
@@ -772,11 +771,11 @@ pub async fn serve_quickwit(
                 warn!("offloading to lambda is EXPERIMENTAL. Use at your own risk");
                 let invoker =
                     quickwit_lambda_client::try_get_or_deploy_invoker(lambda_config).await?;
-                Arc::new(SearcherContext::new(
+                SearcherContext::new(
                     node_config.searcher_config.clone(),
                     search_split_cache_opt,
                     Some(invoker),
-                ))
+                )
             }
             #[cfg(not(feature = "lambda"))]
             {
@@ -784,17 +783,26 @@ pub async fn serve_quickwit(
                 bail!("lambda support is statically disabled, but enabled in configuration");
             }
         } else {
-            Arc::new(SearcherContext::new_without_invoker(
+            SearcherContext::new_without_invoker(
                 node_config.searcher_config.clone(),
                 search_split_cache_opt,
-            ))
+            )
         }
     } else {
-        Arc::new(SearcherContext::new_without_invoker(
+        SearcherContext::new_without_invoker(
             node_config.searcher_config.clone(),
             search_split_cache_opt,
-        ))
+        )
     };
+
+    if node_config.is_service_enabled(QuickwitService::Searcher) {
+        searcher_context
+            .initialize_storage_caches(&storage_resolver)
+            .await
+            .context("failed to open searcher storage caches")?;
+    }
+
+    let searcher_context = Arc::new(searcher_context);
 
     let read_replica_metastore_client_opt = local_metastore_server
         .resolve_read_only_client(&cluster, &node_config)
@@ -1142,6 +1150,7 @@ fn ingester_service_layer_stack(
         .stack_retain_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_truncate_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_close_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
+        .stack_advertise_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_decommission_layer(quickwit_common::tower::OneTaskPerCallLayer)
 }
 
@@ -1408,24 +1417,16 @@ async fn setup_control_plane(
     universe: &Universe,
     event_broker: &EventBroker,
     self_node_id: NodeId,
-    cluster: Cluster,
     indexer_pool: IndexerPool,
     ingester_pool: IngesterPool,
     metastore: MetastoreServiceClient,
     default_index_root_uri: Uri,
     ingest_api_config: &IngestApiConfig,
 ) -> anyhow::Result<Mailbox<ControlPlane>> {
-    let cluster_id = cluster.cluster_id().to_string();
-    let cluster_config = ClusterConfig {
-        cluster_id,
-        auto_create_indexes: true,
-        default_index_root_uri,
-        shard_throughput_limit: ingest_api_config.shard_throughput_limit,
-        shard_scale_up_factor: ingest_api_config.shard_scale_up_factor,
-    };
     let (control_plane_mailbox, _control_plane_handle, mut readiness_rx) = ControlPlane::spawn(
         universe,
-        cluster_config,
+        default_index_root_uri,
+        ingest_api_config,
         self_node_id,
         indexer_pool,
         ingester_pool,

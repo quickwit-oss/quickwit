@@ -81,6 +81,8 @@ coarsetime = "0.1"
 colored = "3.1"
 console-subscriber = "0.5"
 const_format = "0.2"
+cpu-time = "1.0"
+crc-fast = { version = "1.10", default-features = false }
 criterion = { version = "0.8", features = ["async_tokio"] }
 cron = "0.17"
 dashmap = "6.2"
@@ -92,6 +94,7 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 fail = "0.5"
 flate2 = "1.1"
 flume = "0.12"
+feuer = "0.2.0"
 fnv = "1"
 futures = "0.3"
 futures-util = { version = "0.3", default-features = false }
@@ -138,6 +141,7 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false }
 metrics-util = "0.20"
 mime_guess = "2.0"
 mini-moka = "0.10"
+mixtrics = "=0.2.5"
 mockall = "0.15"
 mrecordlog = { git = "https://github.com/quickwit-oss/mrecordlog", rev = "3b3562ef" }
 new_string_template = "1.5"
@@ -191,7 +195,7 @@ quote = "1.0"
 rand = "0.10"
 rand_distr = "0.6"
 rayon = "1.12"
-rdkafka = { version = "0.39", default-features = false, features = [
+rdkafka = { version = "0.40", default-features = false, features = [
   "cmake-build",
   "libz",
   "ssl",
@@ -301,7 +305,7 @@ username = "0.2"
 utoipa = { version = "4.2", features = ["time", "ulid"] }
 unicode-segmentation = "1.13"
 uuid = { version = "1.28", features = ["v4", "serde"] }
-vrl = { version = "0.37", default-features = false, features = [
+vrl = { version = "0.38", default-features = false, features = [
   "compiler",
   "stdlib",
   "value",
@@ -331,14 +335,14 @@ aws-smithy-types = { version = "1.9", features = [
 ] }
 aws-types = "1.7"
 
-azure_core = { version = "0.21", features = ["hmac_rust", "enable_reqwest_rustls"] }
-azure_identity = { version = "0.21", default-features = false, features = ["enable_reqwest_rustls"] }
-azure_storage = { version = "0.21", default-features = false, features = [
-  "enable_reqwest_rustls",
+azure_core = { version = "1", default-features = false, features = [
+  "hmac_rust",
+  "reqwest_rustls",
+  "tokio",
+  "xml",
 ] }
-azure_storage_blobs = { version = "0.21", default-features = false, features = [
-  "enable_reqwest_rustls",
-] }
+azure_identity = { version = "1", default-features = false }
+azure_storage_blob = { version = "1", default-features = false }
 
 opendal = { version = "0.59", default-features = false, features = [
   "http-transport-reqwest",
@@ -385,7 +389,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "e1acb3e0112f2b4819946aa4ea5742bf429853d8", default-features = false, features = [
+tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -394,7 +398,7 @@ tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "e1acb3e0112
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "e1acb3e0112f2b4819946aa4ea5742bf429853d8" }
+tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version

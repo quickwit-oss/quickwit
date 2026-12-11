@@ -25,18 +25,19 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::{Itertools as _, MinMaxResult};
 use quickwit_actors::Mailbox;
-use quickwit_common::Progress;
 use quickwit_common::pretty::PrettySample;
+use quickwit_common::{Progress, rate_limited_warn};
+use quickwit_config::IngestApiConfig;
 use quickwit_ingest::{IngesterPool, LocalShardsUpdate};
 use quickwit_proto::control_plane::{
-    AdviseResetShardsRequest, AdviseResetShardsResponse, GetOrCreateOpenShardsFailureReason,
-    GetOrCreateOpenShardsRequest, GetOrCreateOpenShardsResponse, GetOrCreateOpenShardsSubrequest,
-    GetOrCreateOpenShardsSuccess,
+    ADVISE_RESET_SHARDS_V2, AdviseResetShardsRequest, AdviseResetShardsResponse,
+    GetOrCreateOpenShardsFailureReason, GetOrCreateOpenShardsRequest,
+    GetOrCreateOpenShardsResponse, GetOrCreateOpenShardsSubrequest, GetOrCreateOpenShardsSuccess,
 };
 use quickwit_proto::ingest::ingester::{
-    CloseShardsRequest, CloseShardsResponse, IngesterService, IngesterStatus, InitShardFailure,
-    InitShardSubrequest, InitShardsRequest, InitShardsResponse, RetainShardsForSource,
-    RetainShardsRequest,
+    AdvertiseShardsRequest, CloseShardsRequest, CloseShardsResponse, IngesterService,
+    IngesterStatus, InitShardFailure, InitShardSubrequest, InitShardsRequest, InitShardsResponse,
+    RETAIN_SHARDS_V2, RetainShardsForSource, RetainShardsRequest,
 };
 use quickwit_proto::ingest::{
     Shard, ShardIdPosition, ShardIdPositions, ShardIds, ShardPKey, ShardState,
@@ -51,15 +52,16 @@ use rand::rngs::ThreadRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, rng};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::{Level, debug, enabled, error, info, instrument, warn};
 use ulid::Ulid;
 
-use super::scaling_arbiter::ScalingArbiter;
+use super::scaling_arbiter::{ScalingArbiter, ScalingMode};
+use super::scaling_permits::ScalingPermits;
 use crate::control_plane::ControlPlane;
 use crate::ingest::wait_handle::WaitHandle;
 use crate::metrics::REBALANCE_SHARDS;
-use crate::model::{ControlPlaneModel, ScalingMode, ShardEntry, ShardStats};
+use crate::model::{ControlPlaneModel, ShardEntry, ShardStats};
 
 const CLOSE_SHARDS_REQUEST_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(50)
@@ -68,6 +70,8 @@ const CLOSE_SHARDS_REQUEST_TIMEOUT: Duration = if cfg!(test) {
 };
 
 const INIT_SHARDS_REQUEST_TIMEOUT: Duration = CLOSE_SHARDS_REQUEST_TIMEOUT;
+
+const ADVERTISE_SHARDS_REQUEST_TIMEOUT: Duration = CLOSE_SHARDS_REQUEST_TIMEOUT;
 
 const CLOSE_SHARDS_UPON_REBALANCE_DELAY: Duration = if cfg!(test) {
     Duration::ZERO
@@ -303,6 +307,7 @@ pub struct IngestController {
     // This semaphore ensures that only one rebalance operation is performed at a time.
     rebalance_semaphore: Arc<Semaphore>,
     scaling_arbiter: ScalingArbiter,
+    scaling_permits: ScalingPermits,
 }
 
 impl fmt::Debug for IngestController {
@@ -392,46 +397,56 @@ impl IngestController {
     pub fn new(
         metastore: MetastoreServiceClient,
         ingester_pool: IngesterPool,
-        max_shard_ingestion_throughput_mib_per_sec: f32,
-        shard_scale_up_factor: f32,
+        ingest_api_config: &IngestApiConfig,
+        shard_budget_rx: watch::Receiver<Option<usize>>,
     ) -> Self {
         IngestController {
             metastore,
             ingester_pool,
             rebalance_semaphore: Arc::new(Semaphore::new(1)),
             stats: IngestControllerStats::default(),
-            scaling_arbiter: ScalingArbiter::with_max_shard_ingestion_throughput_mib_per_sec(
-                max_shard_ingestion_throughput_mib_per_sec,
-                shard_scale_up_factor,
-            ),
+            scaling_arbiter: ScalingArbiter::new(ingest_api_config, shard_budget_rx),
+            scaling_permits: ScalingPermits::new(ingest_api_config),
         }
     }
 
     /// Sends a retain shard request to the given list of ingesters.
     ///
     /// If the request fails, we just log an error.
-    pub(crate) fn sync_with_ingesters(
+    pub(crate) fn request_reconcile_with_ingesters(
         &self,
         ingesters: &BTreeSet<NodeId>,
         model: &ControlPlaneModel,
     ) {
         for ingester in ingesters {
-            self.sync_with_ingester(ingester, model);
+            self.request_reconcile_with_ingester(ingester, model);
         }
     }
 
-    pub(crate) fn sync_with_all_ingesters(&self, model: &ControlPlaneModel) {
+    pub(crate) fn request_reconcile_with_all_ingesters(&self, model: &ControlPlaneModel) {
         let ingesters: Vec<NodeId> = self.ingester_pool.keys();
         for ingester in ingesters {
-            self.sync_with_ingester(&ingester, model);
+            self.request_reconcile_with_ingester(&ingester, model);
         }
     }
 
-    /// Syncs the ingester in a fire and forget manner.
+    /// This is a versioned API. The versioning is necessary as a rollout mechanism.
+    /// V1 of the API instructed an ingester on which shards to truncate, and which to delete,
+    /// a control plane initiated mechanism.
     ///
+    /// V2 combines the logic of RetainShards with the API the ingester calls, AdviseResetShards,
+    /// to form an ingester initiated mechanism.
+    ///
+    /// V2 of RetainShards advises the ingester to call AdviseResetShards to reconcile the ingester
+    /// state with the control plane state. The legacy parts of the request remain for backwards
+    /// compatibility.
     /// The returned oneshot is just here for unit test to wait for the operation to terminate.
-    fn sync_with_ingester(&self, ingester_id: &NodeId, model: &ControlPlaneModel) -> WaitHandle {
-        info!(ingester = %ingester_id, "sync_with_ingester");
+    fn request_reconcile_with_ingester(
+        &self,
+        ingester_id: &NodeId,
+        model: &ControlPlaneModel,
+    ) -> WaitHandle {
+        info!(ingester = %ingester_id, "requesting shard reconciliation");
         let (wait_drop_guard, wait_handle) = WaitHandle::new();
         let Some(ingester) = self.ingester_pool.get(ingester_id) else {
             // TODO: (Maybe) We should mark the ingester as unavailable, and stop advertise its
@@ -439,7 +454,13 @@ impl IngestController {
             warn!("failed to sync with ingester `{ingester_id}`: not available");
             return wait_handle;
         };
-        let mut retain_shards_req = RetainShardsRequest::default();
+        let mut retain_shards_req = RetainShardsRequest {
+            // V2 advises the ingester to call AdviseResetShards, which will reconcile the shard
+            // state with the control plane.
+            // The legacy RetainShards logic is kept, for any ingesters running an older version.
+            api_version: RETAIN_SHARDS_V2,
+            ..Default::default()
+        };
         for (source_uid, shard_ids) in &*model.list_shards_for_node(ingester_id) {
             let shards_for_source = RetainShardsForSource {
                 index_uid: Some(source_uid.index_uid.clone()),
@@ -526,11 +547,12 @@ impl IngestController {
                 )
                 .await?;
             }
-            ScalingMode::Down => {
+            ScalingMode::Down(num_shards) => {
                 self.try_scale_down_shards(
                     local_shards_update.source_uid,
                     shard_stats,
                     min_shards,
+                    num_shards,
                     model,
                     progress,
                 )
@@ -650,7 +672,9 @@ impl IngestController {
         Ok(response)
     }
 
-    /// Calls init shards on the ingesters hosting newly opened shards.
+    /// Opens new shards on ingesters. The shards can't receive data until `advertise_shards` is
+    /// called as well. (Or, if the shard was successfully scheduled for indexing, and `fetch` is
+    /// called on it.)
     async fn init_shards(
         &self,
         init_shard_subrequests: Vec<InitShardSubrequest>,
@@ -725,6 +749,73 @@ impl IngestController {
         }
     }
 
+    /// Shards have to be opened, and then explicitly acknowledged, in order to be eligible to index
+    /// data. After it's confirmed that a shard was successfully opened on the metastore and
+    /// ingester, it can be marked ready for data.
+    async fn advertise_shards(
+        &self,
+        open_shards_response: &OpenShardsResponse,
+        progress: &Progress,
+    ) {
+        let mut shard_pkeys_by_ingester_id: HashMap<NodeId, Vec<ShardPKey>> = HashMap::new();
+
+        for open_shard_subresponse in &open_shards_response.subresponses {
+            let Some(shard) = &open_shard_subresponse.open_shard else {
+                continue;
+            };
+            let shard_pkey = ShardPKey {
+                index_uid: shard.index_uid.clone(),
+                source_id: shard.source_id.clone(),
+                shard_id: shard.shard_id.clone(),
+            };
+            shard_pkeys_by_ingester_id
+                .entry(NodeId::from_str(&shard.ingester_id))
+                .or_default()
+                .push(shard_pkey);
+        }
+        let mut advertise_shards_futures = FuturesUnordered::new();
+
+        for (ingester_id, shard_pkeys) in shard_pkeys_by_ingester_id {
+            let Some(ingester) = self.ingester_pool.get(&ingester_id) else {
+                rate_limited_warn!(
+                    limit_per_min = 10,
+                    "failed to advertise shards: ingester `{ingester_id}` is unavailable"
+                );
+                continue;
+            };
+            let advertise_shards_request = AdvertiseShardsRequest { shard_pkeys };
+            let advertise_shards_future = async move {
+                let advertise_shards_result = tokio::time::timeout(
+                    ADVERTISE_SHARDS_REQUEST_TIMEOUT,
+                    ingester.client.advertise_shards(advertise_shards_request),
+                )
+                .await;
+                (ingester_id, advertise_shards_result)
+            };
+            advertise_shards_futures.push(advertise_shards_future);
+        }
+        while let Some((ingester_id, advertise_shards_result)) = progress
+            .protect_future(advertise_shards_futures.next())
+            .await
+        {
+            match advertise_shards_result {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    rate_limited_warn!(
+                        limit_per_min = 10,
+                        "failed to advertise shards on `{ingester_id}`: {error}"
+                    );
+                }
+                Err(_elapsed) => {
+                    rate_limited_warn!(
+                        limit_per_min = 10,
+                        "failed to advertise shards on `{ingester_id}`: request timed out"
+                    );
+                }
+            }
+        }
+    }
+
     /// Attempts to increase the number of shards. This operation is rate limited to avoid creating
     /// to many shards in a short period of time. As a result, this method may not create any
     /// shard.
@@ -736,9 +827,9 @@ impl IngestController {
         progress: &Progress,
         num_shards_to_open: usize,
     ) -> MetastoreResult<()> {
-        if !model
-            .acquire_scaling_permits(&source_uid, ScalingMode::Up(num_shards_to_open))
-            .unwrap_or(false)
+        if !self
+            .scaling_permits
+            .acquire(&source_uid, ScalingMode::Up(num_shards_to_open))
         {
             return Ok(());
         }
@@ -759,7 +850,8 @@ impl IngestController {
                 if opened_shards.is_empty() {
                     // We did not manage to create the shard.
                     // We can release our permit.
-                    model.release_scaling_permits(&source_uid, ScalingMode::Up(num_shards_to_open));
+                    self.scaling_permits
+                        .release(&source_uid, ScalingMode::Up(num_shards_to_open));
                     warn!(
                         index_uid=%source_uid.index_uid,
                         source_id=%source_uid.source_id,
@@ -783,7 +875,8 @@ impl IngestController {
                     source_id=%source_uid.source_id,
                     "scaling up number of shards to {new_num_open_shards} failed: {metastore_error:?}"
                 );
-                model.release_scaling_permits(&source_uid, ScalingMode::Up(num_shards_to_open));
+                self.scaling_permits
+                    .release(&source_uid, ScalingMode::Up(num_shards_to_open));
                 Err(metastore_error)
             }
         }
@@ -936,7 +1029,8 @@ impl IngestController {
             init_shard_subrequests.push(init_shard_subrequest);
         }
 
-        // Let's first attempt to initialize these shards.
+        // Phase 1: Let's first attempt to open these shards on ingesters. Successes here mean the
+        // shards were successfully opened, but are not ready to persist data yet.
         let init_shards_response = self.init_shards(init_shard_subrequests, progress).await;
 
         let open_shard_subrequests = init_shards_response
@@ -958,6 +1052,7 @@ impl IngestController {
             })
             .collect();
 
+        // Phase 2: Record the successfully opened shards in the metastore, and update the model.
         let open_shards_response = progress
             .protect_future(open_shards_on_metastore_and_model(
                 open_shard_subrequests,
@@ -965,6 +1060,10 @@ impl IngestController {
                 model,
             ))
             .await?;
+
+        // Phase 3: Finally, for all shards we successfully opened and recorded in the metastore,
+        // mark them advertisable, meaning they can receive and index data.
+        self.advertise_shards(&open_shards_response, progress).await;
 
         let mut num_opened_shards_by_source: SourceShardCount = HashMap::new();
 
@@ -979,10 +1078,11 @@ impl IngestController {
     /// Attempts to decrease the number of shards. This operation is rate limited to avoid closing
     /// shards too aggressively. As a result, this method may not close any shard.
     async fn try_scale_down_shards(
-        &self,
+        &mut self,
         source_uid: SourceUid,
         shard_stats: ShardStats,
         min_shards: NonZeroUsize,
+        num_shards_to_close: usize,
         model: &mut ControlPlaneModel,
         progress: &Progress,
     ) -> MetastoreResult<()> {
@@ -991,48 +1091,68 @@ impl IngestController {
         if shard_stats.num_open_shards <= min_shards.get() {
             return Ok(());
         }
-        if !model
-            .acquire_scaling_permits(&source_uid, ScalingMode::Down)
-            .unwrap_or(false)
+        // Attempting to close shards past min_shards should not be possible (the previous step
+        // should guarantee this).
+        let new_num_open_shards = shard_stats
+            .num_open_shards
+            .saturating_sub(num_shards_to_close);
+        assert!(
+            new_num_open_shards >= min_shards.get(),
+            "scaling down below min_shards"
+        );
+        if !self
+            .scaling_permits
+            .acquire(&source_uid, ScalingMode::Down(num_shards_to_close))
         {
             return Ok(());
         }
-        let new_num_open_shards = shard_stats.num_open_shards - 1;
 
         info!(
             index_id=%source_uid.index_uid.index_id,
             source_id=%source_uid.source_id,
             "scaling down number of shards to {new_num_open_shards}"
         );
-        let Some((ingester_id, shard_id)) = find_scale_down_candidate(&source_uid, model) else {
-            model.release_scaling_permits(&source_uid, ScalingMode::Down);
-            return Ok(());
-        };
-        info!("scaling down shard {shard_id} from {ingester_id}");
-        let Some(ingester) = self.ingester_pool.get(&ingester_id) else {
-            model.release_scaling_permits(&source_uid, ScalingMode::Down);
-            return Ok(());
-        };
-        let shard_pkeys = vec![ShardPKey {
-            index_uid: Some(source_uid.index_uid.clone()),
-            source_id: source_uid.source_id.clone(),
-            shard_id: Some(shard_id.clone()),
-        }];
-        let close_shards_request = CloseShardsRequest { shard_pkeys };
+        let shards_to_close = find_scale_down_candidates(&source_uid, model, num_shards_to_close);
+        let closed_shards = progress
+            .protect_future(self.close_shards(shards_to_close))
+            .await;
 
-        if let Err(error) = progress
-            .protect_future(ingester.client.close_shards(close_shards_request))
-            .await
-        {
-            warn!("failed to scale down number of shards: {error}");
-            model.release_scaling_permits(&source_uid, ScalingMode::Down);
+        if closed_shards.is_empty() {
+            self.scaling_permits
+                .release(&source_uid, ScalingMode::Down(num_shards_to_close));
             return Ok(());
         }
-        model.close_shards(&source_uid, &[shard_id]);
+        let closed_shard_ids: Vec<ShardId> = closed_shards
+            .iter()
+            .map(|shard_pkey| shard_pkey.shard_id().clone())
+            .collect();
+        model.close_shards(&source_uid, &closed_shard_ids);
         Ok(())
     }
 
+    /// This is a versioned API. The versioning is necessary as a rollout mechanism.
+    /// V1 of the API asked the control plane which shards to truncate and which to delete.
+    ///
+    /// V2 returns a complete view of the control plane's state of the ingester - which shards are
+    /// open and should be advertised, truncation positions, and which shards are not in the model.
+    /// Those shards should be deleted.
+    /// Shards for any index that was deleted should be force deleted.
     pub(crate) fn advise_reset_shards(
+        &self,
+        request: AdviseResetShardsRequest,
+        model: &ControlPlaneModel,
+    ) -> AdviseResetShardsResponse {
+        if request.api_version == ADVISE_RESET_SHARDS_V2 {
+            self.reconcile_shards(request, model)
+        } else {
+            self.advise_reset_shards_v1(request, model)
+        }
+    }
+
+    /// There's duplication between advise_reset_shards_v1 and reconcile_shards, to note that they
+    /// are essentially separate APIs that share a protobuf for compatibility reasons. An indexer
+    /// will only ever send one type of request, depending on the image it's running.
+    fn advise_reset_shards_v1(
         &self,
         request: AdviseResetShardsRequest,
         model: &ControlPlaneModel,
@@ -1109,7 +1229,76 @@ impl IngestController {
 
         AdviseResetShardsResponse {
             shards_to_delete,
-            shards_to_truncate,
+            shards_to_keep: shards_to_truncate,
+            ..Default::default()
+        }
+    }
+
+    /// There's duplication between advise_reset_shards_v1 and reconcile_shards, to note that they
+    /// are essentially separate APIs that share a protobuf for compatibility reasons. An indexer
+    /// will only ever send one type of request, depending on the image it's running.
+    fn reconcile_shards(
+        &self,
+        request: AdviseResetShardsRequest,
+        model: &ControlPlaneModel,
+    ) -> AdviseResetShardsResponse {
+        info!(
+            "received reconcile shards request from `{}`",
+            request.ingester_id
+        );
+        debug!(shard_ids=?summarize_shard_ids(&request.shard_ids), "reconcile shards");
+
+        let mut shards_to_delete: Vec<ShardIds> = Vec::new();
+        let mut shards_to_force_delete: Vec<ShardIds> = Vec::new();
+        let mut shards_to_keep: Vec<ShardIdPositions> = Vec::new();
+
+        for shard_ids in request.shard_ids {
+            let source_uid = SourceUid {
+                index_uid: shard_ids.index_uid().clone(),
+                source_id: shard_ids.source_id.clone(),
+            };
+            let Some(shard_entries) = model.get_shards_for_source(&source_uid) else {
+                // The source no longer exists: we can safely delete all the shards.
+                shards_to_force_delete.push(shard_ids);
+                continue;
+            };
+            let mut shard_ids_to_delete = Vec::new();
+            let mut shard_positions = Vec::new();
+
+            for shard_id in shard_ids.shard_ids {
+                let Some(shard_entry) = shard_entries.get(&shard_id) else {
+                    shard_ids_to_delete.push(shard_id);
+                    continue;
+                };
+                shard_positions.push(ShardIdPosition {
+                    shard_id: Some(shard_id),
+                    publish_position_inclusive: Some(shard_entry.publish_position_inclusive()),
+                });
+            }
+            if !shard_ids_to_delete.is_empty() {
+                shards_to_delete.push(ShardIds {
+                    index_uid: Some(source_uid.index_uid.clone()),
+                    source_id: source_uid.source_id.clone(),
+                    shard_ids: shard_ids_to_delete,
+                });
+            }
+            if !shard_positions.is_empty() {
+                shards_to_keep.push(ShardIdPositions {
+                    index_uid: Some(source_uid.index_uid),
+                    source_id: source_uid.source_id,
+                    shard_positions,
+                });
+            }
+        }
+        debug!(
+            shard_ids_to_delete=?summarize_shard_ids(&shards_to_delete),
+            shard_ids_to_force_delete=?summarize_shard_ids(&shards_to_force_delete),
+            "reconcile shards response"
+        );
+        AdviseResetShardsResponse {
+            shards_to_delete,
+            shards_to_keep,
+            reconcile_shards_to_force_delete: shards_to_force_delete,
         }
     }
 
@@ -1184,7 +1373,7 @@ impl IngestController {
         {
             // We temporarily disable the ability the scale down the number of shards for
             // the source to avoid closing the shards we just opened.
-            model.drain_scaling_permits(source_uid, ScalingMode::Down);
+            self.scaling_permits.drain_scale_down_permits(source_uid);
         }
         let close_shards_fut = self.close_shards(shards_to_close);
         let mailbox_clone = mailbox.clone();
@@ -1383,19 +1572,20 @@ pub(crate) struct RebalanceShardsCallback {
     pub rebalance_permit: OwnedSemaphorePermit,
 }
 
-/// Finds a shard on the ingester with the highest number of open
-/// shards for this source.
-///
-/// If multiple shards are hosted on that ingester, the shard with the lowest (oldest)
-/// shard ID is chosen.
-fn find_scale_down_candidate(
+/// Finds up to `num_shards_to_close` open shards of the source, taking each at random from the
+/// ingester with the most remaining open shards so closures spread across ingesters.
+fn find_scale_down_candidates(
     source_uid: &SourceUid,
     model: &ControlPlaneModel,
-) -> Option<(NodeId, ShardId)> {
+    num_shards_to_close: usize,
+) -> Vec<Shard> {
     let mut shard_entries_by_ingester_id: HashMap<NodeId, Vec<&ShardEntry>> = HashMap::new();
     let mut rng = rng();
 
-    for shard in model.get_shards_for_source(source_uid)?.values() {
+    let Some(shard_entries) = model.get_shards_for_source(source_uid) else {
+        return Vec::new();
+    };
+    for shard in shard_entries.values() {
         if shard.is_open() {
             shard_entries_by_ingester_id
                 .entry(NodeId::from_str(&shard.ingester_id))
@@ -1403,40 +1593,48 @@ fn find_scale_down_candidate(
                 .push(shard);
         }
     }
-    shard_entries_by_ingester_id
-        .into_iter()
-        // We use a random number to break ties... The HashMap is randomly seeded so this is
-        // should not make much difference, but we might want to be as explicit as possible.
-        .max_by_key(|(_ingester_id, shard_entries)| (shard_entries.len(), rng.next_u32()))
-        .map(|(ingester_id, shard_entries)| {
-            (
-                ingester_id,
-                shard_entries.choose(&mut rng).unwrap().shard_id().clone(),
-            )
-        })
+    for shard_entries in shard_entries_by_ingester_id.values_mut() {
+        shard_entries.shuffle(&mut rng);
+    }
+    let num_open_shards: usize = shard_entries_by_ingester_id.values().map(Vec::len).sum();
+    let num_scale_down_candidates = num_shards_to_close.min(num_open_shards);
+    let mut scale_down_candidates = Vec::with_capacity(num_scale_down_candidates);
+
+    for _ in 0..num_scale_down_candidates {
+        let shard_entries = shard_entries_by_ingester_id
+            .values_mut()
+            // We use a random number to break ties... The HashMap is randomly seeded so this
+            // should not make much difference, but we might want to be as explicit as possible.
+            .max_by_key(|shard_entries| (shard_entries.len(), rng.next_u32()))
+            .expect("there should be at least one ingester with open shards");
+        let shard_entry = shard_entries
+            .pop()
+            .expect("the ingester with the most open shards should have at least one");
+        scale_down_candidates.push(shard_entry.shard.clone());
+    }
+    scale_down_candidates
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::str::FromStr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use itertools::Itertools;
     use quickwit_actors::Universe;
     use quickwit_common::setup_logging_for_tests;
-    use quickwit_common::shared_consts::DEFAULT_SHARD_THROUGHPUT_LIMIT;
     use quickwit_common::tower::DelayLayer;
     use quickwit_config::{DocMapping, INGEST_V2_SOURCE_ID, SourceConfig};
     use quickwit_ingest::{IngesterPoolEntry, RateMibPerSec, ShardInfo};
     use quickwit_metastore::IndexMetadata;
     use quickwit_proto::control_plane::GetOrCreateOpenShardsSubrequest;
     use quickwit_proto::ingest::ingester::{
-        CloseShardsResponse, IngesterServiceClient, IngesterStatus, InitShardSuccess,
-        InitShardsResponse, MockIngesterService, RetainShardsResponse,
+        AdvertiseShardsResponse, CloseShardsResponse, IngesterServiceClient, IngesterStatus,
+        InitShardSuccess, InitShardsResponse, MockIngesterService, RetainShardsResponse,
     };
-    use quickwit_proto::ingest::{IngestV2Error, Shard, ShardState};
+    use quickwit_proto::ingest::{IngestV2Error, IngestV2Result, Shard, ShardState};
     use quickwit_proto::metastore::{
         self, MetastoreError, MockMetastoreService, OpenShardSubresponse,
     };
@@ -1444,8 +1642,9 @@ mod tests {
 
     use super::*;
 
-    const TEST_SHARD_THROUGHPUT_LIMIT_MIB: f32 =
-        DEFAULT_SHARD_THROUGHPUT_LIMIT.as_u64() as f32 / quickwit_common::shared_consts::MIB as f32;
+    fn unbounded_shard_budget_rx() -> watch::Receiver<Option<usize>> {
+        watch::channel(None).1
+    }
 
     fn ingester_pool_entry(
         status: IngesterStatus,
@@ -1555,6 +1754,23 @@ mod tests {
                 };
                 Ok(response)
             });
+        let index_uid_1_clone = index_uid_1.clone();
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+
+                let shard_pkey = &request.shard_pkeys[0];
+                assert_eq!(shard_pkey.index_uid(), &index_uid_1_clone);
+                assert_eq!(shard_pkey.source_id, source_id);
+                assert_eq!(shard_pkey.shard_id(), ShardId::from(1));
+
+                let response = AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                };
+                Ok(response)
+            });
         let ingester = IngesterServiceClient::from_mock(mock_ingester);
         ingester_pool.insert(
             NodeId::from_str("test-ingester-2"),
@@ -1564,8 +1780,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -1751,8 +1967,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -1792,8 +2008,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
         let mut model = ControlPlaneModel::default();
 
@@ -2102,8 +2318,8 @@ mod tests {
         let controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let ingester_id_0 = NodeId::from_str("test-ingester-0");
@@ -2331,8 +2547,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -2394,6 +2610,22 @@ mod tests {
                 };
                 Ok(response)
             });
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+
+                let shard_pkey = &request.shard_pkeys[0];
+                assert_eq!(shard_pkey.index_uid(), &("test-index", 0));
+                assert_eq!(shard_pkey.source_id, "test-source");
+                assert_eq!(shard_pkey.shard_id(), ShardId::from(0));
+
+                let response = AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                };
+                Ok(response)
+            });
 
         ingester_pool.insert(
             NodeId::from_str("test-ingester-1"),
@@ -2447,6 +2679,21 @@ mod tests {
                     failures: Vec::new(),
                 })
             });
+        let advertised_shard_ids: Arc<Mutex<HashSet<ShardId>>> = Arc::default();
+        let advertised_shard_ids_clone = advertised_shard_ids.clone();
+        mock_ingester
+            .expect_advertise_shards()
+            .times(3)
+            .returning(move |request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                advertised_shard_ids_clone
+                    .lock()
+                    .unwrap()
+                    .insert(request.shard_pkeys[0].shard_id().clone());
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            });
         let ingester_client = IngesterServiceClient::from_mock(mock_ingester);
         let ingester_pool = IngesterPool::default();
         for (ingester_id, zone) in [
@@ -2490,8 +2737,8 @@ mod tests {
         let mut controller = IngestController::new(
             MetastoreServiceClient::from_mock(mock_metastore),
             ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let opened_by_zone = controller
@@ -2519,6 +2766,214 @@ mod tests {
             ingester_ids,
             HashSet::from(["ingester-a", "ingester-b", "ingester-c"])
         );
+        let opened_shard_ids: HashSet<ShardId> = model
+            .all_shards()
+            .map(|shard| shard.shard_id().clone())
+            .collect();
+        assert_eq!(*advertised_shard_ids.lock().unwrap(), opened_shard_ids);
+    }
+
+    #[tokio::test]
+    async fn test_try_open_shards_advertise_shards() {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_uid = SourceUid {
+            index_uid: index_uid.clone(),
+            source_id: INGEST_V2_SOURCE_ID.to_string(),
+        };
+        let mut model = ControlPlaneModel::default();
+        model.add_index(IndexMetadata::for_test(
+            "test-index",
+            "ram://indexes/test-index",
+        ));
+        model
+            .add_source(&index_uid, SourceConfig::ingest_v2())
+            .unwrap();
+
+        let case = Arc::new(AtomicUsize::new(0));
+        let advertised_shard_ids: Arc<Mutex<Vec<ShardId>>> = Arc::default();
+
+        let init_all_shards = |request: InitShardsRequest| -> IngestV2Result<InitShardsResponse> {
+            let successes = request
+                .subrequests
+                .into_iter()
+                .map(|subrequest| InitShardSuccess {
+                    subrequest_id: subrequest.subrequest_id,
+                    shard: subrequest.shard,
+                })
+                .collect();
+            Ok(InitShardsResponse {
+                successes,
+                failures: Vec::new(),
+            })
+        };
+
+        let mut mock_ingester = MockIngesterService::new();
+        mock_ingester
+            .expect_init_shards()
+            .times(3)
+            .returning(init_all_shards);
+        mock_ingester.expect_advertise_shards().times(2).returning({
+            let case = case.clone();
+            let advertised_shard_ids = advertised_shard_ids.clone();
+            move |request| {
+                advertised_shard_ids.lock().unwrap().extend(
+                    request
+                        .shard_pkeys
+                        .iter()
+                        .map(|shard_pkey| shard_pkey.shard_id().clone()),
+                );
+                if case.load(Ordering::Relaxed) == 2 {
+                    return Err(IngestV2Error::Internal("unimplemented".to_string()));
+                }
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            }
+        });
+
+        let mut mock_slow_ingester = MockIngesterService::new();
+        mock_slow_ingester
+            .expect_init_shards()
+            .once()
+            .returning(init_all_shards);
+        mock_slow_ingester.expect_advertise_shards().never();
+        let slow_ingester_client = IngesterServiceClient::tower()
+            .stack_advertise_shards_layer(DelayLayer::new(ADVERTISE_SHARDS_REQUEST_TIMEOUT * 2))
+            .build_from_mock(mock_slow_ingester);
+
+        let ingester_pool = IngesterPool::default();
+        ingester_pool.insert(
+            NodeId::from_str("test-ingester"),
+            IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester)),
+        );
+        ingester_pool.insert(
+            NodeId::from_str("test-slow-ingester"),
+            IngesterPoolEntry::ready_with_client(slow_ingester_client),
+        );
+
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore.expect_open_shards().times(4).returning({
+            let case = case.clone();
+            move |request| {
+                let case = case.load(Ordering::Relaxed);
+                if case == 4 {
+                    return Err(MetastoreError::Internal {
+                        message: "failed to open shards".to_string(),
+                        cause: String::new(),
+                    });
+                }
+                let num_subresponses = if case == 1 {
+                    1
+                } else {
+                    request.subrequests.len()
+                };
+                let subresponses = request
+                    .subrequests
+                    .iter()
+                    .take(num_subresponses)
+                    .map(|subrequest| OpenShardSubresponse {
+                        subrequest_id: subrequest.subrequest_id,
+                        open_shard: Some(Shard {
+                            index_uid: subrequest.index_uid.clone(),
+                            source_id: subrequest.source_id.clone(),
+                            shard_id: subrequest.shard_id.clone(),
+                            ingester_id: subrequest.ingester_id.clone(),
+                            shard_state: ShardState::Open as i32,
+                            doc_mapping_uid: subrequest.doc_mapping_uid,
+                            ..Default::default()
+                        }),
+                    })
+                    .collect();
+                Ok(OpenShardsResponse { subresponses })
+            }
+        });
+        let mut controller = IngestController::new(
+            MetastoreServiceClient::from_mock(mock_metastore),
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
+        let skip_slow_ingester = FnvHashSet::from_iter([NodeId::from_str("test-slow-ingester")]);
+        let skip_ingester = FnvHashSet::from_iter([NodeId::from_str("test-ingester")]);
+
+        // Case 1: the metastore opens only one of the two initialized shards, so only that one is
+        // advertised.
+        case.store(1, Ordering::Relaxed);
+        let opened_by_zone = controller
+            .try_open_shards(
+                ShardPlacement::Balanced(HashMap::from([(source_uid.clone(), 2)])),
+                &mut model,
+                &skip_slow_ingester,
+                &Progress::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened_by_zone[&None][&source_uid], 1);
+
+        let shard_ids: Vec<ShardId> = model
+            .get_shards_for_source(&source_uid)
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(*advertised_shard_ids.lock().unwrap(), shard_ids);
+
+        // Case 2: advertising fails, as it does on an ingester that does not implement the RPC,
+        // and the shard is still opened.
+        case.store(2, Ordering::Relaxed);
+        let opened_by_zone = controller
+            .try_open_shards(
+                ShardPlacement::Balanced(HashMap::from([(source_uid.clone(), 1)])),
+                &mut model,
+                &skip_slow_ingester,
+                &Progress::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened_by_zone[&None][&source_uid], 1);
+        assert_eq!(advertised_shard_ids.lock().unwrap().len(), 2);
+
+        let shards = model.get_shards_for_source(&source_uid).unwrap();
+        assert_eq!(shards.len(), 2);
+        assert!(shards.values().all(|shard| shard.is_open()));
+
+        // Case 3: advertising times out and the shard is still opened.
+        case.store(3, Ordering::Relaxed);
+        let opened_by_zone = controller
+            .try_open_shards(
+                ShardPlacement::Balanced(HashMap::from([(source_uid.clone(), 1)])),
+                &mut model,
+                &skip_ingester,
+                &Progress::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened_by_zone[&None][&source_uid], 1);
+
+        let shards = model.get_shards_for_source(&source_uid).unwrap();
+        assert_eq!(shards.len(), 3);
+        assert_eq!(
+            shards
+                .values()
+                .filter(|shard| shard.ingester_id == "test-slow-ingester")
+                .count(),
+            1
+        );
+
+        // Case 4: the metastore fails, so nothing is advertised.
+        case.store(4, Ordering::Relaxed);
+        let error = controller
+            .try_open_shards(
+                ShardPlacement::Balanced(HashMap::from([(source_uid.clone(), 1)])),
+                &mut model,
+                &skip_slow_ingester,
+                &Progress::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MetastoreError::Internal { .. }));
+        assert_eq!(model.get_shards_for_source(&source_uid).unwrap().len(), 3);
+        assert_eq!(advertised_shard_ids.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -2575,8 +3030,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -2673,6 +3128,18 @@ mod tests {
                     "failed to close shards".to_string(),
                 ))
             });
+        let index_uid_clone = index_uid.clone();
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                assert_eq!(request.shard_pkeys[0].index_uid(), &index_uid_clone);
+                assert_eq!(request.shard_pkeys[0].source_id, "test-source");
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            });
         let ingester =
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
         ingester_pool.insert(NodeId::from_str("test-ingester"), ingester);
@@ -2746,8 +3213,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -2798,8 +3265,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -2850,6 +3317,15 @@ mod tests {
                 })
             },
         );
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                Ok(AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                })
+            });
 
         let ingester =
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
@@ -2922,8 +3398,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -2996,6 +3472,23 @@ mod tests {
                 };
                 Ok(response)
             });
+        let index_uid_clone = index_uid.clone();
+        mock_ingester
+            .expect_advertise_shards()
+            .once()
+            .returning(move |request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+
+                let shard_pkey = &request.shard_pkeys[0];
+                assert_eq!(shard_pkey.index_uid(), &index_uid_clone);
+                assert_eq!(shard_pkey.source_id, INGEST_V2_SOURCE_ID);
+                assert_eq!(shard_pkey.shard_id(), ShardId::from(1));
+
+                let response = AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                };
+                Ok(response)
+            });
         let ingester =
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester));
         ingester_pool.insert(NodeId::from_str("test-ingester"), ingester);
@@ -3030,11 +3523,11 @@ mod tests {
         let metastore = MetastoreServiceClient::mocked();
         let ingester_pool = IngesterPool::default();
 
-        let controller = IngestController::new(
+        let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3058,6 +3551,7 @@ mod tests {
                 source_uid.clone(),
                 shard_stats,
                 min_shards,
+                1,
                 &mut model,
                 &progress,
             )
@@ -3080,6 +3574,7 @@ mod tests {
                 source_uid.clone(),
                 shard_stats,
                 min_shards,
+                1,
                 &mut model,
                 &progress,
             )
@@ -3127,6 +3622,7 @@ mod tests {
                 source_uid.clone(),
                 shard_stats,
                 min_shards,
+                1,
                 &mut model,
                 &progress,
             )
@@ -3140,6 +3636,7 @@ mod tests {
                 source_uid.clone(),
                 shard_stats,
                 min_shards,
+                1,
                 &mut model,
                 &progress,
             )
@@ -3163,6 +3660,7 @@ mod tests {
                 source_uid.clone(),
                 shard_stats,
                 min_shards,
+                1,
                 &mut model,
                 &progress,
             )
@@ -3171,8 +3669,107 @@ mod tests {
         assert!(model.all_shards().any(|shard| shard.is_open()));
     }
 
+    #[tokio::test]
+    async fn test_ingest_controller_try_scale_down_multiple_shards() {
+        let metastore = MetastoreServiceClient::mocked();
+        let ingester_pool = IngesterPool::default();
+
+        let mut controller = IngestController::new(
+            metastore,
+            ingester_pool.clone(),
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id: SourceId = "test-source".to_string();
+
+        let source_uid = SourceUid {
+            index_uid: index_uid.clone(),
+            source_id: source_id.clone(),
+        };
+        let shards = [
+            (1, "test-ingester-0"),
+            (2, "test-ingester-0"),
+            (3, "test-ingester-1"),
+            (4, "test-ingester-1"),
+        ]
+        .into_iter()
+        .map(|(shard_id, ingester_id)| Shard {
+            shard_id: Some(ShardId::from(shard_id)),
+            index_uid: Some(index_uid.clone()),
+            source_id: source_id.clone(),
+            ingester_id: ingester_id.to_string(),
+            shard_state: ShardState::Open as i32,
+            ..Default::default()
+        })
+        .collect();
+        let mut model = ControlPlaneModel::default();
+        model.insert_shards(&index_uid, &source_id, shards);
+
+        let mut mock_ingester_0 = MockIngesterService::new();
+        mock_ingester_0
+            .expect_close_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                let response = CloseShardsResponse {
+                    successes: request.shard_pkeys,
+                };
+                Ok(response)
+            });
+        let ingester_0 =
+            IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester_0));
+        ingester_pool.insert(NodeId::from_str("test-ingester-0"), ingester_0);
+
+        let mut mock_ingester_1 = MockIngesterService::new();
+        mock_ingester_1
+            .expect_close_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+                Err(IngestV2Error::Internal(
+                    "failed to close shards".to_string(),
+                ))
+            });
+        let ingester_1 =
+            IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester_1));
+        ingester_pool.insert(NodeId::from_str("test-ingester-1"), ingester_1);
+
+        let shard_stats = ShardStats {
+            num_open_shards: 4,
+            ..Default::default()
+        };
+        controller
+            .try_scale_down_shards(
+                source_uid,
+                shard_stats,
+                NonZeroUsize::MIN,
+                2,
+                &mut model,
+                &Progress::default(),
+            )
+            .await
+            .unwrap();
+
+        // One shard was picked on each ingester, and only the one confirmed by ingester 0 is
+        // closed.
+        let closed_shards: Vec<&ShardEntry> = model
+            .all_shards()
+            .filter(|shard| shard.is_closed())
+            .collect();
+        assert_eq!(closed_shards.len(), 1);
+        assert_eq!(closed_shards[0].ingester_id, "test-ingester-0");
+        assert!(
+            model
+                .all_shards()
+                .filter(|shard| shard.ingester_id == "test-ingester-1")
+                .all(|shard| shard.is_open())
+        );
+    }
+
     #[test]
-    fn test_find_scale_down_candidate() {
+    fn test_find_scale_down_candidates() {
         let index_uid = IndexUid::for_test("test-index", 0);
         let source_id: SourceId = "test-source".to_string();
 
@@ -3182,7 +3779,7 @@ mod tests {
         };
         let mut model = ControlPlaneModel::default();
 
-        assert!(find_scale_down_candidate(&source_uid, &model).is_none());
+        assert!(find_scale_down_candidates(&source_uid, &model, 1).is_empty());
 
         let shards = vec![
             Shard {
@@ -3277,9 +3874,37 @@ mod tests {
         ]);
         model.update_shards(&source_uid, &shard_infos);
 
-        let (ingester_id, _shard_id) = find_scale_down_candidate(&source_uid, &model).unwrap();
+        let scale_down_candidates = find_scale_down_candidates(&source_uid, &model, 1);
+        assert_eq!(scale_down_candidates.len(), 1);
         // We pick ingester 1 has it has more open shard
-        assert_eq!(ingester_id, "test-ingester-1");
+        assert_eq!(scale_down_candidates[0].ingester_id, "test-ingester-1");
+
+        // Picks spread across ingesters: 3 open shards on ingester 1 and 2 on ingester 0 give 2
+        // closures on ingester 1 and 1 on ingester 0, whichever way ties are broken.
+        let scale_down_candidates = find_scale_down_candidates(&source_uid, &model, 3);
+        let num_candidates_on_ingester_1 = scale_down_candidates
+            .iter()
+            .filter(|shard| shard.ingester_id == "test-ingester-1")
+            .count();
+        assert_eq!(scale_down_candidates.len(), 3);
+        assert_eq!(num_candidates_on_ingester_1, 2);
+
+        // Never more than the open shards, and never a closed one.
+        let scale_down_candidates = find_scale_down_candidates(&source_uid, &model, 10);
+        let candidate_shard_ids: BTreeSet<ShardId> = scale_down_candidates
+            .iter()
+            .map(|shard| shard.shard_id().clone())
+            .collect();
+        let expected_shard_ids: BTreeSet<ShardId> =
+            [1, 2, 4, 5, 6].into_iter().map(ShardId::from).collect();
+        assert_eq!(candidate_shard_ids, expected_shard_ids);
+        assert_eq!(scale_down_candidates.len(), 5);
+
+        let unknown_source_uid = SourceUid {
+            index_uid,
+            source_id: "unknown-source".to_string(),
+        };
+        assert!(find_scale_down_candidates(&unknown_source_uid, &model, 1).is_empty());
     }
 
     #[tokio::test]
@@ -3290,8 +3915,8 @@ mod tests {
         let controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let index_uid = IndexUid::for_test("test-index", 0);
@@ -3356,7 +3981,7 @@ mod tests {
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester_3)),
         );
         let ingester_id = NodeId::from_str("node-1");
-        let wait_handle = controller.sync_with_ingester(&ingester_id, &model);
+        let wait_handle = controller.request_reconcile_with_ingester(&ingester_id, &model);
         wait_handle.wait().await;
         assert_eq!(count_calls.load(Ordering::Acquire), 1);
     }
@@ -3369,8 +3994,8 @@ mod tests {
         let controller = IngestController::new(
             metastore,
             ingester_pool,
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -3403,6 +4028,7 @@ mod tests {
                     shard_ids: vec![ShardId::from(3)],
                 },
             ],
+            api_version: 0,
         };
         let advise_reset_shards_response =
             controller.advise_reset_shards(advise_reset_shards_request, &model);
@@ -3421,9 +4047,9 @@ mod tests {
         assert_eq!(shard_to_delete_01.shard_ids.len(), 1);
         assert_eq!(shard_to_delete_01.shard_ids[0], ShardId::from(3));
 
-        assert_eq!(advise_reset_shards_response.shards_to_truncate.len(), 1);
+        assert_eq!(advise_reset_shards_response.shards_to_keep.len(), 1);
 
-        let shard_to_truncate = &advise_reset_shards_response.shards_to_truncate[0];
+        let shard_to_truncate = &advise_reset_shards_response.shards_to_keep[0];
         assert_eq!(shard_to_truncate.index_uid(), &index_uid);
         assert_eq!(shard_to_truncate.source_id, source_id_00);
         assert_eq!(shard_to_truncate.shard_positions.len(), 1);
@@ -3438,14 +4064,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ingest_controller_advise_reset_shards_v2() {
+        let metastore = MetastoreServiceClient::mocked();
+        let ingester_pool = IngesterPool::default();
+
+        let controller = IngestController::new(
+            metastore,
+            ingester_pool,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
+        );
+
+        let mut model = ControlPlaneModel::default();
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id_00: SourceId = "test-source-0".into();
+        let source_id_01: SourceId = "test-source-1".into();
+
+        let shards = vec![Shard {
+            index_uid: Some(index_uid.clone()),
+            source_id: source_id_00.clone(),
+            shard_id: Some(ShardId::from(1)),
+            shard_state: ShardState::Open as i32,
+            publish_position_inclusive: Some(Position::offset(1337u64)),
+            ..Default::default()
+        }];
+        model.insert_shards(&index_uid, &source_id_00, shards);
+
+        let advise_reset_shards_request = AdviseResetShardsRequest {
+            ingester_id: "test-ingester".to_string(),
+            shard_ids: vec![
+                ShardIds {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id_00.clone(),
+                    shard_ids: vec![ShardId::from(1), ShardId::from(2)],
+                },
+                ShardIds {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id_01.clone(),
+                    shard_ids: vec![ShardId::from(3)],
+                },
+            ],
+            api_version: ADVISE_RESET_SHARDS_V2,
+        };
+        let advise_reset_shards_response =
+            controller.advise_reset_shards(advise_reset_shards_request, &model);
+
+        assert_eq!(advise_reset_shards_response.shards_to_delete.len(), 1);
+        let shard_to_delete = &advise_reset_shards_response.shards_to_delete[0];
+        assert_eq!(shard_to_delete.source_id, source_id_00);
+        assert_eq!(shard_to_delete.shard_ids, [ShardId::from(2)]);
+
+        assert_eq!(
+            advise_reset_shards_response
+                .reconcile_shards_to_force_delete
+                .len(),
+            1
+        );
+        let shard_to_force_delete =
+            &advise_reset_shards_response.reconcile_shards_to_force_delete[0];
+        assert_eq!(shard_to_force_delete.source_id, source_id_01);
+        assert_eq!(shard_to_force_delete.shard_ids, [ShardId::from(3)]);
+
+        assert_eq!(advise_reset_shards_response.shards_to_keep.len(), 1);
+        let shard_to_keep = &advise_reset_shards_response.shards_to_keep[0];
+        assert_eq!(shard_to_keep.source_id, source_id_00);
+        assert_eq!(shard_to_keep.shard_positions.len(), 1);
+        assert_eq!(
+            shard_to_keep.shard_positions[0].shard_id(),
+            &ShardId::from(1)
+        );
+        assert_eq!(
+            shard_to_keep.shard_positions[0].publish_position_inclusive(),
+            Position::offset(1337u64)
+        );
+    }
+
+    #[tokio::test]
     async fn test_ingest_controller_close_shards() {
         let metastore = MetastoreServiceClient::mocked();
         let ingester_pool = IngesterPool::default();
         let controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let closed_shards = controller.close_shards(Vec::new()).await;
@@ -3602,8 +4305,8 @@ mod tests {
         let mut controller = IngestController::new(
             metastore,
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
 
         let mut model = ControlPlaneModel::default();
@@ -3734,6 +4437,21 @@ mod tests {
             };
             Ok(response)
         });
+        mock_ingester_1
+            .expect_advertise_shards()
+            .once()
+            .returning(|request| {
+                assert_eq!(request.shard_pkeys.len(), 1);
+
+                let shard_pkey = &request.shard_pkeys[0];
+                assert_eq!(shard_pkey.index_uid(), &("test-index", 0));
+                assert_eq!(shard_pkey.source_id, INGEST_V2_SOURCE_ID);
+
+                let response = AdvertiseShardsResponse {
+                    successes: request.shard_pkeys,
+                };
+                Ok(response)
+            });
         let ingester_1 =
             IngesterPoolEntry::ready_with_client(IngesterServiceClient::from_mock(mock_ingester_1));
         ingester_pool.insert(ingester_id_1.clone(), ingester_1);
@@ -4080,8 +4798,8 @@ mod tests {
         let controller = IngestController::new(
             MetastoreServiceClient::mocked(),
             ingester_pool.clone(),
-            TEST_SHARD_THROUGHPUT_LIMIT_MIB,
-            1.001,
+            &IngestApiConfig::default(),
+            unbounded_shard_budget_rx(),
         );
         let shards_to_rebalance = controller.compute_shards_to_rebalance(&model);
 

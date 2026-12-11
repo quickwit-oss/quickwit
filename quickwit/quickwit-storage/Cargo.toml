@@ -17,12 +17,17 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
+crc-fast = { workspace = true, optional = true, features = ["std"] }
+dashmap = { workspace = true }
+feuer = { workspace = true }
 futures = { workspace = true }
 http-body-util = { workspace = true}
 hyper = { workspace = true }
+itertools = { workspace = true, optional = true }
 lru = { workspace = true }
 md5 = { workspace = true }
 mini-moka = { workspace = true }
+mixtrics = { workspace = true }
 mockall = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 pin-project = { workspace = true }
@@ -37,7 +42,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 ulid = { workspace = true }
 
@@ -48,8 +53,7 @@ aws-smithy-types = { workspace = true }
 
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
-azure_storage = { workspace = true, optional = true }
-azure_storage_blobs = { workspace = true, optional = true }
+azure_storage_blob = { workspace = true, optional = true }
 
 quickwit-aws = { workspace = true }
 quickwit-common = { workspace = true }
@@ -64,6 +68,8 @@ reqwest = { workspace = true, optional = true }
 
 [dev-dependencies]
 http = { workspace = true }
+metrics = { workspace = true }
+metrics-util = { workspace = true }
 mockall = { workspace = true }
 proptest = { workspace = true }
 # `default-features = false` to make sure we get HTTPS from OpenDAL's requested features
@@ -78,6 +84,7 @@ tracing-subscriber = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }
 aws-smithy-runtime = { workspace = true, features = ["test-util"] }
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
 
@@ -85,21 +92,15 @@ quickwit-common = { workspace = true, features = ["testsuite"] }
 azure = [
   "azure_core",
   "azure_identity",
-  "azure_identity/enable_reqwest_rustls",
-  "azure_storage",
-  "azure_storage_blobs",
-  "azure_core/hmac_rust",
-  "azure_core/enable_reqwest_rustls",
-  "azure_storage/enable_reqwest_rustls",
-  "azure_storage_blobs/enable_reqwest_rustls",
+  "azure_storage_blob",
+  "dep:crc-fast",
+  "dep:itertools",
 ]
 gcs = ["dep:opendal", "opendal/services-gcs", "dep:reqsign-core", "dep:reqsign-google"]
 ci-test = []
 integration-testsuite = [
   "azure",
-  "azure_core/azurite_workaround",
-  "azure_storage_blobs/azurite_workaround",
-  "gcs",                                    # Stands for Google cloud storage.
+  "gcs",     # Stands for Google cloud storage.
   "dep:reqwest",
 ]
 testsuite = ["mockall"]

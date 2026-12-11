@@ -224,6 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .protoc_arg("--experimental_allow_proto3_optional")
         .field_attribute("SearchRequest.priority", "#[serde(default)]")
         .field_attribute("SearchRequest.query_source", "#[serde(default)]")
+        .field_attribute("SearchRequest.calculated_fields", "#[serde(default)]")
         .field_attribute("SplitIdAndFooterOffsets.is_mature", "#[serde(default)]")
         // Box the large `LeafSearchResponse` variant so the oneof stays small
         // (the `Error` variant only carries a `String`).

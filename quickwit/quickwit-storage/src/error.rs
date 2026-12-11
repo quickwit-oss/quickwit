@@ -37,6 +37,10 @@ pub enum StorageErrorKind {
     Timeout,
     /// Io error.
     Io,
+    /// The request went over its limit of read requests. See `CountingStorage`.
+    ///
+    /// Retrying the same request would fail again.
+    RequestLimitExceeded,
 }
 
 /// Generic Storage Resolver Error.
@@ -71,7 +75,7 @@ impl StorageErrorKind {
     pub fn with_error(self, source: impl Into<anyhow::Error>) -> StorageError {
         StorageError {
             kind: self,
-            source: Arc::new(source.into()),
+            cause: Arc::new(source.into()),
             retry_after: None,
         }
     }
@@ -81,21 +85,20 @@ impl From<StorageError> for io::Error {
     fn from(storage_err: StorageError) -> Self {
         let io_error_kind = match storage_err.kind() {
             StorageErrorKind::NotFound => io::ErrorKind::NotFound,
+            StorageErrorKind::RequestLimitExceeded => io::ErrorKind::QuotaExceeded,
             _ => io::ErrorKind::Other,
         };
-        // TODO: This is swallowing the context of the source error.
-        io::Error::new(io_error_kind, storage_err.source.to_string())
+        io::Error::new(io_error_kind, storage_err)
     }
 }
 
 /// Generic StorageError.
 #[derive(Debug, Clone, Error)]
-#[error("storage error(kind={kind:?}, source={source})")]
+#[error("storage error(kind={kind:?}, source={cause:#})")]
 #[allow(missing_docs)]
 pub struct StorageError {
     pub kind: StorageErrorKind,
-    #[source]
-    source: Arc<anyhow::Error>,
+    cause: Arc<anyhow::Error>,
     /// Server-suggested delay before the next retry, if provided (e.g. from `x-amz-retry-after`).
     pub(crate) retry_after: Option<Duration>,
 }
@@ -109,7 +112,7 @@ impl StorageError {
     where C: fmt::Display + Send + Sync + 'static {
         StorageError {
             kind: self.kind,
-            source: Arc::new(anyhow::anyhow!("{ctx}").context(self.source)),
+            cause: Arc::new(anyhow::anyhow!("{ctx}").context(self.cause)),
             retry_after: self.retry_after,
         }
     }
@@ -130,6 +133,11 @@ impl StorageError {
 
 impl From<io::Error> for StorageError {
     fn from(err: io::Error) -> StorageError {
+        // Stream adapters may carry a storage error through AsyncRead.
+        let err = match err.downcast::<StorageError>() {
+            Ok(storage_err) => return storage_err,
+            Err(err) => err,
+        };
         match err.kind() {
             io::ErrorKind::NotFound => StorageErrorKind::NotFound.with_error(err),
             _ => StorageErrorKind::Io.with_error(err),
@@ -207,5 +215,25 @@ impl fmt::Display for BulkDeleteError {
             self.unattempted.len()
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_storage_error_chain_reports_source_once() {
+        let storage_error = StorageErrorKind::NotFound
+            .with_error(anyhow::anyhow!("the specified bucket does not exist"));
+        let rendered_chain = format!("{:?}", anyhow::Error::from(storage_error));
+        assert_eq!(
+            rendered_chain
+                .matches("the specified bucket does not exist")
+                .count(),
+            1,
+            "the source message should appear exactly once in the rendered chain, got: \
+             {rendered_chain}"
+        );
     }
 }

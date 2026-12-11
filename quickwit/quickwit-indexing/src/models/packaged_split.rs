@@ -23,7 +23,7 @@ use quickwit_proto::types::{IndexUid, SplitId};
 use tracing::Span;
 
 use crate::merge_policy::MergeTask;
-use crate::models::{PublishLock, SplitAttrs};
+use crate::models::{PublishLock, SplitAttrs, SplitStats};
 
 pub struct PackagedSplit {
     pub serialized_split_fields: Vec<u8>,
@@ -32,6 +32,7 @@ pub struct PackagedSplit {
     pub tags: BTreeSet<String>,
     pub split_files: Vec<PathBuf>,
     pub hotcache_bytes: Vec<u8>,
+    pub split_stats: SplitStats,
 }
 
 impl PackagedSplit {

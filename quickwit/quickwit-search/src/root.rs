@@ -21,6 +21,7 @@ use anyhow::Context;
 use futures::future::try_join_all;
 use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
+use prost::Message;
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::shared_consts;
 use quickwit_common::thread_pool::with_priority::Priority;
@@ -51,6 +52,7 @@ use tantivy::schema::{Field, FieldEntry, FieldType, Schema};
 use tracing::{Span, debug, error, info, info_span, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::calculated_fields::parse_calculated_fields;
 use crate::cluster_client::ClusterClient;
 use crate::collector::{QuickwitAggregations, make_merge_collector};
 use crate::cost::{compute_query_complexity_factor, compute_split_query_cost};
@@ -253,12 +255,7 @@ fn validate_request_and_build_metadata(
         )?;
 
         // Validates the query by effectively building it against the current schema.
-        doc_mapper.query(
-            doc_mapper.schema(),
-            query_ast_resolved_for_index,
-            true,
-            None,
-        )?;
+        doc_mapper.query(doc_mapper.schema(), query_ast_resolved_for_index, true)?;
 
         let index_metadata_for_leaf_search = IndexMetasForLeafSearch {
             index_uri: index_metadata.index_uri().clone(),
@@ -367,6 +364,9 @@ fn simplify_search_request_for_scroll_api(req: &SearchRequest) -> crate::Result<
         // We remove all aggregation request.
         // The aggregation will not be computed for each scroll request.
         aggregation_request: None,
+        // Calculated fields are not needed for scroll requests since aggregations are stripped
+        // above.
+        calculated_fields: Vec::new(),
         // We remove the snippet fields. This feature is not supported for scroll requests.
         snippet_fields: Vec::new(),
         // We remove the scroll ttl parameter. It is irrelevant to process later request
@@ -521,6 +521,9 @@ fn validate_request(
 
     validate_requested_snippet_fields(schema, &search_request.snippet_fields)?;
 
+    // Rejects invalid calculated fields before the request reaches the leaves.
+    let value_sources = parse_calculated_fields(&search_request.calculated_fields)?;
+
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         let aggs: QuickwitAggregations = serde_json::from_str(agg).map_err(|_err| {
             let err = serde_json::from_str::<tantivy::aggregation::agg_req::Aggregations>(agg)
@@ -529,7 +532,8 @@ fn validate_request(
         })?;
 
         // ensure that the required fast fields are indeed configured as fast fields.
-        let fast_field_names = aggs.fast_field_names();
+        // Calculated fields are resolved only for Tantivy aggregations.
+        let fast_field_names = aggs.fast_field_names(&value_sources);
         let dynamic_field = schema.get_field(DYNAMIC_FIELD_NAME).ok();
         for fast_field_name in &fast_field_names {
             check_is_fast_field(schema, fast_field_name, dynamic_field)?;
@@ -806,12 +810,15 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
         elapsed_time_micros = resource_log.start.elapsed().as_micros() as u64,
         success = resource_log.success,
         num_targeted_splits = progress.num_targeted_splits,
+        query_complexity_factor = progress.query_complexity_factor,
         num_successful_splits = progress.num_successful_splits,
         leaf_num_calls = progress.leaf_num_calls,
         leaf_num_calls_including_retries = progress
             .leaf_num_calls_including_retries
             .load(Ordering::Relaxed),
         num_failed_splits = progress.num_failed_splits,
+        leaf_response_bytes_sum = progress.leaf_response_bytes_sum,
+        leaf_response_bytes_max = progress.leaf_response_bytes_max,
         leaf_wall_times_microsecs_avg,
         leaf_wall_times_microsecs_second_slowest,
         wleaf_wall_time_microsecs = leaf_worst.map(|lw| lw.wall_time_microsecs),
@@ -913,6 +920,10 @@ pub(crate) struct RootSearchProgress {
     num_targeted_splits: Option<usize>,
     num_successful_splits: u64,
     num_failed_splits: u64,
+    // Protobuf encoded sizes of observed leaf responses
+    leaf_response_bytes_sum: u64,
+    leaf_response_bytes_max: u64,
+    query_complexity_factor: Option<f32>,
 }
 
 impl RootSearchProgress {
@@ -933,6 +944,11 @@ impl RootSearchProgress {
         let mut completed = Vec::new();
         while let Some(result) = responses.next().await {
             let response = result?;
+            // Track bytes here, not in record_response, which also receives synthetic
+            // metadata-count responses.
+            let response_bytes = response.encoded_len() as u64;
+            self.leaf_response_bytes_sum += response_bytes;
+            self.leaf_response_bytes_max = self.leaf_response_bytes_max.max(response_bytes);
             self.record_response(&response);
             completed.push(response);
         }
@@ -1020,6 +1036,7 @@ pub(crate) async fn search_partial_hits_phase(
             responses
         } else {
             let query_complexity_factor = compute_query_complexity_factor(search_request)?;
+            progress.query_complexity_factor = Some(query_complexity_factor);
             let jobs: Vec<SearchJob> = split_metadatas
                 .iter()
                 .map(|split_metadata| SearchJob::new(split_metadata, query_complexity_factor))
@@ -1668,7 +1685,6 @@ pub async fn search_plan(
         doc_mapper.schema(),
         request_metadata.query_ast_resolved.clone(),
         true,
-        None,
     )?;
     let merge_collector = make_merge_collector(&search_request, Default::default())?;
     warmup_info.merge(merge_collector.warmup_info());
@@ -2177,6 +2193,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
+            let response_bytes = response.encode_to_vec().len() as u64;
             let remaining = futures::stream::once(async move {
                 if fail {
                     Err(SearchError::Internal("leaf failed".to_string()))
@@ -2193,10 +2210,44 @@ mod tests {
                 drop(search);
             }
             assert_eq!(progress.num_successful_splits, 3);
+            assert_eq!(progress.leaf_response_bytes_sum, response_bytes);
+            assert_eq!(progress.leaf_response_bytes_max, response_bytes);
             let stats = progress.resource_stats().unwrap();
             assert_eq!(stats.leaf_wall_times_microsecs, vec![41]);
             assert_eq!(stats.leaf_resources_sum.unwrap().localexec_num_docs, 17);
         }
+    }
+
+    #[tokio::test]
+    async fn test_root_progress_tracks_leaf_response_bytes() {
+        let mut progress = RootSearchProgress::default();
+        let responses = vec![
+            LeafSearchResponse {
+                intermediate_aggregation_result: Some(vec![42; 256]),
+                ..Default::default()
+            },
+            LeafSearchResponse {
+                num_hits: 7,
+                ..Default::default()
+            },
+            LeafSearchResponse::default(),
+        ];
+
+        let total_bytes: u64 = responses
+            .iter()
+            .map(|response| response.encode_to_vec().len() as u64)
+            .sum();
+        let max_bytes: u64 = responses
+            .iter()
+            .map(|response| response.encode_to_vec().len() as u64)
+            .max()
+            .unwrap();
+        progress
+            .collect_responses(futures::stream::iter(responses.into_iter().map(Ok)))
+            .await
+            .unwrap();
+        assert_eq!(progress.leaf_response_bytes_sum, total_bytes);
+        assert_eq!(progress.leaf_response_bytes_max, max_bytes);
     }
 
     #[track_caller]
