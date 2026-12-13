@@ -51,7 +51,7 @@ fn garbage_collect(children: &mut Vec<Weak<Inner>>) {
 
 impl KillSwitch {
     pub fn is_alive(&self) -> bool {
-        self.inner.alive.load(Ordering::Relaxed)
+        self.inner.is_alive()
     }
 
     pub fn is_dead(&self) -> bool {
@@ -63,13 +63,7 @@ impl KillSwitch {
     }
 
     pub fn kill_with_fault(&self, fault: anyhow::Error) {
-        if self.is_alive() {
-            let fault = Arc::new(fault);
-            if self.inner.fault.set(fault.clone()).is_ok() {
-                error!(cause = %format!("{fault:#}"), "actor-fault");
-            }
-        }
-        self.kill();
+        self.inner.kill_with_fault(fault);
     }
 
     pub fn fault(&self) -> Option<Arc<anyhow::Error>> {
@@ -95,11 +89,39 @@ impl KillSwitch {
 }
 
 impl Inner {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
     pub fn kill(&self) {
-        debug!("kill-switch-activated");
-        self.alive.store(false, Ordering::Relaxed);
-        let mut lock = self.children.lock().unwrap();
-        for weak in lock.drain(..) {
+        self.kill_inner(None);
+    }
+
+    pub fn kill_with_fault(&self, fault: anyhow::Error) {
+        self.kill_inner(Some(fault));
+    }
+
+    fn kill_inner(&self, fault: Option<anyhow::Error>) {
+        // Hold `children` across the `fault.set` + `alive` transition so concurrent
+        // `kill()`/`kill_with_fault()` calls cannot flip `alive` before the fault is
+        // published, and Release/Acquire ordering makes the fault visible as soon as
+        // `is_dead()` returns true.
+        let children: Vec<Weak<Inner>> = {
+            let mut lock = self.children.lock().unwrap();
+            if let Some(fault) = fault
+                && self.is_alive()
+            {
+                let fault = Arc::new(fault);
+                if self.fault.set(fault.clone()).is_ok() {
+                    error!(cause = %format!("{fault:#}"), "actor-fault");
+                }
+            }
+            if self.alive.swap(false, Ordering::AcqRel) {
+                debug!("kill-switch-activated");
+            }
+            lock.drain(..).collect()
+        };
+        for weak in children {
             if let Some(inner) = weak.upgrade() {
                 inner.kill();
             }
@@ -186,5 +208,24 @@ mod tests {
         child_kill_switch.kill();
         assert!(kill_switch.is_alive());
         assert!(child_kill_switch.is_dead());
+    }
+
+    #[test]
+    fn test_kill_switch_fault_visible_once_dead() {
+        for _ in 0..200 {
+            let kill_switch = KillSwitch::default();
+            let reader = kill_switch.clone();
+            let handle = std::thread::spawn(move || {
+                while !reader.is_dead() {
+                    std::hint::spin_loop();
+                }
+                assert!(
+                    reader.fault().is_some(),
+                    "fault must be visible as soon as is_dead() becomes true"
+                );
+            });
+            kill_switch.kill_with_fault(anyhow::anyhow!("boom"));
+            handle.join().unwrap();
+        }
     }
 }
