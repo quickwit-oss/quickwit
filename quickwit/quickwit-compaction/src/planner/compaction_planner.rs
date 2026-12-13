@@ -31,7 +31,7 @@ use quickwit_proto::compaction::{
     CompactionResult, MergeTaskAssignment, ReportStatusRequest, ReportStatusResponse,
 };
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
-use quickwit_proto::types::NodeId;
+use quickwit_proto::types::{NodeId, SplitId};
 use time::OffsetDateTime;
 use tracing::{error, info};
 use ulid::Ulid;
@@ -72,6 +72,34 @@ const INITIAL_SCAN_AND_PLAN_INTERVAL: Duration = SCAN_AND_PLAN_INTERVAL.saturati
 struct ScanAndPlan;
 
 #[derive(Debug)]
+struct ScanOverflowPage(OverflowScanState);
+
+#[derive(Debug)]
+struct OverflowScanState {
+    page_size: usize,
+    excluded_split_ids: HashSet<SplitId>,
+    now: OffsetDateTime,
+    collected: Vec<Split>,
+    seen_split_ids: HashSet<SplitId>,
+    offset: usize,
+    pages_fetched: usize,
+}
+
+impl OverflowScanState {
+    fn new(page_size: usize, excluded_split_ids: HashSet<SplitId>) -> Self {
+        Self {
+            page_size,
+            excluded_split_ids,
+            now: OffsetDateTime::now_utc(),
+            collected: Vec::new(),
+            seen_split_ids: HashSet::new(),
+            offset: 0,
+            pages_fetched: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct AwaitIndexersMigrated;
 
 #[async_trait]
@@ -103,11 +131,27 @@ impl Handler<ScanAndPlan> for CompactionPlanner {
         _msg: ScanAndPlan,
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
-        if let Err(error) = ctx.protect_future(self.scan_and_plan()).await {
-            error!(%error, "failed to scan metastore and/or plan merges");
-        }
+        // Check timeouts before awaiting metastore I/O so status reports queued during the
+        // previous scan have already been handled.
         self.state.check_heartbeat_timeouts();
-        ctx.schedule_self_msg(SCAN_AND_PLAN_INTERVAL, ScanAndPlan);
+        self.state.release_expired_backoffs();
+        let excluded_split_ids = self.state.tracked_split_ids(MAX_EXCLUDED_SPLIT_IDS);
+        let scan = OverflowScanState::new(SCAN_PAGE_SIZE, excluded_split_ids);
+        self.advance_scan_or_reschedule(scan, ctx).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<ScanOverflowPage> for CompactionPlanner {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: ScanOverflowPage,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        self.advance_scan_or_reschedule(msg.0, ctx).await?;
         Ok(())
     }
 }
@@ -198,86 +242,121 @@ impl CompactionPlanner {
         }
     }
 
+    #[cfg(test)]
     async fn scan_metastore(&self) -> Result<Vec<Split>> {
         self.scan_metastore_with_limits(SCAN_PAGE_SIZE, MAX_EXCLUDED_SPLIT_IDS)
             .await
     }
 
+    async fn advance_scan_or_reschedule(
+        &mut self,
+        mut scan: OverflowScanState,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        match ctx.protect_future(self.fetch_scan_page(&mut scan)).await {
+            Ok(true) => {
+                // Enqueue the next overflow page behind any pending `ReportStatusRequest`s
+                // so worker heartbeats are processed between metastore pages.
+                ctx.send_self_message(ScanOverflowPage(scan)).await?;
+            }
+            Ok(false) => {
+                scan.collected.truncate(scan.page_size);
+                emit_metastore_scan_metrics(&scan.collected);
+                ctx.protect_future(self.finish_scan(scan.collected)).await;
+                ctx.schedule_self_msg(SCAN_AND_PLAN_INTERVAL, ScanAndPlan);
+            }
+            Err(error) => {
+                error!(%error, "failed to scan metastore and/or plan merges");
+                ctx.schedule_self_msg(SCAN_AND_PLAN_INTERVAL, ScanAndPlan);
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_scan(&mut self, new_splits: Vec<Split>) {
+        self.ingest_splits(new_splits).await;
+        self.run_merge_policies();
+        self.state.emit_metrics();
+    }
+
+    async fn fetch_scan_page(&self, scan: &mut OverflowScanState) -> Result<bool> {
+        let mut query = ListSplitsQuery::for_all_indexes()
+            .with_split_state(SplitState::Published)
+            .retain_immature(scan.now)
+            .sort_by_maturity_timestamp()
+            .with_limit(scan.page_size)
+            .with_excluded_split_ids(scan.excluded_split_ids.clone());
+        if scan.offset > 0 {
+            query = query.with_offset(scan.offset);
+        }
+        let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
+        let page_result = async {
+            self.metastore
+                .list_splits(request)
+                .await
+                .inspect_err(|error| {
+                    error!(%error, "failed to list splits from metastore");
+                    let labels = label_values!(OPERATION => "scan");
+                    counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                })?
+                .collect_splits()
+                .await
+                .inspect_err(|error| {
+                    error!(%error, "failed to deserialize splits from metastore");
+                    let labels = label_values!(OPERATION => "collect_splits");
+                    counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
+                })
+        }
+        .await;
+        let page = match page_result {
+            Ok(page) => page,
+            Err(_) if !scan.collected.is_empty() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let page_len = page.len();
+        let mut saw_new_split = false;
+        for split in page {
+            if !scan
+                .seen_split_ids
+                .insert(split.split_metadata.split_id.clone())
+            {
+                continue;
+            }
+            saw_new_split = true;
+            if !self
+                .state
+                .is_split_tracked(split.split_metadata.split_id.as_str())
+            {
+                scan.collected.push(split);
+            }
+        }
+        scan.offset += page_len;
+        scan.pages_fetched += 1;
+        Ok(page_len >= scan.page_size
+            && scan.collected.len() < scan.page_size
+            && saw_new_split
+            && scan.pages_fetched < MAX_SCAN_OVERFLOW_PAGES)
+    }
+
+    #[cfg(test)]
     async fn scan_metastore_with_limits(
         &self,
         page_size: usize,
         max_excluded_split_ids: usize,
     ) -> Result<Vec<Split>> {
         let excluded_split_ids = self.state.tracked_split_ids(max_excluded_split_ids);
-        let now = OffsetDateTime::now_utc();
-        let mut collected = Vec::new();
-        let mut seen_split_ids = HashSet::new();
-        let mut offset = 0;
-
-        for _ in 0..MAX_SCAN_OVERFLOW_PAGES {
-            let mut query = ListSplitsQuery::for_all_indexes()
-                .with_split_state(SplitState::Published)
-                .retain_immature(now)
-                .sort_by_maturity_timestamp()
-                .with_limit(page_size)
-                .with_excluded_split_ids(excluded_split_ids.clone());
-            if offset > 0 {
-                query = query.with_offset(offset);
-            }
-            let request = ListSplitsRequest::try_from_list_splits_query(&query)?;
-            let page_result = async {
-                self.metastore
-                    .list_splits(request)
-                    .await
-                    .inspect_err(|error| {
-                        error!(%error, "failed to list splits from metastore");
-                        let labels = label_values!(OPERATION => "scan");
-                        counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-                    })?
-                    .collect_splits()
-                    .await
-                    .inspect_err(|error| {
-                        error!(%error, "failed to deserialize splits from metastore");
-                        let labels = label_values!(OPERATION => "collect_splits");
-                        counter!(parent: METASTORE_ERRORS, labels: [labels]).inc();
-                    })
-            }
-            .await;
-            let page = match page_result {
-                Ok(page) => page,
-                Err(_) if !collected.is_empty() => break,
-                Err(error) => return Err(error.into()),
-            };
-            let page_len = page.len();
-            let mut saw_new_split = false;
-            for split in page {
-                if !seen_split_ids.insert(split.split_metadata.split_id.clone()) {
-                    continue;
-                }
-                saw_new_split = true;
-                if !self
-                    .state
-                    .is_split_tracked(split.split_metadata.split_id.as_str())
-                {
-                    collected.push(split);
-                }
-            }
-            if page_len < page_size || collected.len() >= page_size || !saw_new_split {
-                break;
-            }
-            offset += page_len;
-        }
-        collected.truncate(page_size);
-        emit_metastore_scan_metrics(&collected);
-        Ok(collected)
+        let mut scan = OverflowScanState::new(page_size, excluded_split_ids);
+        while self.fetch_scan_page(&mut scan).await? {}
+        scan.collected.truncate(page_size);
+        emit_metastore_scan_metrics(&scan.collected);
+        Ok(scan.collected)
     }
 
+    #[cfg(test)]
     async fn scan_and_plan(&mut self) -> Result<()> {
         self.state.release_expired_backoffs();
         let new_splits = self.scan_metastore().await?;
-        self.ingest_splits(new_splits).await;
-        self.run_merge_policies();
-        self.state.emit_metrics();
+        self.finish_scan(new_splits).await;
         Ok(())
     }
 
@@ -985,5 +1064,91 @@ mod tests {
             .map(|s| s.split_metadata.split_id.as_str())
             .collect();
         assert_eq!(scanned_ids, vec!["fresh-1"]);
+    }
+
+    #[tokio::test]
+    async fn test_status_report_is_handled_between_overflow_scan_pages() {
+        use std::sync::{Arc, Mutex};
+
+        use quickwit_actors::Universe;
+        use tokio::sync::Notify;
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let tracked = test_split("tracked-0", &index_uid, 100);
+        let tracked_for_mock = tracked.clone();
+
+        let page0_entered = Arc::new(Notify::new());
+        let release_page0 = Arc::new(Notify::new());
+        let page1_done = Arc::new(Notify::new());
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let page0_entered_c = page0_entered.clone();
+        let release_page0_c = release_page0.clone();
+        let page1_done_c = page1_done.clone();
+        let events_c = events.clone();
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_list_splits().returning(move |req| {
+            let query = req.deserialize_list_splits_query().unwrap();
+            let offset = query.offset.unwrap_or(0);
+            if offset == 0 {
+                events_c.lock().unwrap().push("page0");
+                let (tx, stream) = ServiceStream::new_bounded(1);
+                let release = release_page0_c.clone();
+                let response =
+                    ListSplitsResponse::try_from_splits(vec![tracked_for_mock.clone()]).unwrap();
+                tokio::spawn(async move {
+                    release.notified().await;
+                    let _ = tx.send(Ok(response)).await;
+                });
+                page0_entered_c.notify_one();
+                Ok(stream)
+            } else {
+                events_c.lock().unwrap().push("page1");
+                page1_done_c.notify_one();
+                let response = ListSplitsResponse::try_from_splits(Vec::new()).unwrap();
+                Ok(ServiceStream::from(vec![Ok(response)]))
+            }
+        });
+
+        let mut planner = CompactionPlanner::new(
+            MetastoreServiceClient::from_mock(mock),
+            test_cluster().await,
+        );
+        planner.state.track_split(tracked.split_metadata);
+
+        let universe = Universe::new();
+        let (mailbox, _handle) = universe.spawn_builder().spawn(planner);
+
+        mailbox
+            .send_message(super::ScanOverflowPage(super::OverflowScanState::new(
+                1,
+                HashSet::new(),
+            )))
+            .await
+            .unwrap();
+        page0_entered.notified().await;
+
+        let report_fut = mailbox.ask_for_res(ReportStatusRequest {
+            node_id: "worker-1".to_string(),
+            available_slots: 0,
+            in_progress: Vec::new(),
+            successes: Vec::new(),
+            failures: Vec::new(),
+        });
+        release_page0.notify_one();
+
+        let _resp = tokio::time::timeout(Duration::from_secs(5), report_fut)
+            .await
+            .expect("status report should complete before page 1 runs")
+            .unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["page0"]);
+
+        tokio::time::timeout(Duration::from_secs(5), page1_done.notified())
+            .await
+            .expect("overflow page 1 should run after status report");
+        assert_eq!(*events.lock().unwrap(), vec!["page0", "page1"]);
+
+        universe.assert_quit().await;
     }
 }

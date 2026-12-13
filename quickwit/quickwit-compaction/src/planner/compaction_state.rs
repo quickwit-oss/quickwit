@@ -334,19 +334,30 @@ impl CompactionState {
                 // Task not tracked — start tracking it. Happens when
                 // workers report tasks the planner doesn't know about yet
                 // (e.g. after planner start).
-                for split_id in &task.split_ids {
-                    self.in_flight_split_ids
-                        .insert(SplitId::from(split_id.clone()));
+                let adopted_splits: HashSet<SplitId> =
+                    task.split_ids.iter().cloned().map(SplitId::from).collect();
+                for split_id in &adopted_splits {
+                    self.in_flight_split_ids.insert(split_id.clone());
                     self.needs_compaction_split_ids.remove(split_id.as_str());
                 }
                 self.in_flight.insert(
                     task.task_id.clone(),
                     InFlightCompaction {
-                        split_ids: task.split_ids.iter().cloned().map(SplitId::from).collect(),
+                        split_ids: adopted_splits.clone(),
                         node_id: node_id.clone(),
                         last_heartbeat: Instant::now(),
                     },
                 );
+                let dropped = self.pending_operations.retain(|merge| {
+                    !merge
+                        .operation
+                        .splits
+                        .iter()
+                        .any(|split| adopted_splits.contains(split.split_id()))
+                });
+                for merge in dropped {
+                    self.release_dropped_pending_splits(&merge);
+                }
             }
         }
     }
@@ -375,12 +386,48 @@ impl CompactionState {
         }
     }
 
-    /// Pops up to `count` pending merges for assignment, highest-priority first.
+    fn pending_merge_blocked(&self, merge: &PendingMerge) -> bool {
+        merge.operation.splits.iter().any(|split| {
+            let split_id = split.split_id();
+            self.quarantined_split_ids.contains(split_id)
+                || self
+                    .failed_splits
+                    .get(split_id)
+                    .and_then(|state| state.retry_after)
+                    .is_some()
+                || self
+                    .in_flight
+                    .values()
+                    .any(|inflight| inflight.split_ids.contains(split_id))
+        })
+    }
+
+    fn release_dropped_pending_splits(&mut self, merge: &PendingMerge) {
+        for split in &merge.operation.splits {
+            let split_id = split.split_id();
+            let still_in_flight = self
+                .in_flight
+                .values()
+                .any(|inflight| inflight.split_ids.contains(split_id));
+            if !still_in_flight {
+                self.in_flight_split_ids.remove(split_id);
+            }
+        }
+    }
+
+    /// Pops up to `count` eligible pending merges for assignment, highest-priority first,
+    /// discarding any queued merge whose splits are in backoff, quarantined, or already in-flight.
     pub fn pop_pending(&mut self, count: usize) -> Vec<PendingMerge> {
-        let count = count.min(self.pending_operations.len());
-        let mut pending = Vec::with_capacity(count);
-        for _ in 0..count {
-            pending.push(self.pending_operations.pop().unwrap());
+        let mut pending = Vec::with_capacity(count.min(self.pending_operations.len()));
+        while pending.len() < count {
+            let Some(merge) = self.pending_operations.pop() else {
+                break;
+            };
+            if self.pending_merge_blocked(&merge) {
+                self.release_dropped_pending_splits(&merge);
+                continue;
+            }
+            pending.push(merge);
         }
         pending
     }
@@ -888,5 +935,55 @@ mod tests {
         }]);
         assert!(!state.quarantined_split_ids.contains("s1"));
         assert!(state.quarantined_order.is_empty());
+    }
+
+    #[test]
+    fn test_adopted_failure_drops_overlapping_queued_merge_and_honors_backoff() {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let node_id = NodeId::from_str("worker-1");
+        let merge_policy = test_merge_policy();
+        let mut state = CompactionState::default();
+
+        // Simulate a restarted planner queuing a merge before the worker reports its in-progress
+        // task.
+        state.track_split(test_split("s1", &index_uid));
+        state.track_split(test_split("s2", &index_uid));
+        let partition_key = state.partition_keys().into_iter().next().unwrap();
+        state.plan_partition(&partition_key, merge_policy.as_ref());
+        assert_eq!(state.pending_operations.len(), 1);
+
+        // Worker reports an in-progress task for the same splits, then fails in a later report.
+        state.update_heartbeats(
+            &node_id,
+            &[CompactionInProgress {
+                task_id: "adopted-task".to_string(),
+                index_uid: Some(index_uid),
+                source_id: "test-source".to_string(),
+                split_ids: vec!["s1".to_string(), "s2".to_string()],
+            }],
+        );
+        assert!(
+            state.pending_operations.is_empty(),
+            "overlapping queued merge should be dropped when worker task is adopted"
+        );
+        state.process_failures(&[CompactionFailure {
+            task_id: "adopted-task".to_string(),
+            error_message: "boom".to_string(),
+        }]);
+        assert!(state.pop_pending(1).is_empty());
+        assert!(state.is_split_tracked("s1"));
+        assert!(state.is_split_tracked("s2"));
+
+        // Even if an already-queued merge becomes blocked directly (e.g. partial split failure),
+        // pop_pending must discard it and release non-failed splits.
+        let mut state2 = CompactionState::default();
+        let idx = IndexUid::for_test("test-index", 0);
+        state2.track_split(test_split("a", &idx));
+        state2.track_split(test_split("b", &idx));
+        let key = state2.partition_keys().into_iter().next().unwrap();
+        state2.plan_partition(&key, merge_policy.as_ref());
+        state2.record_split_failure(SplitId::from("a"), Instant::now());
+        assert!(state2.pop_pending(1).is_empty());
+        assert!(!state2.in_flight_split_ids.contains("b"));
     }
 }
