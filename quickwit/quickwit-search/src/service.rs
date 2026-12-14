@@ -432,9 +432,10 @@ pub struct SearcherContext {
 
 /// Default of [`SearcherContext::split_search_max_num_storage_requests`].
 ///
-/// A regular split search emits from a few to a few dozen read requests, so this limit is only
-/// reached by pathological queries.
-const DEFAULT_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS: u64 = 200;
+/// A regular split search emits from a few to a few dozen read requests. On a cold split, queries
+/// with many phrase clauses can emit a few hundred, so this limit is only reached by pathological
+/// queries.
+const DEFAULT_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS: u64 = 1000;
 
 /// Reads the per-split limit of storage read requests from the
 /// `QW_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS` environment variable.
