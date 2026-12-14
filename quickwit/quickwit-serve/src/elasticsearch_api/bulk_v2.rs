@@ -149,13 +149,16 @@ pub(crate) async fn elastic_bulk_ingest_v2(
 
     let ingest_request_opt = ingest_request_builder.build(INGEST_V2_SOURCE_ID, commit_type);
 
-    let Some(ingest_request) = ingest_request_opt else {
-        return Ok(ElasticBulkResponse::default());
+    let ingest_response = if let Some(ingest_request) = ingest_request_opt {
+        ingest_router.ingest(ingest_request).await.map_err(|err| {
+            rate_limited_error!(limit_per_min=6, err=?err, "router error");
+            err
+        })?
+    } else {
+        // The request is empty or every action targets an invalid index ID: there is nothing to
+        // ingest, but the invalid index ID items must still be reported.
+        IngestResponseV2::default()
     };
-    let ingest_response = ingest_router.ingest(ingest_request).await.map_err(|err| {
-        rate_limited_error!(limit_per_min=6, err=?err, "router error");
-        err
-    })?;
     make_elastic_bulk_response_v2(
         ingest_response,
         per_subrequest_doc_handles,
@@ -943,5 +946,47 @@ mod tests {
         assert_eq!(items[2].index_id, "my-index-2");
         assert_eq!(items[2].es_doc_id.as_ref().unwrap(), "1");
         assert_eq!(items[2].status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_api_all_invalid_index_ids() {
+        let mut mock_ingest_router = MockIngestRouterService::new();
+        mock_ingest_router.expect_ingest().never();
+        let ingest_router = IngestRouterServiceClient::from_mock(mock_ingest_router);
+        let handler = es_compat_bulk_handler_v2(ingest_router, ByteSize::mb(10));
+
+        let payload = r#"
+            {"create": {"_index": "bad!"}}
+            {"ts": 1, "message": "my-message-1"}
+            {"index": {"_index": "also-bad?", "_id" : "1"}}
+            {"ts": 1, "message": "my-message-2"}
+        "#;
+        let response = warp::test::request()
+            .path("/_elastic/_bulk")
+            .method("POST")
+            .body(payload)
+            .reply(&handler)
+            .await;
+        assert_eq!(response.status(), 200);
+
+        let bulk_response: ElasticBulkResponse = serde_json::from_slice(response.body()).unwrap();
+        assert!(bulk_response.errors);
+        assert_eq!(bulk_response.actions.len(), 2);
+
+        let first_action = &bulk_response.actions[0];
+        assert_eq!(first_action.index_id(), "bad!");
+        assert!(first_action.es_doc_id().is_none());
+        assert_eq!(first_action.status(), StatusCode::BAD_REQUEST);
+        let first_error = first_action.error().unwrap();
+        assert_eq!(first_error.exception, ElasticException::IllegalArgument);
+        assert_eq!(first_error.reason, "invalid index id [bad!]");
+
+        let second_action = &bulk_response.actions[1];
+        assert_eq!(second_action.index_id(), "also-bad?");
+        assert_eq!(second_action.es_doc_id(), Some("1"));
+        assert_eq!(second_action.status(), StatusCode::BAD_REQUEST);
+        let second_error = second_action.error().unwrap();
+        assert_eq!(second_error.exception, ElasticException::IllegalArgument);
+        assert_eq!(second_error.reason, "invalid index id [also-bad?]");
     }
 }
