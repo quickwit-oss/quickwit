@@ -77,6 +77,7 @@ pub struct CompactionState {
     needs_compaction_split_ids: HashSet<SplitId>,
     in_flight: HashMap<TaskId, InFlightCompaction>,
     in_flight_split_ids: HashSet<SplitId>,
+    assigned_split_counts: HashMap<SplitId, usize>,
     pending_operations: PendingOperations,
     failed_splits: HashMap<SplitId, FailedSplitState>,
     failed_splits_order: VecDeque<(SplitId, u64)>,
@@ -293,13 +294,37 @@ impl CompactionState {
         }
     }
 
+    fn insert_active_splits(&mut self, split_ids: &HashSet<SplitId>) {
+        for split_id in split_ids {
+            *self
+                .assigned_split_counts
+                .entry(split_id.clone())
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn remove_active_splits(&mut self, split_ids: &HashSet<SplitId>) {
+        for split_id in split_ids {
+            if let Some(count) = self.assigned_split_counts.get_mut(split_id) {
+                if *count <= 1 {
+                    self.assigned_split_counts.remove(split_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
     pub fn process_successes(&mut self, successes: &[CompactionSuccess]) {
         for success in successes {
             self.timed_out_task_ids.remove(&success.task_id);
             if let Some(inflight) = self.in_flight.remove(&success.task_id) {
                 info!(task_id=%success.task_id, "compaction task completed");
+                self.remove_active_splits(&inflight.split_ids);
                 for split_id in &inflight.split_ids {
-                    self.in_flight_split_ids.remove(split_id.as_str());
+                    if !self.assigned_split_counts.contains_key(split_id.as_str()) {
+                        self.in_flight_split_ids.remove(split_id.as_str());
+                    }
                     self.failed_splits.remove(split_id.as_str());
                     if self.quarantined_split_ids.remove(split_id.as_str()) {
                         self.quarantined_order
@@ -316,8 +341,11 @@ impl CompactionState {
             let already_timed_out = self.timed_out_task_ids.remove(&failure.task_id);
             if let Some(inflight) = self.in_flight.remove(&failure.task_id) {
                 warn!(task_id=%failure.task_id, error=%failure.error_message, "compaction task failed");
+                self.remove_active_splits(&inflight.split_ids);
                 for split_id in inflight.split_ids {
-                    self.in_flight_split_ids.remove(&split_id);
+                    if !self.assigned_split_counts.contains_key(split_id.as_str()) {
+                        self.in_flight_split_ids.remove(&split_id);
+                    }
                     if !already_timed_out {
                         self.record_split_failure(split_id, now);
                     }
@@ -327,6 +355,7 @@ impl CompactionState {
     }
 
     pub fn update_heartbeats(&mut self, node_id: &NodeId, in_progress: &[CompactionInProgress]) {
+        let mut newly_adopted_splits = HashSet::new();
         for task in in_progress {
             if let Some(inflight) = self.in_flight.get_mut(&task.task_id) {
                 inflight.last_heartbeat = Instant::now();
@@ -340,24 +369,28 @@ impl CompactionState {
                     self.in_flight_split_ids.insert(split_id.clone());
                     self.needs_compaction_split_ids.remove(split_id.as_str());
                 }
+                self.insert_active_splits(&adopted_splits);
+                newly_adopted_splits.extend(adopted_splits.iter().cloned());
                 self.in_flight.insert(
                     task.task_id.clone(),
                     InFlightCompaction {
-                        split_ids: adopted_splits.clone(),
+                        split_ids: adopted_splits,
                         node_id: node_id.clone(),
                         last_heartbeat: Instant::now(),
                     },
                 );
-                let dropped = self.pending_operations.retain(|merge| {
-                    !merge
-                        .operation
-                        .splits
-                        .iter()
-                        .any(|split| adopted_splits.contains(split.split_id()))
-                });
-                for merge in dropped {
-                    self.release_dropped_pending_splits(&merge);
-                }
+            }
+        }
+        if !newly_adopted_splits.is_empty() {
+            let dropped = self.pending_operations.retain(|merge| {
+                !merge
+                    .operation
+                    .splits
+                    .iter()
+                    .any(|split| newly_adopted_splits.contains(split.split_id()))
+            });
+            for merge in dropped {
+                self.release_dropped_pending_splits(&merge);
             }
         }
     }
@@ -376,8 +409,11 @@ impl CompactionState {
                 error!(%task_id, remote_node_id=%inflight.node_id, "compaction task timed out");
                 TIMED_OUT_OPERATIONS.inc();
                 let first_timeout_for_task = self.record_timed_out_task(task_id);
+                self.remove_active_splits(&inflight.split_ids);
                 for split_id in inflight.split_ids {
-                    self.in_flight_split_ids.remove(&split_id);
+                    if !self.assigned_split_counts.contains_key(split_id.as_str()) {
+                        self.in_flight_split_ids.remove(&split_id);
+                    }
                     if first_timeout_for_task {
                         self.record_split_failure(split_id, now);
                     }
@@ -395,21 +431,14 @@ impl CompactionState {
                     .get(split_id)
                     .and_then(|state| state.retry_after)
                     .is_some()
-                || self
-                    .in_flight
-                    .values()
-                    .any(|inflight| inflight.split_ids.contains(split_id))
+                || self.assigned_split_counts.contains_key(split_id)
         })
     }
 
     fn release_dropped_pending_splits(&mut self, merge: &PendingMerge) {
         for split in &merge.operation.splits {
             let split_id = split.split_id();
-            let still_in_flight = self
-                .in_flight
-                .values()
-                .any(|inflight| inflight.split_ids.contains(split_id));
-            if !still_in_flight {
+            if !self.assigned_split_counts.contains_key(split_id) {
                 self.in_flight_split_ids.remove(split_id);
             }
         }
@@ -439,6 +468,7 @@ impl CompactionState {
         split_ids: HashSet<SplitId>,
         node_id: NodeId,
     ) {
+        self.insert_active_splits(&split_ids);
         self.in_flight.insert(
             task_id,
             InFlightCompaction {
@@ -985,5 +1015,21 @@ mod tests {
         state2.record_split_failure(SplitId::from("a"), Instant::now());
         assert!(state2.pop_pending(1).is_empty());
         assert!(!state2.in_flight_split_ids.contains("b"));
+
+        // A queued merge overlapping an already-assigned split is also skipped by pop_pending
+        // via `assigned_split_counts` while releasing the non-overlapping split reservation.
+        let mut state3 = CompactionState::default();
+        state3.track_split(test_split("c", &idx));
+        state3.track_split(test_split("d", &idx));
+        let key3 = state3.partition_keys().into_iter().next().unwrap();
+        state3.plan_partition(&key3, merge_policy.as_ref());
+        state3.record_assignment(
+            "existing-task".to_string(),
+            HashSet::from([SplitId::from("c")]),
+            node_id,
+        );
+        assert!(state3.pop_pending(1).is_empty());
+        assert!(state3.in_flight_split_ids.contains("c"));
+        assert!(!state3.in_flight_split_ids.contains("d"));
     }
 }
