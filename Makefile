@@ -80,7 +80,6 @@ cross-images:
 		docker push quickwit/cross:$$tag; \
 	done
 
-# TODO: to be replaced by https://github.com/quickwit-oss/quickwit/issues/237
 .PHONY: build
 build: build-ui
 	$(MAKE) -C $(QUICKWIT_SRC) build
