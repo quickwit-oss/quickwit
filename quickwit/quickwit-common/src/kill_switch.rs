@@ -104,27 +104,35 @@ impl Inner {
     fn kill_inner(&self, fault: Option<anyhow::Error>) {
         // Hold `children` across the `fault.set` + `alive` transition so concurrent
         // `kill()`/`kill_with_fault()` calls cannot flip `alive` before the fault is
-        // published, and Release/Acquire ordering makes the fault visible as soon as
-        // `is_dead()` returns true.
-        let children: Vec<Weak<Inner>> = {
-            let mut lock = self.children.lock().unwrap();
+        // published, keep children registered until propagation finishes so concurrent
+        // callers do not return while descendants are still alive, and log outside the lock.
+        let (children, recorded_fault, was_alive) = {
+            let lock = self.children.lock().unwrap();
+            let mut recorded_fault = None;
             if let Some(fault) = fault
                 && self.is_alive()
             {
                 let fault = Arc::new(fault);
                 if self.fault.set(fault.clone()).is_ok() {
-                    error!(cause = %format!("{fault:#}"), "actor-fault");
+                    recorded_fault = Some(fault);
                 }
             }
-            if self.alive.swap(false, Ordering::AcqRel) {
-                debug!("kill-switch-activated");
-            }
-            lock.drain(..).collect()
+            let was_alive = self.alive.swap(false, Ordering::AcqRel);
+            (lock.clone(), recorded_fault, was_alive)
         };
-        for weak in children {
-            if let Some(inner) = weak.upgrade() {
-                inner.kill();
+        if let Some(fault) = recorded_fault {
+            error!(cause = %format!("{fault:#}"), "actor-fault");
+        }
+        if was_alive {
+            debug!("kill-switch-activated");
+        }
+        if !children.is_empty() {
+            for weak in children {
+                if let Some(inner) = weak.upgrade() {
+                    inner.kill();
+                }
             }
+            self.children.lock().unwrap().clear();
         }
     }
 }
