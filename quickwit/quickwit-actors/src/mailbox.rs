@@ -89,7 +89,7 @@ impl<A: Actor> Clone for Mailbox<A> {
 }
 
 impl<A: Actor> Mailbox<A> {
-    pub(crate) fn is_last_mailbox(&self) -> bool {
+    pub fn is_last_mailbox(&self) -> bool {
         self.ref_count.load(Ordering::SeqCst) == 1
     }
 

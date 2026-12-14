@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::LazyLock;
 use std::task::{Context, Poll};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use std::{fmt, io};
 
 use anyhow::{Context as AnyhhowContext, anyhow};
@@ -74,6 +74,12 @@ static REQUEST_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
         quickwit_common::get_from_env("QW_S3_MAX_CONCURRENCY", 10_000usize, false);
     Semaphore::new(num_permits)
 });
+
+/// Dedicated bounded semaphore and timeout for background `AbortMultipartUpload`
+/// cleanup so stalled abort requests cannot starve foreground `REQUEST_SEMAPHORE`
+/// permits when `QW_S3_MAX_CONCURRENCY` is small.
+static ABORT_MULTIPART_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
+const ABORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wrap the async read handle together with a permit until the handle is dropped, counting
 /// downloaded bytes as they are read.
@@ -398,20 +404,35 @@ impl Drop for MultipartUploadAbortGuard {
         let retry_params = self.retry_params;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _permit = REQUEST_SEMAPHORE.acquire().await;
-                if let Err(abort_error) = abort_multipart_upload_request(
-                    &s3_client,
-                    &bucket,
-                    &key,
-                    &upload_id,
-                    &retry_params,
-                )
-                .await
-                {
+                let abort_res = tokio::time::timeout(ABORT_CLEANUP_TIMEOUT, async {
+                    let Ok(_permit) = ABORT_MULTIPART_SEMAPHORE.acquire().await else {
+                        return;
+                    };
+                    let abort_retry_params = RetryParams {
+                        max_attempts: 2,
+                        ..retry_params
+                    };
+                    if let Err(abort_error) = abort_multipart_upload_request(
+                        &s3_client,
+                        &bucket,
+                        &key,
+                        &upload_id,
+                        &abort_retry_params,
+                    )
+                    .await
+                    {
+                        warn!(
+                            key = %key,
+                            error = ?abort_error,
+                            "Failed to abort multipart upload on cancellation."
+                        );
+                    }
+                })
+                .await;
+                if abort_res.is_err() {
                     warn!(
                         key = %key,
-                        error = ?abort_error,
-                        "Failed to abort multipart upload on cancellation."
+                        "Timed out aborting multipart upload on cancellation."
                     );
                 }
             });

@@ -174,6 +174,7 @@ pub struct Uploader {
     split_update_mailbox: SplitsUpdateMailbox,
     max_concurrent_split_uploads: usize,
     upload_timeout: Duration,
+    in_flight_uploads: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     #[cfg(test)]
     upload_semaphore_opt: Option<Arc<Semaphore>>,
     counters: UploaderCounters,
@@ -208,6 +209,7 @@ impl Uploader {
             split_update_mailbox,
             max_concurrent_split_uploads,
             upload_timeout: DEFAULT_UPLOAD_TIMEOUT,
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
             upload_semaphore_opt: None,
             counters: Default::default(),
@@ -315,6 +317,44 @@ impl Actor for Uploader {
             UploaderType::DeleteUploader => "delete_uploader",
         }
     }
+
+    async fn on_drained_messages(
+        &mut self,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        if !ctx.mailbox().is_last_mailbox() {
+            return Ok(());
+        }
+        let handles = {
+            let mut lock = self.in_flight_uploads.lock().unwrap();
+            std::mem::take(&mut *lock)
+        };
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let _guard = ctx.protect_zone();
+        let kill_switch = ctx.kill_switch().clone();
+        for handle in handles {
+            tokio::select! {
+                biased;
+                _ = kill_switch.wait_until_dead() => {
+                    return Err(kill_switch_exit_status(&kill_switch));
+                }
+                _ = handle => {}
+            }
+            if kill_switch.is_dead() {
+                return Err(kill_switch_exit_status(&kill_switch));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn kill_switch_exit_status(kill_switch: &quickwit_common::KillSwitch) -> ActorExitStatus {
+    match kill_switch.fault() {
+        Some(fault) => ActorExitStatus::Failure(fault),
+        None => ActorExitStatus::Killed,
+    }
 }
 
 #[async_trait]
@@ -360,7 +400,7 @@ impl Handler<PackagedSplitBatch> for Uploader {
         debug!(split_ids=?split_ids, "start-stage-and-store-splits");
         let event_broker = self.event_broker.clone();
         let upload_timeout = self.upload_timeout;
-        spawn_named_task(
+        let handle = spawn_named_task(
             async move {
                 fail_point!("uploader:intask:before");
                 let _permit_guard = permit_guard;
@@ -508,6 +548,11 @@ impl Handler<PackagedSplitBatch> for Uploader {
             .instrument(Span::current()),
             "upload_single_task",
         );
+        {
+            let mut lock = self.in_flight_uploads.lock().unwrap();
+            lock.retain(|existing| !existing.is_finished());
+            lock.push(handle);
+        }
         fail_point!("uploader:intask:after");
         Ok(())
     }
@@ -1751,6 +1796,64 @@ mod tests {
 
         let (exit_status, _) = uploader_handle.kill().await;
         assert!(matches!(exit_status, ActorExitStatus::Killed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publisher_uploader_reports_timeout_failure_after_mailbox_closes()
+    -> anyhow::Result<()> {
+        let universe = Universe::new();
+        let (publisher_mailbox, publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let hanging_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///compaction-timeout"),
+            put_started: Arc::clone(&put_started),
+            put_cancelled: Arc::clone(&put_cancelled),
+            put_delay: None,
+        });
+
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_stage_splits()
+            .times(1)
+            .returning(|_| Ok(EmptyResponse {}));
+
+        let uploader = Uploader::new(
+            UploaderType::MergeUploader,
+            MetastoreServiceClient::from_mock(mock_metastore),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_timeout(Duration::from_millis(50));
+        let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
+        uploader_mailbox
+            .send_message(make_test_split_batch(&["timed-out-compaction-split"]))
+            .await?;
+
+        // Close the external uploader mailbox immediately (as MergePackager does on exit).
+        std::mem::drop(uploader_mailbox);
+
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
+            .await
+            .expect("upload should start");
+        tokio::time::timeout(Duration::from_secs(2), put_cancelled.notified())
+            .await
+            .expect("upload should time out and cancel");
+
+        let (exit_status, _) = tokio::time::timeout(Duration::from_secs(2), uploader_handle.join())
+            .await
+            .expect("uploader should exit after upload timeout");
+        assert!(
+            matches!(exit_status, ActorExitStatus::Failure(_)),
+            "expected Failure exit status on upload timeout after mailbox close, got \
+             {exit_status:?}"
+        );
+        assert!(publisher_inbox.drain_for_test().is_empty());
         Ok(())
     }
 }
