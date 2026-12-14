@@ -318,13 +318,10 @@ impl Actor for Uploader {
         }
     }
 
-    async fn on_drained_messages(
+    async fn before_exit_success(
         &mut self,
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
-        if !ctx.mailbox().is_last_mailbox() {
-            return Ok(());
-        }
         let handles = {
             let mut lock = self.in_flight_uploads.lock().unwrap();
             std::mem::take(&mut *lock)
@@ -334,19 +331,52 @@ impl Actor for Uploader {
         }
         let _guard = ctx.protect_zone();
         let kill_switch = ctx.kill_switch().clone();
-        for handle in handles {
+        let mut drain_guard = InFlightUploadDrainGuard {
+            in_flight_uploads: &self.in_flight_uploads,
+            remaining: handles,
+            current: None,
+        };
+        while let Some(handle) = drain_guard.remaining.pop() {
+            drain_guard.current = Some(handle);
+            let current_handle = drain_guard.current.as_mut().unwrap();
             tokio::select! {
                 biased;
                 _ = kill_switch.wait_until_dead() => {
                     return Err(kill_switch_exit_status(&kill_switch));
                 }
-                _ = handle => {}
+                _ = current_handle => {}
             }
+            drain_guard.current = None;
             if kill_switch.is_dead() {
                 return Err(kill_switch_exit_status(&kill_switch));
             }
         }
         Ok(())
+    }
+}
+
+struct InFlightUploadDrainGuard<'a> {
+    in_flight_uploads: &'a std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    remaining: Vec<tokio::task::JoinHandle<()>>,
+    current: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for InFlightUploadDrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.current.is_none() && self.remaining.is_empty() {
+            return;
+        }
+        let mut lock = self.in_flight_uploads.lock().unwrap();
+        if let Some(handle) = self.current.take()
+            && !handle.is_finished()
+        {
+            lock.push(handle);
+        }
+        lock.extend(
+            self.remaining
+                .drain(..)
+                .filter(|handle| !handle.is_finished()),
+        );
     }
 }
 
@@ -456,11 +486,26 @@ impl Handler<PackagedSplitBatch> for Uploader {
                     }
                 };
                 // Keep `stage_splits` outside `tokio::select!` so killing the uploader does not
-                // drop an in-process file-backed metastore mutation mid-write.
-                if let Err(error) = metastore.stage_splits(stage_splits_request).await {
-                    error!(?error, "failed to stage splits");
-                    return;
-                };
+                // drop an in-process file-backed metastore mutation mid-write, while bounding
+                // stalled metastore RPCs with `upload_timeout`.
+                match tokio::time::timeout(
+                    upload_timeout,
+                    metastore.stage_splits(stage_splits_request),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        error!(?error, "failed to stage splits");
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        upload_kill_switch.kill_with_fault(anyhow::anyhow!(
+                            "timed out staging splits `{split_ids:?}` after {upload_timeout:?}"
+                        ));
+                        return;
+                    }
+                }
 
                 counters
                     .num_staged_splits
@@ -1852,6 +1897,102 @@ mod tests {
             matches!(exit_status, ActorExitStatus::Failure(_)),
             "expected Failure exit status on upload timeout after mailbox close, got \
              {exit_status:?}"
+        );
+        assert!(publisher_inbox.drain_for_test().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_uploader_quit_exits_promptly_while_draining_stalled_upload() -> anyhow::Result<()>
+    {
+        let universe = Universe::new();
+        let (publisher_mailbox, _publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let hanging_storage = Arc::new(HangingPutStorage {
+            uri: quickwit_common::uri::Uri::for_test("ram:///quit-while-draining"),
+            put_started: Arc::clone(&put_started),
+            put_cancelled,
+            put_delay: None,
+        });
+
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_stage_splits()
+            .times(1)
+            .returning(|_| Ok(EmptyResponse {}));
+
+        let uploader = Uploader::new(
+            UploaderType::MergeUploader,
+            MetastoreServiceClient::from_mock(mock_metastore),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_timeout(Duration::from_secs(600));
+        let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
+        uploader_mailbox
+            .send_message(make_test_split_batch(&["stalled-quit-split"]))
+            .await?;
+
+        // Close external mailbox so uploader enters `before_exit_success` drain.
+        std::mem::drop(uploader_mailbox);
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
+            .await
+            .expect("upload should start");
+
+        // `quit()` must interrupt draining immediately instead of waiting 600s.
+        let (exit_status, _) = tokio::time::timeout(Duration::from_secs(2), uploader_handle.quit())
+            .await
+            .expect("uploader should exit promptly on Quit while draining");
+        assert!(matches!(exit_status, ActorExitStatus::Quit));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_uploader_stage_splits_timeout_faults_kill_switch_after_mailbox_closes()
+    -> anyhow::Result<()> {
+        let universe = Universe::new();
+        let (publisher_mailbox, publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_stage_splits()
+            .times(0..=1)
+            .returning(|_| Ok(EmptyResponse {}));
+        let metastore_client = MetastoreServiceClient::tower()
+            .stack_stage_splits_layer(quickwit_common::tower::DelayLayer::new(
+                Duration::from_secs(5),
+            ))
+            .build_from_mock(mock_metastore);
+
+        let uploader = Uploader::new(
+            UploaderType::MergeUploader,
+            metastore_client,
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(
+                Arc::new(RamStorage::default()),
+            ),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_timeout(Duration::from_millis(50));
+        let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
+        uploader_mailbox
+            .send_message(make_test_split_batch(&["stalled-stage-split"]))
+            .await?;
+        std::mem::drop(uploader_mailbox);
+
+        let (exit_status, _) = tokio::time::timeout(Duration::from_secs(2), uploader_handle.join())
+            .await
+            .expect("uploader should fail promptly when stage_splits times out");
+        assert!(
+            matches!(exit_status, ActorExitStatus::Failure(_)),
+            "expected Failure exit status on stage_splits timeout, got {exit_status:?}"
         );
         assert!(publisher_inbox.drain_for_test().is_empty());
         Ok(())

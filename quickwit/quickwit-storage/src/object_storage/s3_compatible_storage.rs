@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use std::{fmt, io};
@@ -67,18 +67,21 @@ use crate::{
     StorageError, StorageErrorKind, StorageResolverError, StorageResult,
 };
 
+static S3_MAX_CONCURRENCY: LazyLock<usize> =
+    LazyLock::new(|| quickwit_common::get_from_env("QW_S3_MAX_CONCURRENCY", 10_000usize, false));
+
 /// Semaphore to limit the number of concurrent requests to the object store. Some object stores
 /// (R2, SeaweedFs...) return errors when too many concurrent requests are emitted.
-static REQUEST_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
-    let num_permits: usize =
-        quickwit_common::get_from_env("QW_S3_MAX_CONCURRENCY", 10_000usize, false);
-    Semaphore::new(num_permits)
-});
+static REQUEST_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(*S3_MAX_CONCURRENCY)));
 
-/// Dedicated bounded semaphore and timeout for background `AbortMultipartUpload`
-/// cleanup so stalled abort requests cannot starve foreground `REQUEST_SEMAPHORE`
-/// permits when `QW_S3_MAX_CONCURRENCY` is small.
-static ABORT_MULTIPART_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
+/// Bounded concurrency cap and per-request timeout for background `AbortMultipartUpload`
+/// cleanup so aborts respect `QW_S3_MAX_CONCURRENCY` via `REQUEST_SEMAPHORE` while leaving
+/// foreground request capacity available when concurrency is small.
+static ABORT_MULTIPART_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let max_abort_permits = (*S3_MAX_CONCURRENCY / 2).clamp(1, 16);
+    Arc::new(Semaphore::new(max_abort_permits))
+});
 const ABORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wrap the async read handle together with a permit until the handle is dropped, counting
@@ -398,46 +401,73 @@ impl Drop for MultipartUploadAbortGuard {
         let Some(upload_id) = self.upload_id.take() else {
             return;
         };
-        let s3_client = self.s3_client.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
-        let retry_params = self.retry_params;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let abort_res = tokio::time::timeout(ABORT_CLEANUP_TIMEOUT, async {
-                    let Ok(_permit) = ABORT_MULTIPART_SEMAPHORE.acquire().await else {
-                        return;
-                    };
-                    let abort_retry_params = RetryParams {
-                        max_attempts: 2,
-                        ..retry_params
-                    };
-                    if let Err(abort_error) = abort_multipart_upload_request(
-                        &s3_client,
-                        &bucket,
-                        &key,
-                        &upload_id,
-                        &abort_retry_params,
-                    )
-                    .await
-                    {
-                        warn!(
-                            key = %key,
-                            error = ?abort_error,
-                            "Failed to abort multipart upload on cancellation."
-                        );
-                    }
-                })
-                .await;
-                if abort_res.is_err() {
-                    warn!(
-                        key = %key,
-                        "Timed out aborting multipart upload on cancellation."
-                    );
-                }
-            });
+            spawn_abort_multipart_upload(
+                &handle,
+                self.s3_client.clone(),
+                self.bucket.clone(),
+                self.key.clone(),
+                upload_id,
+                self.retry_params,
+                Arc::clone(&ABORT_MULTIPART_SEMAPHORE),
+                Arc::clone(&REQUEST_SEMAPHORE),
+                ABORT_CLEANUP_TIMEOUT,
+            );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_abort_multipart_upload(
+    handle: &tokio::runtime::Handle,
+    s3_client: S3Client,
+    bucket: String,
+    key: String,
+    upload_id: String,
+    retry_params: RetryParams,
+    abort_semaphore: Arc<Semaphore>,
+    request_semaphore: Arc<Semaphore>,
+    abort_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    handle.spawn(async move {
+        let Ok(_abort_permit) = abort_semaphore.acquire().await else {
+            return;
+        };
+        let Ok(_request_permit) = request_semaphore.acquire().await else {
+            return;
+        };
+        let abort_retry_params = RetryParams {
+            max_attempts: 2,
+            ..retry_params
+        };
+        let abort_res = tokio::time::timeout(
+            abort_timeout,
+            abort_multipart_upload_request(
+                &s3_client,
+                &bucket,
+                &key,
+                &upload_id,
+                &abort_retry_params,
+            ),
+        )
+        .await;
+        match abort_res {
+            Ok(Ok(())) => {}
+            Ok(Err(abort_error)) => {
+                warn!(
+                    key = %key,
+                    error = ?abort_error,
+                    "Failed to abort multipart upload on cancellation."
+                );
+            }
+            Err(_elapsed) => {
+                warn!(
+                    key = %key,
+                    "Timed out aborting multipart upload on cancellation."
+                );
+            }
+        }
+    })
 }
 
 async fn abort_multipart_upload_request(
@@ -2194,5 +2224,88 @@ mod tests {
         assert!(requests[0].uri().contains("uploads"));
         assert_eq!(requests[1].method(), "DELETE");
         assert!(requests[1].uri().contains("uploadId=test-upload-id"));
+    }
+
+    #[tokio::test]
+    async fn test_abort_multipart_respects_request_semaphore_limit() {
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(204)
+                .body(SdkBody::empty())
+                .unwrap(),
+        )]);
+        let storage =
+            make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
+        let abort_semaphore = Arc::new(Semaphore::new(1));
+        let request_semaphore = Arc::new(Semaphore::new(1));
+        let held_request_permit = Arc::clone(&request_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let abort_task = spawn_abort_multipart_upload(
+            &tokio::runtime::Handle::current(),
+            storage.s3_client.clone(),
+            storage.bucket.clone(),
+            "queued-key".to_string(),
+            "upload-1".to_string(),
+            storage.retry_params,
+            abort_semaphore,
+            Arc::clone(&request_semaphore),
+            std::time::Duration::from_secs(5),
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            client.actual_requests().count(),
+            0,
+            "abort must wait for request semaphore permit instead of bypassing concurrency limit"
+        );
+
+        drop(held_request_permit);
+        abort_task.await.unwrap();
+        assert_eq!(client.actual_requests().count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_abort_multipart_timeout_starts_after_acquiring_permits() {
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(204)
+                .body(SdkBody::empty())
+                .unwrap(),
+        )]);
+        let storage =
+            make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
+        let abort_semaphore = Arc::new(Semaphore::new(1));
+        let request_semaphore = Arc::new(Semaphore::new(1));
+        let held_abort_permit = Arc::clone(&abort_semaphore).acquire_owned().await.unwrap();
+        let abort_timeout = std::time::Duration::from_millis(50);
+
+        let abort_task = spawn_abort_multipart_upload(
+            &tokio::runtime::Handle::current(),
+            storage.s3_client.clone(),
+            storage.bucket.clone(),
+            "burst-key".to_string(),
+            "upload-2".to_string(),
+            storage.retry_params,
+            Arc::clone(&abort_semaphore),
+            request_semaphore,
+            abort_timeout,
+        );
+
+        // Wait longer than `abort_timeout` before a cleanup slot frees up.
+        tokio::time::advance(std::time::Duration::from_millis(120)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(client.actual_requests().count(), 0);
+
+        drop(held_abort_permit);
+        abort_task.await.unwrap();
+        let requests = client.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method(), "DELETE");
+        assert!(requests[0].uri().contains("uploadId=upload-2"));
     }
 }

@@ -336,12 +336,35 @@ impl<A: Actor> ActorExecutionEnv<A> {
                 .await
                 .map_err(|exit_status| (exit_status, ActorExitPhase::OnDrainedMessaged))?;
         }
-        if self.ctx.mailbox().is_last_mailbox() {
+        while self.ctx.mailbox().is_last_mailbox() && self.inbox.is_empty() {
             // We double check here that the mailbox does not contain any messages,
             // as someone on different runtime thread could have added a last message
             // and dropped the last mailbox right before this block.
             // See #4248
-            if self.inbox.is_empty() {
+            enum BeforeExitSelect<A: Actor> {
+                Envelope(Envelope<A>),
+                ExitRes(Result<(), ActorExitStatus>),
+            }
+            let select_res = {
+                let mut before_exit =
+                    std::pin::pin!(self.actor.get_mut().before_exit_success(&self.ctx));
+                tokio::select! {
+                    biased;
+                    envelope = recv_envelope(&mut self.inbox, &self.ctx) => {
+                        BeforeExitSelect::Envelope(envelope)
+                    }
+                    res = &mut before_exit => BeforeExitSelect::ExitRes(res),
+                }
+            };
+            let before_exit_res = match select_res {
+                BeforeExitSelect::Envelope(envelope) => {
+                    self.process_one_message(envelope).await?;
+                    continue;
+                }
+                BeforeExitSelect::ExitRes(res) => res,
+            };
+            before_exit_res.map_err(|exit_status| (exit_status, ActorExitPhase::Completed))?;
+            if self.ctx.mailbox().is_last_mailbox() && self.inbox.is_empty() {
                 // No one will be able to send us more messages.
                 // We can exit the actor.
                 return Err((ActorExitStatus::Success, ActorExitPhase::Completed));
