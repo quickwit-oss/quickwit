@@ -283,3 +283,4 @@ curl -O https://quickwit-datasets-public.s3.amazonaws.com/stackoverflow.posts.tr
 
 - [Search on logs with timestamp pruning](/docs/get-started/tutorials/tutorial-hdfs-logs)
 - [Setup a distributed search on AWS S3](/docs/get-started/tutorials/tutorial-hdfs-logs-distributed-search-aws-s3)
+- [Run a multi-node cluster with Docker Compose](/docs/get-started/tutorials/tutorial-multi-node-docker-compose)
