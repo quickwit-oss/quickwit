@@ -720,6 +720,133 @@ mod tests {
         Ok(())
     }
 
+    /// Repro attempt for quickwit-oss/quickwit#7080: the splits are homogeneous (all written with
+    /// doc mapping A), but the merge runs with doc mapping B, which adds a field and declares it
+    /// as a tag field. This mirrors `CompactionPipeline`, which always receives the current doc
+    /// mapping regardless of the splits' `doc_mapping_uid`.
+    #[tokio::test]
+    async fn test_merge_with_doc_mapper_requiring_unknown_tag_field() -> anyhow::Result<()> {
+        use quickwit_actors::ActorExitStatus;
+        use quickwit_config::{ConfigFormat, SearchSettings, build_doc_mapper};
+        use quickwit_doc_mapper::DocMapping;
+
+        use crate::actors::Packager;
+
+        let doc_mapping_a_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+              - name: ts
+                type: datetime
+                input_formats:
+                - unix_timestamp
+                fast: true
+            timestamp_field: ts
+        "#;
+        let doc_mapping_b_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+              - name: ts
+                type: datetime
+                input_formats:
+                - unix_timestamp
+                fast: true
+              - name: tenant
+                type: text
+                tokenizer: raw
+            timestamp_field: ts
+            tag_fields: [tenant]
+        "#;
+        let test_sandbox =
+            TestSandbox::create("test-index-7080", doc_mapping_a_yaml, "", &["body"]).await?;
+        for split_id in 0..4 {
+            let single_doc = std::iter::once(
+                serde_json::json!({"body": format!("split{split_id}"), "ts": 1631072713u64 + split_id }),
+            );
+            test_sandbox.add_documents(single_doc).await?;
+        }
+        let doc_mapping_b: DocMapping = ConfigFormat::Yaml.parse(doc_mapping_b_yaml.as_bytes())?;
+        let doc_mapper_b = build_doc_mapper(&doc_mapping_b, &SearchSettings::default())?;
+        println!(
+            "schema A: {} fields, schema B: {} fields, tag fields B: {:?}",
+            test_sandbox.doc_mapper().schema().num_fields(),
+            doc_mapper_b.schema().num_fields(),
+            doc_mapper_b.tag_named_fields()?,
+        );
+
+        let metastore = test_sandbox.metastore();
+        let index_uid = test_sandbox.index_uid();
+        let list_splits_request = ListSplitsRequest::try_from_index_uid(index_uid.clone()).unwrap();
+        let split_metas: Vec<SplitMetadata> = metastore
+            .list_splits(list_splits_request)
+            .await
+            .unwrap()
+            .collect_splits_metadata()
+            .await
+            .unwrap();
+        assert_eq!(split_metas.len(), 4);
+        let merge_scratch_directory = TempDirectory::for_test();
+        let downloaded_splits_directory =
+            merge_scratch_directory.named_temp_child("downloaded-splits-")?;
+        let mut tantivy_dirs: Vec<Box<dyn Directory>> = Vec::new();
+        for split_meta in &split_metas {
+            let split_filename = split_file(split_meta.split_id());
+            let dest_filepath = downloaded_splits_directory.path().join(&split_filename);
+            test_sandbox
+                .storage()
+                .copy_to_file(Path::new(&split_filename), &dest_filepath)
+                .await?;
+            tantivy_dirs.push(get_tantivy_directory_from_split_bundle(&dest_filepath).unwrap())
+        }
+        let merge_operation = MergeOperation::new_merge_operation(split_metas);
+        let merge_task = MergeTask::from_merge_operation_for_test(merge_operation);
+        let merge_scratch = MergeScratch {
+            merge_source: MergeSource::Task(merge_task),
+            tantivy_dirs,
+            merge_scratch_directory,
+            downloaded_splits_directory,
+        };
+        let pipeline_id = MergePipelineId {
+            node_id: test_sandbox.node_id(),
+            index_uid,
+            source_id: test_sandbox.source_id(),
+        };
+        let universe = test_sandbox.universe();
+        let (uploader_mailbox, uploader_inbox) = universe.create_test_mailbox();
+        let packager = Packager::new(
+            "MergePackager",
+            doc_mapper_b.tag_named_fields()?,
+            uploader_mailbox,
+        );
+        let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
+        let merge_executor = MergeExecutor::new(
+            pipeline_id,
+            test_sandbox.metastore(),
+            doc_mapper_b.clone(),
+            IoControls::default(),
+            packager_mailbox,
+            None,
+        );
+        let (merge_executor_mailbox, merge_executor_handle) =
+            universe.spawn_builder().spawn(merge_executor);
+        merge_executor_mailbox.send_message(merge_scratch).await?;
+        let executor_observation = merge_executor_handle.process_pending_and_observe().await;
+        println!("merge executor observation: {executor_observation:?}");
+        let packager_observation = packager_handle.process_pending_and_observe().await;
+        println!("packager observation: {packager_observation:?}");
+        let uploader_msgs = uploader_inbox.drain_for_test();
+        println!("messages received by uploader: {}", uploader_msgs.len());
+        let (packager_exit_status, _) = packager_handle.quit().await;
+        println!("packager exit status: {packager_exit_status:?}");
+        assert!(
+            !matches!(packager_exit_status, ActorExitStatus::Panicked),
+            "packager panicked"
+        );
+        test_sandbox.assert_quit().await;
+        Ok(())
+    }
+
     #[test]
     fn test_combine_partition_ids_singleton_unchanged() {
         assert_eq!(combine_partition_ids_aux([17]), 17);
