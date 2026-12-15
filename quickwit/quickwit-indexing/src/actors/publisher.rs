@@ -27,7 +27,7 @@ use tracing::{error, info, instrument, warn};
 
 use crate::actors::MergePlanner;
 use crate::metrics::record_published_split;
-use crate::models::{NewSplits, PublishLock, SharedPublishToken, SplitsUpdate};
+use crate::models::{NewSplits, PublishLock, SharedPublishToken, SplitBatchContext, SplitsUpdate};
 use crate::source::{SourceActor, SuggestTruncate};
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -226,7 +226,11 @@ impl Handler<DisconnectMergePlanner> for Publisher {
 impl Handler<SplitsUpdate> for Publisher {
     type Reply = ();
 
-    #[instrument(name="publisher", parent=split_update.parent_span.id(), skip(self, ctx))]
+    #[instrument(
+        name="publisher",
+        parent=split_update.context.batch_parent_span.id(),
+        skip(self, ctx)
+    )]
     async fn handle(
         &mut self,
         split_update: SplitsUpdate,
@@ -238,10 +242,13 @@ impl Handler<SplitsUpdate> for Publisher {
             index_uid,
             new_splits,
             replaced_split_ids,
+            context,
+        } = split_update;
+        let SplitBatchContext {
             checkpoint_delta_opt,
             publish_lock,
             ..
-        } = split_update;
+        } = context;
 
         let index_id = index_uid.index_id.clone();
         let index_checkpoint_delta_json_opt = serialize_checkpoint_delta(&checkpoint_delta_opt)?;
@@ -333,10 +340,9 @@ mod tests {
         EmptyResponse, MetastoreError, MetastoreServiceClient, MockMetastoreService,
     };
     use quickwit_proto::types::{IndexUid, Position, SplitId};
-    use tracing::Span;
 
     use super::{Publisher, PublisherType};
-    use crate::models::{PublishLock, SharedPublishToken, SplitsUpdate};
+    use crate::models::{PublishLock, SharedPublishToken, SplitBatchContext, SplitsUpdate};
     use crate::source::SuggestTruncate;
 
     #[tokio::test]
@@ -382,13 +388,13 @@ mod tests {
                         ..Default::default()
                     }],
                     replaced_split_ids: Vec::new(),
-                    checkpoint_delta_opt: Some(IndexCheckpointDelta {
-                        source_id: "source".to_string(),
-                        source_delta: SourceCheckpointDelta::from_range(1..3),
-                    }),
-                    publish_lock: PublishLock::default(),
-                    merge_task: None,
-                    parent_span: tracing::Span::none(),
+                    context: SplitBatchContext {
+                        checkpoint_delta_opt: Some(IndexCheckpointDelta {
+                            source_id: "source".to_string(),
+                            source_delta: SourceCheckpointDelta::from_range(1..3),
+                        }),
+                        ..Default::default()
+                    },
                 })
                 .await
                 .is_ok()
@@ -458,13 +464,13 @@ mod tests {
                     index_uid: ref_index_uid.clone(),
                     new_splits: Vec::new(),
                     replaced_split_ids: Vec::new(),
-                    checkpoint_delta_opt: Some(IndexCheckpointDelta {
-                        source_id: "source".to_string(),
-                        source_delta: SourceCheckpointDelta::from_range(1..3),
-                    }),
-                    publish_lock: PublishLock::default(),
-                    merge_task: None,
-                    parent_span: tracing::Span::none(),
+                    context: SplitBatchContext {
+                        checkpoint_delta_opt: Some(IndexCheckpointDelta {
+                            source_id: "source".to_string(),
+                            source_delta: SourceCheckpointDelta::from_range(1..3),
+                        }),
+                        ..Default::default()
+                    },
                 })
                 .await
                 .is_ok()
@@ -524,10 +530,7 @@ mod tests {
                     ..Default::default()
                 }],
                 replaced_split_ids: vec![SplitId::from("split1"), SplitId::from("split2")],
-                checkpoint_delta_opt: None,
-                publish_lock: PublishLock::default(),
-                merge_task: None,
-                parent_span: Span::none(),
+                context: SplitBatchContext::default(),
             })
             .await
             .unwrap();
@@ -566,10 +569,10 @@ mod tests {
                 index_uid: IndexUid::new_with_random_ulid("index"),
                 new_splits: vec![SplitMetadata::for_test("test-split".into())],
                 replaced_split_ids: Vec::new(),
-                checkpoint_delta_opt: None,
-                publish_lock,
-                merge_task: None,
-                parent_span: Span::none(),
+                context: SplitBatchContext {
+                    publish_lock,
+                    ..Default::default()
+                },
             })
             .await
             .unwrap();
@@ -617,10 +620,7 @@ mod tests {
                     ..Default::default()
                 }],
                 replaced_split_ids: Vec::new(),
-                checkpoint_delta_opt: None,
-                publish_lock: PublishLock::default(),
-                merge_task: None,
-                parent_span: Span::none(),
+                context: SplitBatchContext::default(),
             })
             .await
             .unwrap();
@@ -661,10 +661,10 @@ mod tests {
                 ..Default::default()
             }],
             replaced_split_ids: Vec::new(),
-            checkpoint_delta_opt: None,
-            publish_lock: publish_lock.clone(),
-            merge_task: None,
-            parent_span: Span::none(),
+            context: SplitBatchContext {
+                publish_lock: publish_lock.clone(),
+                ..Default::default()
+            },
         };
         publisher_mailbox
             .send_message(splits_update("split-1"))
@@ -729,10 +729,10 @@ mod tests {
                     ..Default::default()
                 }],
                 replaced_split_ids: Vec::new(),
-                checkpoint_delta_opt: None,
-                publish_lock: publish_lock.clone(),
-                merge_task: None,
-                parent_span: Span::none(),
+                context: SplitBatchContext {
+                    publish_lock: publish_lock.clone(),
+                    ..Default::default()
+                },
             })
             .await
             .unwrap();

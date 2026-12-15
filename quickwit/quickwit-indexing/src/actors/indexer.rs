@@ -56,7 +56,7 @@ use crate::docs_clustering::{DocIdClusterer, Fingerprinter};
 use crate::metrics::SPLIT_BUILDERS;
 use crate::models::{
     CommitTrigger, EmptySplit, IndexedSplitBatchBuilder, IndexedSplitBuilder, NewPublishLock,
-    ProcessedDoc, ProcessedDocBatch, PublishLock,
+    ProcessedDoc, ProcessedDocBatch, PublishLock, SplitBatchContext,
 };
 
 // Random partition ID used to gather partitions exceeding the maximum number of partitions.
@@ -680,10 +680,13 @@ impl Indexer {
             &self.index_serializer_mailbox,
             IndexedSplitBatchBuilder {
                 splits,
-                checkpoint_delta_opt: Some(checkpoint_delta),
-                publish_lock,
+                context: SplitBatchContext {
+                    checkpoint_delta_opt: Some(checkpoint_delta),
+                    publish_lock,
+                    merge_task_opt: None,
+                    batch_parent_span,
+                },
                 commit_trigger,
-                batch_parent_span,
                 memory_usage,
                 _split_builders_guard: split_builders_guard,
             },
@@ -901,7 +904,7 @@ mod tests {
         for split in batch.splits.iter() {
             assert_eq!(split.split_attrs.delete_opstamp, last_delete_opstamp);
         }
-        let index_checkpoint = batch.checkpoint_delta_opt.unwrap();
+        let index_checkpoint = batch.context.checkpoint_delta_opt.unwrap();
         assert_eq!(index_checkpoint.source_id, "test-source");
         assert_eq!(
             index_checkpoint.source_delta,
@@ -1614,9 +1617,15 @@ mod tests {
             index_serializer_inbox.drain_for_test_typed();
         assert_eq!(index_serializer_messages.len(), 2);
         assert_eq!(index_serializer_messages[0].splits.len(), 1);
-        assert_eq!(index_serializer_messages[0].publish_lock, first_lock);
+        assert_eq!(
+            index_serializer_messages[0].context.publish_lock,
+            first_lock
+        );
         assert_eq!(index_serializer_messages[1].splits.len(), 1);
-        assert_eq!(index_serializer_messages[1].publish_lock, second_lock);
+        assert_eq!(
+            index_serializer_messages[1].context.publish_lock,
+            second_lock
+        );
         universe.assert_quit().await;
     }
 

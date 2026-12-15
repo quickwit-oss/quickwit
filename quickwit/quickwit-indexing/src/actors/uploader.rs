@@ -26,7 +26,6 @@ use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, Qu
 use quickwit_common::pubsub::EventBroker;
 use quickwit_common::spawn_named_task;
 use quickwit_config::RetentionPolicy;
-use quickwit_metastore::checkpoint::IndexCheckpointDelta;
 use quickwit_metastore::{SplitMaturity, SplitMetadata, StageSplitsRequestExt};
 use quickwit_metrics::{gauge, label_values};
 use quickwit_proto::metastore::{
@@ -42,10 +41,11 @@ use tracing::{Instrument, Span, debug, error, info, instrument, warn};
 
 use crate::actors::Publisher;
 use crate::actors::sequencer::{Sequencer, SequencerCommand};
-use crate::merge_policy::{MergePolicy, MergeTask};
+use crate::merge_policy::MergePolicy;
 use crate::metrics::{AVAILABLE_CONCURRENT_UPLOAD_PERMITS, COMPONENT};
 use crate::models::{
-    EmptySplit, PackagedSplit, PackagedSplitBatch, PublishLock, SplitsUpdate, create_split_metadata,
+    EmptySplit, PackagedSplit, PackagedSplitBatch, SplitBatchContext, SplitsUpdate,
+    create_split_metadata,
 };
 use crate::split_store::IndexingSplitStore;
 
@@ -272,7 +272,7 @@ impl Handler<PackagedSplitBatch> for Uploader {
     type Reply = ();
 
     #[instrument(name = "uploader",
-        parent=batch.batch_parent_span.id(),
+        parent=batch.context.batch_parent_span.id(),
         skip_all)]
     async fn handle(
         &mut self,
@@ -318,7 +318,7 @@ impl Handler<PackagedSplitBatch> for Uploader {
                 let mut report_splits: Vec<ReportSplit> = Vec::with_capacity(batch.splits.len());
 
                 for packaged_split in batch.splits.iter() {
-                    if batch.publish_lock.is_dead() {
+                    if batch.context.publish_lock.is_dead() {
                         // TODO: Remove the junk right away?
                         info!("splits' publish lock is dead");
 
@@ -404,14 +404,8 @@ impl Handler<PackagedSplitBatch> for Uploader {
                     packaged_splits_and_metadata.push((packaged_split, metadata));
                 }
 
-                let splits_update = make_publish_operation(
-                    index_uid,
-                    packaged_splits_and_metadata,
-                    batch.checkpoint_delta_opt,
-                    batch.publish_lock,
-                    batch.merge_task_opt,
-                    batch.batch_parent_span,
-                );
+                let splits_update =
+                    make_publish_operation(index_uid, packaged_splits_and_metadata, batch.context);
 
                 let target = match &split_update_sender {
                     SplitsUpdateSender::Sequencer(_) => "sequencer",
@@ -530,10 +524,12 @@ impl Handler<EmptySplit> for Uploader {
             index_uid: empty_split.index_uid,
             new_splits: Vec::new(),
             replaced_split_ids: Vec::new(),
-            checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
-            publish_lock: empty_split.publish_lock,
-            merge_task: None,
-            parent_span: empty_split.batch_parent_span,
+            context: SplitBatchContext {
+                checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
+                publish_lock: empty_split.publish_lock,
+                merge_task_opt: None,
+                batch_parent_span: empty_split.batch_parent_span,
+            },
         };
 
         split_update_sender.send(splits_update, ctx).await?;
@@ -544,10 +540,7 @@ impl Handler<EmptySplit> for Uploader {
 fn make_publish_operation(
     index_uid: IndexUid,
     packaged_splits_and_metadatas: Vec<(PackagedSplit, SplitMetadata)>,
-    checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-    publish_lock: PublishLock,
-    merge_task: Option<MergeTask>,
-    parent_span: Span,
+    context: SplitBatchContext,
 ) -> SplitsUpdate {
     assert!(!packaged_splits_and_metadatas.is_empty());
     let replaced_split_ids = packaged_splits_and_metadatas
@@ -561,10 +554,7 @@ fn make_publish_operation(
             .map(|split_and_meta| split_and_meta.1)
             .collect_vec(),
         replaced_split_ids: Vec::from_iter(replaced_split_ids),
-        checkpoint_delta_opt,
-        publish_lock,
-        merge_task,
-        parent_span,
+        context,
     }
 }
 
@@ -609,7 +599,7 @@ mod tests {
 
     use super::*;
     use crate::merge_policy::{NopMergePolicy, default_merge_policy};
-    use crate::models::{SplitAttrs, SplitsUpdate};
+    use crate::models::{PublishLock, SplitAttrs, SplitsUpdate};
 
     #[test]
     fn test_split_recovery_metadata_preserves_maturity() {
@@ -707,10 +697,10 @@ mod tests {
                     split_files: Vec::new(),
                     split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -731,7 +721,7 @@ mod tests {
         let SplitsUpdate {
             index_uid,
             new_splits,
-            checkpoint_delta_opt,
+            context,
             replaced_split_ids,
             ..
         } = publisher_message;
@@ -739,7 +729,7 @@ mod tests {
         assert_eq!(index_uid.index_id, "test-index");
         assert_eq!(new_splits.len(), 1);
         assert_eq!(new_splits[0].split_id(), "test-split");
-        let checkpoint_delta = checkpoint_delta_opt.unwrap();
+        let checkpoint_delta = context.checkpoint_delta_opt.unwrap();
         assert_eq!(checkpoint_delta.source_id, "test-source");
         assert_eq!(
             checkpoint_delta.source_delta,
@@ -852,10 +842,7 @@ mod tests {
         uploader_mailbox
             .send_message(PackagedSplitBatch::new(
                 vec![packaged_split_1, package_split_2],
-                None,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext::default(),
             ))
             .await?;
         assert_eq!(
@@ -877,7 +864,7 @@ mod tests {
             index_uid,
             new_splits,
             mut replaced_split_ids,
-            checkpoint_delta_opt,
+            context,
             ..
         } = publisher_message;
         assert_eq!(index_uid.index_id, "test-index");
@@ -893,7 +880,7 @@ mod tests {
                 SplitId::from("replaced-split-2"),
             ]
         );
-        assert!(checkpoint_delta_opt.is_none());
+        assert!(context.checkpoint_delta_opt.is_none());
 
         let mut files = ram_storage.list_files().await;
         files.sort();
@@ -969,10 +956,10 @@ mod tests {
                     split_files: Vec::new(),
                     split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -1044,14 +1031,14 @@ mod tests {
         let SplitsUpdate {
             index_uid,
             new_splits,
-            checkpoint_delta_opt,
+            context,
             replaced_split_ids,
             ..
         } = publisher_message;
 
         assert_eq!(index_uid.index_id, "test-index");
         assert_eq!(new_splits.len(), 0);
-        let checkpoint_delta = checkpoint_delta_opt.unwrap();
+        let checkpoint_delta = context.checkpoint_delta_opt.unwrap();
         assert_eq!(checkpoint_delta.source_id, "test-source");
         assert_eq!(
             checkpoint_delta.source_delta,
@@ -1150,10 +1137,10 @@ mod tests {
                     split_files: Vec::new(),
                     split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
