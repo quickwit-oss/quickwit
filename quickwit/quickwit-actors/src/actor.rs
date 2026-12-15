@@ -178,7 +178,7 @@ pub trait Actor: Send + Sized + 'static {
     /// once all external mailboxes have been dropped and the inbox is empty.
     ///
     /// While this future is pending, the actor runtime continues listening for
-    /// incoming commands (such as [`Command::Quit`] or [`Observe`]) and cancels
+    /// incoming commands (such as [`crate::Command::Quit`] or [`crate::Observe`]) and cancels
     /// this hook if a message arrives.
     async fn before_exit_success(
         &mut self,
