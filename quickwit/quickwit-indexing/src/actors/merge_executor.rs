@@ -816,7 +816,7 @@ mod tests {
         let (uploader_mailbox, uploader_inbox) = universe.create_test_mailbox();
         let packager = Packager::new(
             "MergePackager",
-            doc_mapper_b.tag_named_fields()?,
+            doc_mapper_b.tag_field_names(),
             uploader_mailbox,
         );
         let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
@@ -837,6 +837,19 @@ mod tests {
         println!("packager observation: {packager_observation:?}");
         let uploader_msgs = uploader_inbox.drain_for_test();
         println!("messages received by uploader: {}", uploader_msgs.len());
+        assert_eq!(uploader_msgs.len(), 1);
+        let packaged_split_batch = uploader_msgs[0]
+            .downcast_ref::<crate::models::PackagedSplitBatch>()
+            .unwrap();
+        assert_eq!(packaged_split_batch.splits.len(), 1);
+        // `tenant` does not exist in the merged split schema: no tag, not even the `tenant!`
+        // marker, must be registered for it.
+        assert!(
+            packaged_split_batch.splits[0]
+                .tags
+                .iter()
+                .all(|tag| !tag.starts_with("tenant")),
+        );
         let (packager_exit_status, _) = packager_handle.quit().await;
         println!("packager exit status: {packager_exit_status:?}");
         assert!(

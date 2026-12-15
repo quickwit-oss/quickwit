@@ -61,20 +61,24 @@ use crate::models::{
 pub struct Packager {
     actor_name: &'static str,
     uploader_mailbox: Mailbox<Uploader>,
-    /// List of tag fields ([`Vec<NamedField>`]) defined in the index config.
-    tag_fields: Vec<NamedField>,
+    /// Names of the tag fields defined in the index config.
+    ///
+    /// Tag fields are kept by name and resolved against each split's own schema: when merging,
+    /// the doc mapper may be more recent than the one the splits were written with, so its
+    /// `Field` ids cannot be used on the split.
+    tag_field_names: BTreeSet<String>,
 }
 
 impl Packager {
     pub fn new(
         actor_name: &'static str,
-        tag_fields: Vec<NamedField>,
+        tag_field_names: BTreeSet<String>,
         uploader_mailbox: Mailbox<Uploader>,
     ) -> Packager {
         Packager {
             actor_name,
             uploader_mailbox,
-            tag_fields,
+            tag_field_names,
         }
     }
 
@@ -85,7 +89,7 @@ impl Packager {
     ) -> anyhow::Result<PackagedSplit> {
         let index_meta = split.index.load_metas()?;
         assert_eq!(index_meta.segments.len(), 1);
-        let packaged_split = create_packaged_split(&index_meta, split, &self.tag_fields, ctx)?;
+        let packaged_split = create_packaged_split(&index_meta, split, &self.tag_field_names, ctx)?;
         Ok(packaged_split)
     }
 }
@@ -267,7 +271,7 @@ fn try_extract_terms(
 fn create_packaged_split(
     index_meta: &IndexMeta,
     split: IndexedSplit,
-    tag_fields: &[NamedField],
+    tag_field_names: &BTreeSet<String>,
     ctx: &ActorContext<Packager>,
 ) -> anyhow::Result<PackagedSplit> {
     debug!(split_id = %split.split_id(), "create-packaged-split");
@@ -275,7 +279,7 @@ fn create_packaged_split(
 
     // Extracts tag values from inverted indexes only when a field cardinality is less
     // than `MAX_VALUES_PER_TAG_FIELD`.
-    debug!(split_id = %split.split_id(), tag_fields =? tag_fields, "extract-tags-values");
+    debug!(split_id = %split.split_id(), tag_fields =? tag_field_names, "extract-tags-values");
     let index_reader = split
         .index
         .reader_builder()
@@ -284,8 +288,26 @@ fn create_packaged_split(
 
     let fields_metadata = split.index.fields_metadata()?;
 
+    let schema = split.index.schema();
     let mut tags = BTreeSet::default();
-    for named_field in tag_fields {
+    for tag_field_name in tag_field_names {
+        let Some(field) = schema.get_field(tag_field_name).ok() else {
+            // The tag field does not exist in the split schema. This happens when merging
+            // splits written with an older doc mapping, before the field was added (#7080).
+            // We register no tag at all for this field, not even the `field!` marker, so the
+            // split is never pruned on it. This is always correct, but suboptimal:
+            // - if the path resolves to a JSON field or the split has a dynamic field, the values
+            //   could be extracted from there;
+            // - otherwise, no document of the split can hold a value for that field, so we could
+            //   register the `field!` marker alone to mark the split as containing no value.
+            debug!(split_id = %split.split_id(), tag_field = %tag_field_name, "tag field missing from split schema");
+            continue;
+        };
+        let named_field = NamedField {
+            name: tag_field_name.clone(),
+            field,
+            field_type: schema.get_field_entry(field).field_type().clone(),
+        };
         let inverted_indexes = index_reader
             .searcher()
             .segment_readers()
@@ -293,7 +315,7 @@ fn create_packaged_split(
             .map(|segment| segment.inverted_index(named_field.field))
             .collect::<Result<Vec<_>, _>>()?;
 
-        match try_extract_terms(named_field, &inverted_indexes, MAX_VALUES_PER_TAG_FIELD) {
+        match try_extract_terms(&named_field, &inverted_indexes, MAX_VALUES_PER_TAG_FIELD) {
             Ok(terms) => {
                 append_to_tag_set(&named_field.name, &terms, &mut tags);
             }
@@ -538,18 +560,10 @@ mod tests {
         Ok(indexed_split)
     }
 
-    fn get_tag_fields(schema: Schema, field_names: &[&str]) -> Vec<NamedField> {
+    fn get_tag_field_names(field_names: &[&str]) -> BTreeSet<String> {
         field_names
             .iter()
-            .map(|field_name| {
-                let field = schema.get_field(field_name).unwrap();
-                let field_type = schema.get_field_entry(field).field_type().clone();
-                NamedField {
-                    name: field_name.to_string(),
-                    field,
-                    field_type,
-                }
-            })
+            .map(|field_name| field_name.to_string())
             .collect()
     }
 
@@ -562,13 +576,10 @@ mod tests {
             DateTime::from_timestamp_secs(1628203589),
             DateTime::from_timestamp_secs(1628203640),
         ])?;
-        let tag_fields = get_tag_fields(
-            indexed_split.index.schema(),
-            &[
-                "tag_str", "tag_many", "tag_u64", "tag_i64", "tag_f64", "tag_bool",
-            ],
-        );
-        let packager = Packager::new("TestPackager", tag_fields, mailbox);
+        let tag_field_names = get_tag_field_names(&[
+            "tag_str", "tag_many", "tag_u64", "tag_i64", "tag_f64", "tag_bool",
+        ]);
+        let packager = Packager::new("TestPackager", tag_field_names, mailbox);
         let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
         packager_mailbox
             .send_message(IndexedSplitBatch {

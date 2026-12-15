@@ -641,7 +641,8 @@ pub fn prepare_doc_mapping_update(
         current_timestamp_field.unwrap_or("none"),
         new_timestamp_field.unwrap_or("none"),
     );
-    // TODO: Unsure this constraint is required, should we relax it?
+    // Existing tokenizers must be kept unchanged: splits written with an older doc mapping are
+    // merged (delete queries) and searched with the most recent doc mapper's tokenizer manager.
     let new_tokenizers: HashSet<_> = new_doc_mapping.tokenizers.iter().collect();
     let current_tokenizers: HashSet<_> = current_doc_mapping.tokenizers.iter().collect();
     ensure!(
