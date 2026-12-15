@@ -37,6 +37,10 @@ pub enum StorageErrorKind {
     Timeout,
     /// Io error.
     Io,
+    /// The request went over its limit of read requests. See `CountingStorage`.
+    ///
+    /// Retrying the same request would fail again.
+    RequestLimitExceeded,
 }
 
 /// Generic Storage Resolver Error.
@@ -81,6 +85,7 @@ impl From<StorageError> for io::Error {
     fn from(storage_err: StorageError) -> Self {
         let io_error_kind = match storage_err.kind() {
             StorageErrorKind::NotFound => io::ErrorKind::NotFound,
+            StorageErrorKind::RequestLimitExceeded => io::ErrorKind::QuotaExceeded,
             _ => io::ErrorKind::Other,
         };
         io::Error::new(io_error_kind, storage_err)

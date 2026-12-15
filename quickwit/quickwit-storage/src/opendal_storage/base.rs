@@ -41,6 +41,7 @@ use crate::{
 
 const GCS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(3);
 const GCS_READ_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const GCS_WRITE_IO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 struct OpendalAsyncRead<R: AsyncRead + Send + Unpin> {
     read: R,
@@ -75,7 +76,6 @@ pub struct OpendalStorage {
     // or gets killed. Large reads end up in many non-contiguous buffers and so don't suffer
     // from this issue)
     op_read: Operator,
-    // same as op, but without any timeout, which makes it suitable to upload large bodies
     op_write: Operator,
     multipart_policy: MultiPartPolicy,
 }
@@ -100,6 +100,7 @@ impl OpendalStorage {
         let base = Operator::new(cfg)?;
         let op_write = base
             .clone()
+            .layer(gcs_write_timeout_layer())
             .layer(gcs_retry_layer())
             .layer(GCS_CONCURRENT_LIMIT_LAYER.clone());
         let op_read = base
@@ -131,6 +132,7 @@ impl OpendalStorage {
         let base = Operator::new(cfg)?.with_context(ctx);
         let op_write = base
             .clone()
+            .layer(gcs_write_timeout_layer())
             .layer(gcs_retry_layer())
             .layer(GCS_CONCURRENT_LIMIT_LAYER.clone());
         let op = base
@@ -169,6 +171,12 @@ fn gcs_timeout_layer() -> TimeoutLayer {
     TimeoutLayer::new()
         .with_timeout(GCS_CONTROL_OP_TIMEOUT)
         .with_io_timeout(GCS_READ_IO_TIMEOUT)
+}
+
+fn gcs_write_timeout_layer() -> TimeoutLayer {
+    TimeoutLayer::new()
+        .with_timeout(GCS_WRITE_IO_TIMEOUT)
+        .with_io_timeout(GCS_WRITE_IO_TIMEOUT)
 }
 
 /// We spotted a ever growing usage of RAM in the opendal GCS implementation.
@@ -573,5 +581,51 @@ mod tests {
             .unwrap();
         assert_eq!(writer.data, chunk);
         assert_eq!(writer.writes, vec![2 * WRITE_THRESHOLD]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_gcs_put_times_out_and_retries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HangingHttpTransport {
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl opendal::HttpTransport for HangingHttpTransport {
+            async fn fetch(
+                &self,
+                _req: http::Request<opendal::Buffer>,
+            ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let cfg = opendal::services::Gcs::default()
+            .bucket("quickwit-test-bucket")
+            .endpoint("http://127.0.0.1:1")
+            .skip_signature()
+            .disable_config_load()
+            .disable_vm_metadata();
+        let storage = OpendalStorage::new_google_cloud_storage_with_http_transport_for_test(
+            Uri::for_test("gs://quickwit-test-bucket"),
+            cfg,
+            opendal::HttpTransporter::new(HangingHttpTransport {
+                attempts: Arc::clone(&attempts),
+            }),
+        )
+        .unwrap();
+
+        let err = storage
+            .put(Path::new("test.split"), Box::new(b"payload".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 5);
+        assert!(
+            err.to_string().contains("timeout"),
+            "expected timeout error, got: {err}"
+        );
     }
 }

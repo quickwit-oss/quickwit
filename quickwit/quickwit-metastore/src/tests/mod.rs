@@ -119,7 +119,7 @@ fn to_btree_set(tags: &[&str]) -> BTreeSet<String> {
     tags.iter().map(|tag| tag.to_string()).collect()
 }
 
-pub(crate) async fn cleanup_index(metastore: &mut dyn MetastoreServiceExt, index_uid: IndexUid) {
+async fn cleanup_index(metastore: &mut dyn MetastoreServiceExt, index_uid: IndexUid) {
     // List all splits.
     let all_splits = metastore
         .list_splits(ListSplitsRequest::try_from_index_uid(index_uid.clone()).unwrap())
@@ -362,13 +362,6 @@ macro_rules! metastore_test_suite {
             async fn test_metastore_list_all_splits() {
                 let _ = tracing_subscriber::fmt::try_init();
                 $crate::tests::list_splits::test_metastore_list_all_splits::<$metastore_type>().await;
-            }
-
-            #[tokio::test]
-            #[serial_test::file_serial]
-            async fn test_metastore_list_splits_excluded_doc_mapping_uids() {
-                let _ = tracing_subscriber::fmt::try_init();
-                $crate::tests::list_splits::test_metastore_list_splits_excluded_doc_mapping_uids::<$metastore_type>().await;
             }
 
             #[tokio::test]

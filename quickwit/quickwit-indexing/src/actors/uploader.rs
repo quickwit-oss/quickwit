@@ -26,7 +26,6 @@ use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, Qu
 use quickwit_common::pubsub::EventBroker;
 use quickwit_common::spawn_named_task;
 use quickwit_config::RetentionPolicy;
-use quickwit_metastore::checkpoint::IndexCheckpointDelta;
 use quickwit_metastore::{SplitMaturity, SplitMetadata, StageSplitsRequestExt};
 use quickwit_metrics::{gauge, label_values};
 use quickwit_proto::metastore::{
@@ -42,10 +41,11 @@ use tracing::{Instrument, Span, debug, error, info, instrument, warn};
 
 use crate::actors::Publisher;
 use crate::actors::sequencer::{Sequencer, SequencerCommand};
-use crate::merge_policy::{MergePolicy, MergeTask};
+use crate::merge_policy::MergePolicy;
 use crate::metrics::{AVAILABLE_CONCURRENT_UPLOAD_PERMITS, COMPONENT};
 use crate::models::{
-    EmptySplit, PackagedSplit, PackagedSplitBatch, PublishLock, SplitsUpdate, create_split_metadata,
+    EmptySplit, PackagedSplit, PackagedSplitBatch, SplitBatchContext, SplitsUpdate,
+    create_split_metadata,
 };
 use crate::split_store::IndexingSplitStore;
 
@@ -392,7 +392,7 @@ impl Handler<PackagedSplitBatch> for Uploader {
     type Reply = ();
 
     #[instrument(name = "uploader",
-        parent=batch.batch_parent_span.id(),
+        parent=batch.context.batch_parent_span.id(),
         skip_all)]
     async fn handle(
         &mut self,
@@ -440,7 +440,7 @@ impl Handler<PackagedSplitBatch> for Uploader {
                 let mut report_splits: Vec<ReportSplit> = Vec::with_capacity(batch.splits.len());
 
                 for packaged_split in batch.splits.iter() {
-                    if batch.publish_lock.is_dead() {
+                    if batch.context.publish_lock.is_dead() {
                         // TODO: Remove the junk right away?
                         info!("splits' publish lock is dead");
 
@@ -485,23 +485,24 @@ impl Handler<PackagedSplitBatch> for Uploader {
                         return;
                     }
                 };
-                // Run `stage_splits` in a detached task so neither uploader timeouts nor actor
-                // cancellation drop an in-process file-backed metastore mutation mid-write
-                // before it updates or invalidates its index cache under the lock.
-                let mut stage_splits_handle = spawn_named_task(
-                    async move { metastore.stage_splits(stage_splits_request).await },
-                    "uploader-stage-splits",
-                );
-                match tokio::time::timeout(upload_timeout, &mut stage_splits_handle).await {
-                    Ok(Ok(Ok(_))) => {}
-                    Ok(Ok(Err(error))) => {
-                        error!(?error, "failed to stage splits");
+                // Cancel staging immediately if the kill switch fires or `upload_timeout` elapses
+                // before acquiring the metastore lock; `FileBackedMetastore::mutate` protects an
+                // already-started storage write and cache update in its own detached task.
+                let stage_res = tokio::select! {
+                    biased;
+                    _ = kill_switch.wait_until_dead() => {
+                        warn!(split_ids=?split_ids, "kill switch was activated, cancelling upload");
                         return;
                     }
-                    Ok(Err(join_error)) => {
-                        upload_kill_switch.kill_with_fault(anyhow::anyhow!(
-                            "stage_splits task failed for splits `{split_ids:?}`: {join_error}"
-                        ));
+                    res = tokio::time::timeout(
+                        upload_timeout,
+                        metastore.stage_splits(stage_splits_request),
+                    ) => res,
+                };
+                match stage_res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        error!(?error, "failed to stage splits");
                         return;
                     }
                     Err(_elapsed) => {
@@ -573,10 +574,7 @@ impl Handler<PackagedSplitBatch> for Uploader {
                     let splits_update = make_publish_operation(
                         index_uid,
                         packaged_splits_and_metadata,
-                        batch.checkpoint_delta_opt,
-                        batch.publish_lock,
-                        batch.merge_task_opt,
-                        batch.batch_parent_span,
+                        batch.context,
                     );
 
                     let target = match &split_update_sender {
@@ -705,10 +703,12 @@ impl Handler<EmptySplit> for Uploader {
             index_uid: empty_split.index_uid,
             new_splits: Vec::new(),
             replaced_split_ids: Vec::new(),
-            checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
-            publish_lock: empty_split.publish_lock,
-            merge_task: None,
-            parent_span: empty_split.batch_parent_span,
+            context: SplitBatchContext {
+                checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
+                publish_lock: empty_split.publish_lock,
+                merge_task_opt: None,
+                batch_parent_span: empty_split.batch_parent_span,
+            },
         };
 
         split_update_sender.send(splits_update, ctx).await?;
@@ -719,10 +719,7 @@ impl Handler<EmptySplit> for Uploader {
 fn make_publish_operation(
     index_uid: IndexUid,
     packaged_splits_and_metadatas: Vec<(PackagedSplit, SplitMetadata)>,
-    checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-    publish_lock: PublishLock,
-    merge_task: Option<MergeTask>,
-    parent_span: Span,
+    context: SplitBatchContext,
 ) -> SplitsUpdate {
     assert!(!packaged_splits_and_metadatas.is_empty());
     let replaced_split_ids = packaged_splits_and_metadatas
@@ -736,10 +733,7 @@ fn make_publish_operation(
             .map(|split_and_meta| split_and_meta.1)
             .collect_vec(),
         replaced_split_ids: Vec::from_iter(replaced_split_ids),
-        checkpoint_delta_opt,
-        publish_lock,
-        merge_task,
-        parent_span,
+        context,
     }
 }
 
@@ -783,7 +777,7 @@ mod tests {
 
     use super::*;
     use crate::merge_policy::{NopMergePolicy, default_merge_policy};
-    use crate::models::{SplitAttrs, SplitsUpdate};
+    use crate::models::{PublishLock, SplitAttrs, SplitsUpdate};
 
     #[test]
     fn test_split_recovery_metadata_preserves_maturity() {
@@ -881,10 +875,10 @@ mod tests {
                     split_files: Vec::new(),
                     split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -905,7 +899,7 @@ mod tests {
         let SplitsUpdate {
             index_uid,
             new_splits,
-            checkpoint_delta_opt,
+            context,
             replaced_split_ids,
             ..
         } = publisher_message;
@@ -913,7 +907,7 @@ mod tests {
         assert_eq!(index_uid.index_id, "test-index");
         assert_eq!(new_splits.len(), 1);
         assert_eq!(new_splits[0].split_id(), "test-split");
-        let checkpoint_delta = checkpoint_delta_opt.unwrap();
+        let checkpoint_delta = context.checkpoint_delta_opt.unwrap();
         assert_eq!(checkpoint_delta.source_id, "test-source");
         assert_eq!(
             checkpoint_delta.source_delta,
@@ -1026,10 +1020,7 @@ mod tests {
         uploader_mailbox
             .send_message(PackagedSplitBatch::new(
                 vec![packaged_split_1, package_split_2],
-                None,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext::default(),
             ))
             .await?;
         assert_eq!(
@@ -1051,7 +1042,7 @@ mod tests {
             index_uid,
             new_splits,
             mut replaced_split_ids,
-            checkpoint_delta_opt,
+            context,
             ..
         } = publisher_message;
         assert_eq!(index_uid.index_id, "test-index");
@@ -1067,7 +1058,7 @@ mod tests {
                 SplitId::from("replaced-split-2"),
             ]
         );
-        assert!(checkpoint_delta_opt.is_none());
+        assert!(context.checkpoint_delta_opt.is_none());
 
         let mut files = ram_storage.list_files().await;
         files.sort();
@@ -1143,10 +1134,10 @@ mod tests {
                     split_files: Vec::new(),
                     split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -1218,14 +1209,14 @@ mod tests {
         let SplitsUpdate {
             index_uid,
             new_splits,
-            checkpoint_delta_opt,
+            context,
             replaced_split_ids,
             ..
         } = publisher_message;
 
         assert_eq!(index_uid.index_id, "test-index");
         assert_eq!(new_splits.len(), 0);
-        let checkpoint_delta = checkpoint_delta_opt.unwrap();
+        let checkpoint_delta = context.checkpoint_delta_opt.unwrap();
         assert_eq!(checkpoint_delta.source_id, "test-source");
         assert_eq!(
             checkpoint_delta.source_delta,
@@ -1324,10 +1315,10 @@ mod tests {
                     split_files: Vec::new(),
                     split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -1490,7 +1481,7 @@ mod tests {
                 split_stats: Default::default(),
             })
             .collect();
-        PackagedSplitBatch::new(splits, None, PublishLock::default(), None, Span::none())
+        PackagedSplitBatch::new(splits, SplitBatchContext::default())
     }
 
     #[tokio::test]
@@ -1772,44 +1763,149 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug)]
+    struct BlockingPutStorage {
+        inner: Arc<RamStorage>,
+        arm_block: std::sync::atomic::AtomicBool,
+        put_started: Arc<tokio::sync::Notify>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl quickwit_storage::Storage for BlockingPutStorage {
+        async fn check_connectivity(&self) -> anyhow::Result<()> {
+            self.inner.check_connectivity().await
+        }
+
+        async fn put(
+            &self,
+            path: &std::path::Path,
+            payload: Box<dyn quickwit_storage::PutPayload>,
+        ) -> quickwit_storage::StorageResult<()> {
+            if self.arm_block.load(std::sync::atomic::Ordering::Acquire) {
+                self.put_started.notify_one();
+                let mut rx = self.release_rx.clone();
+                let _ = rx.wait_for(|&released| released).await;
+            }
+            self.inner.put(path, payload).await
+        }
+
+        async fn copy_to(
+            &self,
+            path: &std::path::Path,
+            output: &mut dyn quickwit_storage::SendableAsync,
+        ) -> quickwit_storage::StorageResult<()> {
+            self.inner.copy_to(path, output).await
+        }
+
+        async fn get_slice(
+            &self,
+            path: &std::path::Path,
+            range: std::ops::Range<usize>,
+        ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
+            self.inner.get_slice(path, range).await
+        }
+
+        async fn get_slice_into(
+            &self,
+            path: &std::path::Path,
+            range: std::ops::Range<usize>,
+            buffer: &mut [u8],
+        ) -> quickwit_storage::StorageResult<()> {
+            self.inner.get_slice_into(path, range, buffer).await
+        }
+
+        async fn get_slice_stream(
+            &self,
+            path: &std::path::Path,
+            range: std::ops::Range<usize>,
+        ) -> quickwit_storage::StorageResult<Box<dyn tokio::io::AsyncRead + Send + Unpin>> {
+            self.inner.get_slice_stream(path, range).await
+        }
+
+        async fn get_all(
+            &self,
+            path: &std::path::Path,
+        ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
+            self.inner.get_all(path).await
+        }
+
+        async fn delete(&self, path: &std::path::Path) -> quickwit_storage::StorageResult<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn bulk_delete<'a>(
+            &self,
+            paths: &[&'a std::path::Path],
+        ) -> Result<(), quickwit_storage::BulkDeleteError> {
+            self.inner.bulk_delete(paths).await
+        }
+
+        async fn exists(&self, path: &std::path::Path) -> quickwit_storage::StorageResult<bool> {
+            self.inner.exists(path).await
+        }
+
+        async fn file_num_bytes(
+            &self,
+            path: &std::path::Path,
+        ) -> quickwit_storage::StorageResult<u64> {
+            self.inner.file_num_bytes(path).await
+        }
+
+        fn list(&self, prefix: &std::path::Path) -> quickwit_storage::ListObjectsStream {
+            self.inner.list(prefix)
+        }
+
+        fn uri(&self) -> &quickwit_common::uri::Uri {
+            self.inner.uri()
+        }
+    }
+
     #[tokio::test]
     async fn test_kill_switch_does_not_cancel_in_flight_stage_splits() -> anyhow::Result<()> {
-        use std::sync::atomic::AtomicBool;
+        use quickwit_metastore::{
+            CreateIndexRequestExt, FileBackedMetastore, ListSplitsRequestExt,
+            MetastoreServiceStreamSplitsExt, SplitState,
+        };
+        use quickwit_proto::metastore::{CreateIndexRequest, ListSplitsRequest};
+
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let blocking_storage = Arc::new(BlockingPutStorage {
+            inner: Arc::new(RamStorage::default()),
+            arm_block: std::sync::atomic::AtomicBool::new(false),
+            put_started: Arc::clone(&put_started),
+            release_rx,
+        });
+        let metastore = FileBackedMetastore::try_new(blocking_storage.clone(), None).await?;
+        let index_config =
+            quickwit_config::IndexConfig::for_test("test-index", "ram:///stage-guard-metastore");
+        let index_uid = metastore
+            .create_index(CreateIndexRequest::try_from_index_config(&index_config)?)
+            .await?
+            .index_uid()
+            .clone();
+        blocking_storage
+            .arm_block
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let mut batch = make_test_split_batch(&["staged-split"]);
+        batch.splits[0].split_attrs.index_uid = index_uid.clone();
 
         let universe = Universe::new();
         let (publisher_mailbox, _publisher_inbox) = universe.create_test_mailbox::<Publisher>();
-        let stage_completed = Arc::new(AtomicBool::new(false));
-        let stage_done = Arc::new(tokio::sync::Notify::new());
-        let put_started = Arc::new(tokio::sync::Notify::new());
-        let put_cancelled = Arc::new(tokio::sync::Notify::new());
+        let put_split_started = Arc::new(tokio::sync::Notify::new());
+        let put_split_cancelled = Arc::new(tokio::sync::Notify::new());
         let hanging_storage = Arc::new(HangingPutStorage {
             uri: quickwit_common::uri::Uri::for_test("ram:///stage-guard"),
-            put_started: Arc::clone(&put_started),
-            put_cancelled,
+            put_started: Arc::clone(&put_split_started),
+            put_cancelled: put_split_cancelled,
             put_delay: None,
         });
 
-        let stage_completed_clone = Arc::clone(&stage_completed);
-        let stage_done_clone = Arc::clone(&stage_done);
-        let mut mock_metastore = MockMetastoreService::new();
-        mock_metastore
-            .expect_stage_splits()
-            .times(1)
-            .returning(move |_| {
-                stage_completed_clone.store(true, Ordering::SeqCst);
-                stage_done_clone.notify_one();
-                Ok(EmptyResponse {})
-            });
-
-        let metastore_client = MetastoreServiceClient::tower()
-            .stack_stage_splits_layer(quickwit_common::tower::DelayLayer::new(
-                Duration::from_millis(80),
-            ))
-            .build_from_mock(mock_metastore);
-
         let uploader = Uploader::new(
             UploaderType::IndexUploader,
-            metastore_client,
+            MetastoreServiceClient::new(metastore.clone()),
             Arc::new(NopMergePolicy),
             None,
             IndexingSplitStore::create_without_local_store_for_test(hanging_storage),
@@ -1818,34 +1914,41 @@ mod tests {
             EventBroker::default(),
         );
         let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
-        uploader_mailbox
-            .send_message(make_test_split_batch(&["staged-split"]))
-            .await?;
+        uploader_mailbox.send_message(batch).await?;
 
-        // Give the spawned task time to enter `stage_splits` (which delays 80ms before completing).
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!stage_completed.load(Ordering::SeqCst));
-
-        // Killing the universe while `stage_splits` is in flight must let it finish.
-        universe.kill();
-        tokio::time::timeout(Duration::from_secs(2), stage_done.notified())
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
             .await
-            .expect("in-flight stage_splits should finish instead of being cancelled mid-write");
-        assert!(stage_completed.load(Ordering::SeqCst));
+            .expect("stage_splits should start writing to metastore storage");
 
-        // Give the task a moment to observe the dead kill switch and verify no split upload starts.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Killing the universe while `put_index` is in flight must let it finish cleanly.
+        universe.kill();
+        let (exit_status, _) = tokio::time::timeout(Duration::from_secs(2), uploader_handle.join())
+            .await
+            .expect("uploader should exit promptly when killed during stage_splits");
+        assert!(matches!(exit_status, ActorExitStatus::Killed));
+
+        let _ = release_tx.send(true);
+        let splits = tokio::time::timeout(
+            Duration::from_secs(2),
+            metastore
+                .list_splits(ListSplitsRequest::try_from_index_uid(index_uid)?)
+                .await?
+                .collect_splits(),
+        )
+        .await
+        .expect("list_splits should complete once in-flight stage_splits releases the lock")?;
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].split_id(), "staged-split");
+        assert_eq!(splits[0].split_state, SplitState::Staged);
+
         let upload_started =
-            tokio::time::timeout(Duration::from_millis(20), put_started.notified())
+            tokio::time::timeout(Duration::from_millis(20), put_split_started.notified())
                 .await
                 .is_ok();
         assert!(
             !upload_started,
             "upload_split should not run when kill_switch fired during stage_splits"
         );
-
-        let (exit_status, _) = uploader_handle.kill().await;
-        assert!(matches!(exit_status, ActorExitStatus::Killed));
         Ok(())
     }
 
@@ -2011,109 +2114,6 @@ mod tests {
             MetastoreServiceStreamSplitsExt, SplitState,
         };
         use quickwit_proto::metastore::{CreateIndexRequest, ListSplitsRequest};
-        use quickwit_storage::{BulkDeleteError, ListObjectsStream, PutPayload, Storage};
-
-        #[derive(Debug)]
-        struct BlockingPutStorage {
-            inner: Arc<RamStorage>,
-            arm_block: std::sync::atomic::AtomicBool,
-            put_started: Arc<tokio::sync::Notify>,
-            release_rx: tokio::sync::watch::Receiver<bool>,
-        }
-
-        #[async_trait::async_trait]
-        impl Storage for BlockingPutStorage {
-            async fn check_connectivity(&self) -> anyhow::Result<()> {
-                self.inner.check_connectivity().await
-            }
-
-            async fn put(
-                &self,
-                path: &std::path::Path,
-                payload: Box<dyn PutPayload>,
-            ) -> quickwit_storage::StorageResult<()> {
-                if self.arm_block.load(std::sync::atomic::Ordering::Acquire) {
-                    self.put_started.notify_one();
-                    let mut rx = self.release_rx.clone();
-                    let _ = rx.wait_for(|&released| released).await;
-                }
-                self.inner.put(path, payload).await
-            }
-
-            async fn copy_to(
-                &self,
-                path: &std::path::Path,
-                output: &mut dyn quickwit_storage::SendableAsync,
-            ) -> quickwit_storage::StorageResult<()> {
-                self.inner.copy_to(path, output).await
-            }
-
-            async fn get_slice(
-                &self,
-                path: &std::path::Path,
-                range: std::ops::Range<usize>,
-            ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
-                self.inner.get_slice(path, range).await
-            }
-
-            async fn get_slice_into(
-                &self,
-                path: &std::path::Path,
-                range: std::ops::Range<usize>,
-                buffer: &mut [u8],
-            ) -> quickwit_storage::StorageResult<()> {
-                self.inner.get_slice_into(path, range, buffer).await
-            }
-
-            async fn get_slice_stream(
-                &self,
-                path: &std::path::Path,
-                range: std::ops::Range<usize>,
-            ) -> quickwit_storage::StorageResult<Box<dyn tokio::io::AsyncRead + Send + Unpin>>
-            {
-                self.inner.get_slice_stream(path, range).await
-            }
-
-            async fn get_all(
-                &self,
-                path: &std::path::Path,
-            ) -> quickwit_storage::StorageResult<quickwit_storage::OwnedBytes> {
-                self.inner.get_all(path).await
-            }
-
-            async fn delete(&self, path: &std::path::Path) -> quickwit_storage::StorageResult<()> {
-                self.inner.delete(path).await
-            }
-
-            async fn bulk_delete<'a>(
-                &self,
-                paths: &[&'a std::path::Path],
-            ) -> Result<(), BulkDeleteError> {
-                self.inner.bulk_delete(paths).await
-            }
-
-            async fn exists(
-                &self,
-                path: &std::path::Path,
-            ) -> quickwit_storage::StorageResult<bool> {
-                self.inner.exists(path).await
-            }
-
-            async fn file_num_bytes(
-                &self,
-                path: &std::path::Path,
-            ) -> quickwit_storage::StorageResult<u64> {
-                self.inner.file_num_bytes(path).await
-            }
-
-            fn list(&self, prefix: &std::path::Path) -> ListObjectsStream {
-                self.inner.list(prefix)
-            }
-
-            fn uri(&self) -> &quickwit_common::uri::Uri {
-                self.inner.uri()
-            }
-        }
 
         let put_started = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
@@ -2166,7 +2166,7 @@ mod tests {
             .expect("uploader should time out and fail promptly");
         assert!(matches!(exit_status, ActorExitStatus::Failure(_)));
 
-        // Unblock the detached `stage_splits` task and confirm it finished under its lock and
+        // Unblock the detached `put_index` task and confirm it finished under its lock and
         // updated the cached index state cleanly.
         let _ = release_tx.send(true);
         let splits = tokio::time::timeout(
@@ -2177,10 +2177,98 @@ mod tests {
                 .collect_splits(),
         )
         .await
-        .expect("list_splits should complete once detached stage_splits releases the lock")?;
+        .expect("list_splits should complete once in-flight stage_splits releases the lock")?;
         assert_eq!(splits.len(), 1);
         assert_eq!(splits[0].split_id(), "detached-stage-split");
         assert_eq!(splits[0].split_state, SplitState::Staged);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_uploader_stage_splits_timeout_cancels_before_acquiring_index_lock()
+    -> anyhow::Result<()> {
+        use quickwit_metastore::{
+            CreateIndexRequestExt, FileBackedMetastore, ListSplitsRequestExt,
+            MetastoreServiceStreamSplitsExt, StageSplitsRequestExt,
+        };
+        use quickwit_proto::metastore::{
+            CreateIndexRequest, ListSplitsRequest, StageSplitsRequest,
+        };
+
+        let put_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let blocking_storage = Arc::new(BlockingPutStorage {
+            inner: Arc::new(RamStorage::default()),
+            arm_block: std::sync::atomic::AtomicBool::new(false),
+            put_started: Arc::clone(&put_started),
+            release_rx,
+        });
+        let metastore = FileBackedMetastore::try_new(blocking_storage.clone(), None).await?;
+        let index_config =
+            quickwit_config::IndexConfig::for_test("test-index", "ram:///locked-stage");
+        let index_uid = metastore
+            .create_index(CreateIndexRequest::try_from_index_config(&index_config)?)
+            .await?
+            .index_uid()
+            .clone();
+        blocking_storage
+            .arm_block
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // Hold the per-index metastore lock with an unrelated in-flight mutation.
+        let holder_metastore = metastore.clone();
+        let holder_request = StageSplitsRequest::try_from_splits_metadata(
+            index_uid.clone(),
+            vec![SplitMetadata {
+                split_id: "holder-split".into(),
+                index_uid: index_uid.clone(),
+                ..Default::default()
+            }],
+        )?;
+        let holder_task =
+            tokio::spawn(async move { holder_metastore.stage_splits(holder_request).await });
+
+        tokio::time::timeout(Duration::from_secs(2), put_started.notified())
+            .await
+            .expect("holder mutation should acquire the per-index lock");
+
+        let mut batch = make_test_split_batch(&["expired-split"]);
+        batch.splits[0].split_attrs.index_uid = index_uid.clone();
+
+        let universe = Universe::new();
+        let (publisher_mailbox, _publisher_inbox) = universe.create_test_mailbox::<Publisher>();
+        let uploader = Uploader::new(
+            UploaderType::MergeUploader,
+            MetastoreServiceClient::new(metastore.clone()),
+            Arc::new(NopMergePolicy),
+            None,
+            IndexingSplitStore::create_without_local_store_for_test(
+                Arc::new(RamStorage::default()),
+            ),
+            SplitsUpdateMailbox::Publisher(publisher_mailbox),
+            1,
+            EventBroker::default(),
+        )
+        .with_upload_timeout(Duration::from_millis(50));
+        let (uploader_mailbox, uploader_handle) = universe.spawn_builder().spawn(uploader);
+        uploader_mailbox.send_message(batch).await?;
+        std::mem::drop(uploader_mailbox);
+
+        let (exit_status, _) = tokio::time::timeout(Duration::from_secs(2), uploader_handle.join())
+            .await
+            .expect("uploader should fail promptly while stage_splits waits for lock");
+        assert!(matches!(exit_status, ActorExitStatus::Failure(_)));
+
+        // Release the lock and verify the expired request never staged `expired-split`.
+        let _ = release_tx.send(true);
+        holder_task.await??;
+        let splits = metastore
+            .list_splits(ListSplitsRequest::try_from_index_uid(index_uid)?)
+            .await?
+            .collect_splits()
+            .await?;
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].split_id(), "holder-split");
         Ok(())
     }
 }

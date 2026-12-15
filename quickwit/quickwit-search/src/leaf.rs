@@ -842,7 +842,11 @@ async fn leaf_search_single_split(
     // Cache layers (`storage_cache`, `split_cache`, hotcache, short-lived cache) live
     // ABOVE this wrapper, so reads served from cache do not contribute to the
     // counters — that is the desired "downloaded from object storage" semantics.
-    let (storage, download_counters) = CountingStorage::instrument_storage(storage);
+    // The wrapper also fails the split search if it emits too many read requests.
+    let (storage, download_counters) = CountingStorage::instrument_storage_with_request_limit(
+        storage,
+        ctx.searcher_context.split_search_max_num_storage_requests,
+    );
     let (index, hot_directory) = open_index_with_caches(
         &ctx.searcher_context,
         storage,

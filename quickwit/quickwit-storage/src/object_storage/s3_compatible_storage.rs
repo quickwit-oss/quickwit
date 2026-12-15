@@ -55,7 +55,7 @@ use quickwit_config::S3StorageConfig;
 use quickwit_metrics::{HistogramTimer, counter, label_values};
 use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{Instrument, info, instrument, warn};
 
 use crate::metrics::{ERROR_CLASS, object_storage_get_slice_in_flight_guards};
@@ -419,6 +419,7 @@ struct MultipartUploadAbortGuard {
     key: String,
     upload_id: Option<String>,
     retry_params: RetryParams,
+    abort_slot: Option<AbortSlotReservation>,
 }
 
 impl MultipartUploadAbortGuard {
@@ -428,6 +429,7 @@ impl MultipartUploadAbortGuard {
         key: String,
         upload_id: String,
         retry_params: RetryParams,
+        abort_slot: AbortSlotReservation,
     ) -> Self {
         Self {
             s3_client,
@@ -435,17 +437,22 @@ impl MultipartUploadAbortGuard {
             key,
             upload_id: Some(upload_id),
             retry_params,
+            abort_slot: Some(abort_slot),
         }
     }
 
     fn disarm(&mut self) {
         self.upload_id = None;
+        self.abort_slot = None;
     }
 }
 
 impl Drop for MultipartUploadAbortGuard {
     fn drop(&mut self) {
         let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        let Some(abort_slot) = self.abort_slot.take() else {
             return;
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -458,10 +465,15 @@ impl Drop for MultipartUploadAbortGuard {
                     upload_id,
                     retry_params: self.retry_params,
                     preempt_attempts: 0,
+                    _abort_slot: abort_slot,
                 },
             );
         }
     }
+}
+
+struct AbortSlotReservation {
+    _permit: OwnedSemaphorePermit,
 }
 
 struct PendingMultipartAbort {
@@ -471,12 +483,50 @@ struct PendingMultipartAbort {
     upload_id: String,
     retry_params: RetryParams,
     preempt_attempts: u8,
+    _abort_slot: AbortSlotReservation,
 }
 
 #[derive(Default)]
 struct MultipartAbortQueueState {
     queue: VecDeque<PendingMultipartAbort>,
     active_workers: usize,
+}
+
+struct WorkerSlotGuard {
+    state: Arc<Mutex<MultipartAbortQueueState>>,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active_workers = state.active_workers.saturating_sub(1);
+    }
+}
+
+struct ActiveJobGuard {
+    state: Arc<Mutex<MultipartAbortQueueState>>,
+    job: Option<PendingMultipartAbort>,
+}
+
+impl ActiveJobGuard {
+    fn take(&mut self) -> Option<PendingMultipartAbort> {
+        self.job.take()
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.queue.push_front(job);
+        }
+    }
 }
 
 enum AbortAttemptOutcome {
@@ -486,16 +536,15 @@ enum AbortAttemptOutcome {
 
 /// Bounded queue and fixed worker pool for background `AbortMultipartUpload` cleanup.
 ///
-/// Pending aborts are capped at `max_queued` (retaining at most `max_queued` SDK clients and
-/// upload IDs). Overflowing cancellations are dropped with a warning rather than queued
-/// unboundedly, relying on the bucket's incomplete-multipart-upload lifecycle rule; aborts
-/// preempted by foreground requests are re-queued up to `MAX_ABORT_PREEMPT_RETRIES` times
-/// while capacity remains.
+/// Multipart uploads reserve an [`AbortSlotReservation`] up front so pending aborts are capped at
+/// `max_queued` via backpressure without ever discarding an upload ID. Aborts interrupted
+/// mid-flight by foreground requests are re-queued up to `MAX_ABORT_PREEMPT_RETRIES` times, while
+/// yielding before an attempt starts does not consume the retry budget.
 #[derive(Clone)]
 struct MultipartAbortDispatcher {
     coordinator: Arc<S3RequestCoordinator>,
     max_workers: usize,
-    max_queued: usize,
+    slot_semaphore: Arc<Semaphore>,
     abort_timeout: Duration,
     state: Arc<Mutex<MultipartAbortQueueState>>,
 }
@@ -510,88 +559,92 @@ impl MultipartAbortDispatcher {
         Self {
             coordinator,
             max_workers: max_workers.max(1),
-            max_queued,
+            slot_semaphore: Arc::new(Semaphore::new(max_queued.max(1))),
             abort_timeout,
             state: Arc::new(Mutex::new(MultipartAbortQueueState::default())),
         }
     }
 
-    fn enqueue(&self, handle: &tokio::runtime::Handle, job: PendingMultipartAbort) -> bool {
-        let should_spawn = {
-            let mut state = self
-                .state
-                .lock()
-                .expect("multipart abort queue mutex poisoned");
-            if state.queue.len() >= self.max_queued {
-                warn!(
-                    bucket = %job.bucket,
-                    key = %job.key,
-                    upload_id = %job.upload_id,
-                    max_queued = self.max_queued,
-                    "Multipart upload abort queue is full; dropping cleanup (rely on bucket lifecycle expiration)."
-                );
-                return false;
-            }
-            state.queue.push_back(job);
-            if state.active_workers < self.max_workers {
-                state.active_workers += 1;
-                true
-            } else {
-                false
-            }
-        };
-        if should_spawn {
+    async fn reserve_slot(&self) -> AbortSlotReservation {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.ensure_workers(&handle);
+        }
+        let permit = Arc::clone(&self.slot_semaphore)
+            .acquire_owned()
+            .await
+            .expect("multipart abort slot semaphore should stay open");
+        AbortSlotReservation { _permit: permit }
+    }
+
+    fn spawn_workers_for_queued(
+        &self,
+        handle: &tokio::runtime::Handle,
+        state: &mut MultipartAbortQueueState,
+    ) {
+        let target_workers = state.queue.len().min(self.max_workers);
+        while state.active_workers < target_workers {
+            state.active_workers += 1;
+            let slot_guard = WorkerSlotGuard {
+                state: Arc::clone(&self.state),
+            };
             let dispatcher = self.clone();
             handle.spawn(async move {
-                dispatcher.run_worker().await;
+                dispatcher.run_worker(slot_guard).await;
             });
         }
-        true
     }
 
-    fn pop_or_finish_worker(&self) -> Option<PendingMultipartAbort> {
+    fn ensure_workers(&self, handle: &tokio::runtime::Handle) {
         let mut state = self
             .state
             .lock()
             .expect("multipart abort queue mutex poisoned");
-        if let Some(job) = state.queue.pop_front() {
-            Some(job)
-        } else {
-            state.active_workers = state.active_workers.saturating_sub(1);
-            None
-        }
+        self.spawn_workers_for_queued(handle, &mut state);
     }
 
-    fn requeue_preempted(&self, mut job: PendingMultipartAbort) {
-        if job.preempt_attempts >= MAX_ABORT_PREEMPT_RETRIES {
-            warn!(
-                key = %job.key,
-                upload_id = %job.upload_id,
-                "Preempted multipart upload abort exhausted retry budget; relying on bucket lifecycle expiration."
-            );
-            return;
-        }
-        job.preempt_attempts += 1;
+    fn enqueue(&self, handle: &tokio::runtime::Handle, job: PendingMultipartAbort) {
         let mut state = self
             .state
             .lock()
             .expect("multipart abort queue mutex poisoned");
-        if state.queue.len() >= self.max_queued {
-            warn!(
-                bucket = %job.bucket,
-                key = %job.key,
-                upload_id = %job.upload_id,
-                max_queued = self.max_queued,
-                "Multipart upload abort queue is full while re-queuing preempted cleanup; relying on bucket lifecycle expiration."
-            );
-            return;
+        state.queue.push_back(job);
+        self.spawn_workers_for_queued(handle, &mut state);
+    }
+
+    fn pop_next(&self) -> Option<PendingMultipartAbort> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("multipart abort queue mutex poisoned");
+        state.queue.pop_front()
+    }
+
+    fn requeue_preempted(&self, mut job: PendingMultipartAbort, charge_attempt: bool) {
+        if charge_attempt {
+            if job.preempt_attempts >= MAX_ABORT_PREEMPT_RETRIES {
+                warn!(
+                    key = %job.key,
+                    upload_id = %job.upload_id,
+                    "Preempted multipart upload abort exhausted retry budget; relying on bucket lifecycle expiration."
+                );
+                return;
+            }
+            job.preempt_attempts += 1;
         }
+        let mut state = self
+            .state
+            .lock()
+            .expect("multipart abort queue mutex poisoned");
         state.queue.push_back(job);
     }
 
-    async fn run_worker(&self) {
+    async fn run_worker(&self, _slot_guard: WorkerSlotGuard) {
         let mut fg_rx = self.coordinator.subscribe_foreground_waiters();
-        while let Some(job) = self.pop_or_finish_worker() {
+        while let Some(job) = self.pop_next() {
+            let mut active_job = ActiveJobGuard {
+                state: Arc::clone(&self.state),
+                job: Some(job),
+            };
             if self.coordinator.has_foreground_waiters()
                 && fg_rx.wait_for(|&waiters| waiters == 0).await.is_err()
             {
@@ -602,31 +655,42 @@ impl MultipartAbortDispatcher {
             };
             if self.coordinator.has_foreground_waiters() {
                 drop(request_permit);
-                self.requeue_preempted(job);
+                if let Some(job) = active_job.take() {
+                    self.requeue_preempted(job, false);
+                }
                 continue;
             }
-            let abort_retry_params = RetryParams {
-                max_attempts: 2,
-                ..job.retry_params
-            };
-            let outcome = tokio::select! {
-                biased;
-                Ok(_) = fg_rx.wait_for(|&waiters| waiters > 0) => AbortAttemptOutcome::Preempted,
-                abort_res = tokio::time::timeout(
-                    self.abort_timeout,
-                    abort_multipart_upload_request(
-                        &job.s3_client,
-                        &job.bucket,
-                        &job.key,
-                        &job.upload_id,
-                        &abort_retry_params,
-                    ),
-                ) => AbortAttemptOutcome::Finished(abort_res),
+            let outcome = {
+                let job_ref = active_job
+                    .job
+                    .as_ref()
+                    .expect("active job guard should hold job");
+                let abort_retry_params = RetryParams {
+                    max_attempts: 2,
+                    ..job_ref.retry_params
+                };
+                tokio::select! {
+                    biased;
+                    Ok(_) = fg_rx.wait_for(|&waiters| waiters > 0) => AbortAttemptOutcome::Preempted,
+                    abort_res = tokio::time::timeout(
+                        self.abort_timeout,
+                        abort_multipart_upload_request(
+                            &job_ref.s3_client,
+                            &job_ref.bucket,
+                            &job_ref.key,
+                            &job_ref.upload_id,
+                            &abort_retry_params,
+                        ),
+                    ) => AbortAttemptOutcome::Finished(abort_res),
+                }
             };
             drop(request_permit);
+            let job = active_job
+                .take()
+                .expect("active job guard should hold job after select");
             match outcome {
                 AbortAttemptOutcome::Preempted => {
-                    self.requeue_preempted(job);
+                    self.requeue_preempted(job, true);
                 }
                 AbortAttemptOutcome::Finished(Ok(Ok(()))) => {}
                 AbortAttemptOutcome::Finished(Ok(Err(abort_error))) => {
@@ -932,6 +996,7 @@ impl S3CompatibleObjectStorage {
         payload: Box<dyn crate::PutPayload>,
         part_len: u64,
         total_len: u64,
+        abort_slot: AbortSlotReservation,
     ) -> StorageResult<()> {
         let upload_id = self.create_multipart_upload(key).await?;
         let mut abort_guard = MultipartUploadAbortGuard::new(
@@ -940,6 +1005,7 @@ impl S3CompatibleObjectStorage {
             key.to_string(),
             upload_id.0.clone(),
             self.retry_params,
+            abort_slot,
         );
         let parts = self
             .create_multipart_requests(payload.as_ref(), total_len, part_len)
@@ -1261,15 +1327,22 @@ impl Storage for S3CompatibleObjectStorage {
         payload: Box<dyn crate::PutPayload>,
     ) -> crate::StorageResult<()> {
         crate::metrics::OBJECT_STORAGE_PUT_TOTAL.inc();
-        let _permit = REQUEST_COORDINATOR.acquire_foreground().await;
         let key = self.key(path);
         let total_len = payload.len();
         let part_num_bytes = self.multipart_policy.part_num_bytes(total_len);
-        let put_result = if self.disable_multipart_upload || part_num_bytes >= total_len {
-            self.put_single_part(&key, payload, total_len).await
+        let is_multipart = !(self.disable_multipart_upload || part_num_bytes >= total_len);
+        let abort_slot = if is_multipart {
+            Some(MULTIPART_ABORT_DISPATCHER.reserve_slot().await)
         } else {
-            self.put_multipart(&key, payload, part_num_bytes, total_len)
-                .await
+            None
+        };
+        let _permit = REQUEST_COORDINATOR.acquire_foreground().await;
+        let put_result = match abort_slot {
+            None => self.put_single_part(&key, payload, total_len).await,
+            Some(abort_slot) => {
+                self.put_multipart(&key, payload, part_num_bytes, total_len, abort_slot)
+                    .await
+            }
         };
         if put_result.is_err() {
             crate::metrics::OBJECT_STORAGE_PUT_ERRORS_TOTAL.inc();
@@ -2426,7 +2499,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(dispatcher.enqueue(
+        let slot = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
             &tokio::runtime::Handle::current(),
             PendingMultipartAbort {
                 s3_client: storage.s3_client.clone(),
@@ -2435,8 +2509,9 @@ mod tests {
                 upload_id: "upload-1".to_string(),
                 retry_params: storage.retry_params,
                 preempt_attempts: 0,
+                _abort_slot: slot,
             },
-        ));
+        );
 
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert_eq!(
@@ -2476,7 +2551,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(dispatcher.enqueue(
+        let slot = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
             &tokio::runtime::Handle::current(),
             PendingMultipartAbort {
                 s3_client: storage.s3_client.clone(),
@@ -2485,8 +2561,9 @@ mod tests {
                 upload_id: "upload-2".to_string(),
                 retry_params: storage.retry_params,
                 preempt_attempts: 0,
+                _abort_slot: slot,
             },
-        ));
+        );
 
         // Wait longer than `abort_timeout` before the request permit frees up.
         tokio::time::advance(std::time::Duration::from_millis(120)).await;
@@ -2555,7 +2632,8 @@ mod tests {
             std::time::Duration::from_secs(30),
         );
 
-        assert!(dispatcher.enqueue(
+        let slot = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
             &tokio::runtime::Handle::current(),
             PendingMultipartAbort {
                 s3_client,
@@ -2564,8 +2642,9 @@ mod tests {
                 upload_id: "upload-stalled".to_string(),
                 retry_params: RetryParams::no_retries(),
                 preempt_attempts: 0,
+                _abort_slot: slot,
             },
-        ));
+        );
         tokio::time::timeout(std::time::Duration::from_secs(2), abort_started.notified())
             .await
             .expect("stalled abort should acquire sole permit and start request");
@@ -2617,6 +2696,13 @@ mod tests {
                     .body(SdkBody::empty())
                     .unwrap(),
             ),
+            ReplayEvent::new(
+                http::Request::builder().body(SdkBody::empty()).unwrap(),
+                http::Response::builder()
+                    .status(204)
+                    .body(SdkBody::empty())
+                    .unwrap(),
+            ),
         ]);
         let storage =
             make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
@@ -2632,38 +2718,178 @@ mod tests {
             .await
             .unwrap();
 
-        let make_job = |idx: usize| PendingMultipartAbort {
+        let make_job = |idx: usize, slot: AbortSlotReservation| PendingMultipartAbort {
             s3_client: storage.s3_client.clone(),
             bucket: storage.bucket.clone(),
             key: format!("key-{idx}"),
             upload_id: format!("upload-{idx}"),
             retry_params: RetryParams::no_retries(),
             preempt_attempts: 0,
+            _abort_slot: slot,
         };
 
-        assert!(dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(1)));
+        let slot1 = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(1, slot1));
         // Yield once so worker pops job 1 and blocks on `request_semaphore`.
         tokio::task::yield_now().await;
-        assert!(dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(2)));
-        assert!(dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(3)));
-        assert!(
-            !dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(4)),
-            "queue overflow beyond max_queued must be rejected rather than retained unboundedly"
-        );
+        let slot2 = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(2, slot2));
 
+        // Both slots are now occupied (job 1 in flight + job 2 queued), so reserving a 3rd slot
+        // applies backpressure until a running abort finishes instead of dropping job 3.
+        let mut reserve_third = Box::pin(dispatcher.reserve_slot());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut reserve_third)
+                .await
+                .is_err(),
+            "reserve_slot must backpressure once max_queued slots are occupied"
+        );
         {
             let state = dispatcher.state.lock().unwrap();
-            assert_eq!(state.queue.len(), 2);
+            assert_eq!(state.queue.len(), 1);
             assert_eq!(state.active_workers, 1);
         }
 
         drop(held_request_permit);
+        let slot3 = tokio::time::timeout(std::time::Duration::from_secs(2), reserve_third)
+            .await
+            .expect("reserve_slot should unblock once a pending abort finishes");
+        dispatcher.enqueue(&tokio::runtime::Handle::current(), make_job(3, slot3));
+
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while client.actual_requests().count() < 2 {
+            while client.actual_requests().count() < 3 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("queued aborts should drain once permit is free");
+        .expect("all queued and backpressured aborts should complete without dropping any upload");
+    }
+
+    #[tokio::test]
+    async fn test_abort_multipart_yield_before_dispatch_preserves_retry_budget() {
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(204)
+                .body(SdkBody::empty())
+                .unwrap(),
+        )]);
+        let storage =
+            make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let dispatcher = MultipartAbortDispatcher::new(
+            Arc::clone(&coordinator),
+            1,
+            4,
+            std::time::Duration::from_secs(5),
+        );
+        let slot = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
+            &tokio::runtime::Handle::current(),
+            PendingMultipartAbort {
+                s3_client: storage.s3_client.clone(),
+                bucket: storage.bucket.clone(),
+                key: "yield-key".to_string(),
+                upload_id: "upload-yield".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: MAX_ABORT_PREEMPT_RETRIES,
+                _abort_slot: slot,
+            },
+        );
+        // Simulate a foreground waiter present at yield-before-dispatch time even with no remaining
+        // mid-flight preemption retries.
+        coordinator.foreground_waiters_tx.send_modify(|c| *c = 1);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(client.actual_requests().count(), 0);
+
+        coordinator.foreground_waiters_tx.send_modify(|c| *c = 0);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.actual_requests().count() < 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("yielding before dispatch must not exhaust the abort retry budget");
+    }
+
+    #[test]
+    fn test_abort_multipart_reclaims_worker_slot_on_runtime_shutdown() {
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(204)
+                .body(SdkBody::empty())
+                .unwrap(),
+        )]);
+        let storage =
+            make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let dispatcher = Arc::new(MultipartAbortDispatcher::new(
+            Arc::clone(&coordinator),
+            1,
+            4,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let temp_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let held_request_permit = temp_runtime
+            .block_on(Arc::clone(&coordinator.request_semaphore).acquire_owned())
+            .unwrap();
+        let slot = temp_runtime.block_on(dispatcher.reserve_slot());
+        dispatcher.enqueue(
+            temp_runtime.handle(),
+            PendingMultipartAbort {
+                s3_client: storage.s3_client.clone(),
+                bucket: storage.bucket.clone(),
+                key: "shutdown-key".to_string(),
+                upload_id: "upload-shutdown".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: 0,
+                _abort_slot: slot,
+            },
+        );
+        // Let the temporary runtime poll the worker until it pops the job and blocks on permit.
+        temp_runtime.block_on(async {
+            tokio::task::yield_now().await;
+        });
+        drop(temp_runtime);
+
+        {
+            let state = dispatcher.state.lock().unwrap();
+            assert_eq!(
+                state.active_workers, 0,
+                "worker slot must be reclaimed when its runtime shuts down"
+            );
+            assert_eq!(
+                state.queue.len(),
+                1,
+                "unfinished abort job must be re-queued when its runtime shuts down"
+            );
+        }
+
+        drop(held_request_permit);
+        let recovery_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        recovery_runtime.block_on(async {
+            dispatcher.ensure_workers(&tokio::runtime::Handle::current());
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while client.actual_requests().count() < 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "live runtime must resume and drain re-queued abort after prior runtime shutdown",
+            );
+        });
     }
 }
+
+#[cfg(test)]
+mod retry_tests;
