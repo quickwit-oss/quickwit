@@ -345,7 +345,7 @@ mod tests {
         );
         let doc_batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         assert_eq!(doc_batches.len(), 2);
-        assert!(&doc_batches[1].docs[0].starts_with(b"037736"));
+        assert!(&doc_batches[1].docs[0].doc.starts_with(b"037736"));
         // TODO: Source deadlocks and test hangs occasionally if we don't quit source first.
         ingest_api_source_handle.quit().await;
         universe.assert_quit().await;
@@ -448,7 +448,7 @@ mod tests {
         );
         let doc_batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         assert_eq!(doc_batches.len(), 1);
-        assert!(&doc_batches[0].docs[0].starts_with(b"001201"));
+        assert!(&doc_batches[0].docs[0].doc.starts_with(b"001201"));
         assert_eq!(doc_batches[0].checkpoint_delta.num_partitions(), 1);
         assert_eq!(
             doc_batches[0].checkpoint_delta.partitions().next().unwrap(),
@@ -504,7 +504,7 @@ mod tests {
         );
         let doc_batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         assert_eq!(doc_batches.len(), 1);
-        assert!(&doc_batches[0].docs[0].starts_with(b"000000"));
+        assert!(&doc_batches[0].docs[0].doc.starts_with(b"000000"));
         // TODO: Source deadlocks and test hangs occasionally if we don't quit source first.
         ingest_api_source_handle.quit().await;
         universe.assert_quit().await;
@@ -554,7 +554,7 @@ mod tests {
         );
         let doc_batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         assert_eq!(doc_batches.len(), 2);
-        assert!(doc_batches[1].docs[0].starts_with(b"037736"));
+        assert!(doc_batches[1].docs[0].doc.starts_with(b"037736"));
         assert!(doc_batches[0].force_commit);
         assert!(doc_batches[1].force_commit);
         ingest_api_service
@@ -616,7 +616,7 @@ mod tests {
         );
         let doc_batches: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
         assert_eq!(doc_batches.len(), 2);
-        assert!(doc_batches[1].docs[0].starts_with(b"037736"));
+        assert!(doc_batches[1].docs[0].doc.starts_with(b"037736"));
         assert!(!doc_batches[0].force_commit);
         assert!(!doc_batches[1].force_commit);
         ingest_api_service

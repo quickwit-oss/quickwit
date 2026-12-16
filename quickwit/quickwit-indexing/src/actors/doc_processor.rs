@@ -42,7 +42,9 @@ use super::vrl_processing::*;
 use crate::actors::Indexer;
 use crate::docs_clustering::Fingerprinter;
 use crate::metrics::{PROCESSED_BYTES, PROCESSED_DOCS_TOTAL};
-use crate::models::{NewPublishLock, ProcessedDoc, ProcessedDocBatch, PublishLock, RawDocBatch};
+use crate::models::{
+    NewPublishLock, ProcessedDoc, ProcessedDocBatch, PublishLock, RawDoc, RawDocBatch,
+};
 
 const PLAIN_TEXT: &str = "plain_text";
 pub(super) struct JsonDoc {
@@ -468,17 +470,21 @@ impl DocProcessor {
         Ok(Some(timestamp))
     }
 
-    fn process_raw_doc(&mut self, raw_doc: Bytes, processed_docs: &mut Vec<ProcessedDoc>) {
-        let num_bytes = raw_doc.len();
+    fn process_raw_doc(&mut self, raw_doc: RawDoc, processed_docs: &mut Vec<ProcessedDoc>) {
+        let RawDoc {
+            doc,
+            arrival_timestamp_millis_opt,
+        } = raw_doc;
+        let num_bytes = doc.len();
 
         #[cfg(feature = "vrl")]
         let transform_opt = self.transform_opt.as_mut();
         #[cfg(not(feature = "vrl"))]
         let transform_opt: Option<&mut VrlProgram> = None;
 
-        for json_doc_result in parse_raw_doc(self.input_format, raw_doc, num_bytes, transform_opt) {
-            let processed_doc_result =
-                json_doc_result.and_then(|json_doc| self.process_json_doc(json_doc));
+        for json_doc_result in parse_raw_doc(self.input_format, doc, num_bytes, transform_opt) {
+            let processed_doc_result = json_doc_result
+                .and_then(|json_doc| self.process_json_doc(json_doc, arrival_timestamp_millis_opt));
 
             match processed_doc_result {
                 Ok(processed_doc) => {
@@ -498,7 +504,11 @@ impl DocProcessor {
         }
     }
 
-    fn process_json_doc(&self, json_doc: JsonDoc) -> Result<ProcessedDoc, DocProcessorError> {
+    fn process_json_doc(
+        &self,
+        json_doc: JsonDoc,
+        arrival_timestamp_millis_opt: Option<i64>,
+    ) -> Result<ProcessedDoc, DocProcessorError> {
         let num_bytes = json_doc.num_bytes;
         let json_value = JsonValue::Object(json_doc.json_obj);
         let fingerprint_opt = self
@@ -518,6 +528,7 @@ impl DocProcessor {
             timestamp_opt,
             partition,
             num_bytes,
+            arrival_timestamp_millis_opt,
         })
     }
 }
@@ -746,6 +757,53 @@ mod tests {
                 "timestamp": 1628837062
             })
         );
+        universe.assert_quit().await;
+    }
+
+    #[tokio::test]
+    async fn test_doc_processor_propagates_arrival_timestamps_of_valid_docs() {
+        let universe = Universe::with_accelerated_time();
+        let doc_mapper = Arc::new(default_doc_mapper_for_test());
+        let (indexer_mailbox, indexer_inbox) = universe.create_test_mailbox();
+        let doc_processor = DocProcessor::try_new(
+            "my-index".to_string(),
+            "my-source".to_string(),
+            doc_mapper,
+            indexer_mailbox,
+            None,
+            SourceInputFormat::Json,
+            None,
+        )
+        .unwrap();
+        let (doc_processor_mailbox, doc_processor_handle) =
+            universe.spawn_builder().spawn(doc_processor);
+        let raw_doc = |doc: &'static str, arrival_timestamp_millis_opt: Option<i64>| RawDoc {
+            doc: Bytes::from(doc),
+            arrival_timestamp_millis_opt,
+        };
+        let raw_docs = vec![
+            raw_doc("{", Some(1_000)), // invalid json
+            raw_doc(r#"{"body": "happy", "timestamp": 1628837062}"#, Some(2_000)),
+            raw_doc(r#"{"body": "happy2", "timestamp": 1628837062}"#, None),
+        ];
+        doc_processor_mailbox
+            .send_message(RawDocBatch::new(
+                raw_docs,
+                SourceCheckpointDelta::from_range(0..3),
+                false,
+            ))
+            .await
+            .unwrap();
+        doc_processor_handle.process_pending_and_observe().await;
+
+        let batches: Vec<ProcessedDocBatch> = indexer_inbox.drain_for_test_typed();
+        assert_eq!(batches.len(), 1);
+        let arrival_timestamps: Vec<Option<i64>> = batches[0]
+            .docs
+            .iter()
+            .map(|processed_doc| processed_doc.arrival_timestamp_millis_opt)
+            .collect();
+        assert_eq!(arrival_timestamps, [Some(2_000), None]);
         universe.assert_quit().await;
     }
 

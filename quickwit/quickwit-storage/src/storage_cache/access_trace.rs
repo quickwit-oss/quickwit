@@ -14,10 +14,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bytes::Bytes;
+use quickwit_common::time::now_unix_timestamp_nanos;
 use quickwit_common::uri::Uri;
 use quickwit_config::StorageCacheConfig;
 use tracing::{error, info};
@@ -35,7 +35,7 @@ pub(super) async fn open_run(
         "format": "FETR",
         "version": 1,
         "run": run,
-        "unix_start_ns": SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos().to_string(),
+        "unix_start_ns": now_unix_timestamp_nanos().to_string(),
         "node": std::env::var("QW_NODE_ID").ok(),
         "pod": std::env::var("KUBERNETES_POD_NAME").ok(),
         "host": std::env::var("KUBERNETES_NODE_NAME").ok(),

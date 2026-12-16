@@ -27,6 +27,7 @@ use quickwit_common::metrics::IN_FLIGHT_INGESTER_PERSIST;
 use quickwit_common::pretty::PrettyDisplay;
 use quickwit_common::pubsub::{EventBroker, EventSubscriber};
 use quickwit_common::rate_limiter::{RateLimiter, RateLimiterSettings};
+use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_common::{ServiceStream, rate_limited_error, rate_limited_warn};
 use quickwit_metrics::{GaugeGuard, counter, label_values};
 use quickwit_proto::control_plane::ControlPlaneServiceClient;
@@ -54,7 +55,6 @@ use super::mrecordlog_utils::{
 use super::rate_meter::RateMeter;
 use super::reconcile::ReconcileShardsTask;
 use super::state::{IngesterState, InnerIngesterState, WeakIngesterState};
-use crate::estimate_size;
 use crate::ingest_v2::doc_mapper::get_or_try_build_doc_mapper;
 use crate::ingest_v2::metrics::{
     DECOMMISSION_FAILED, DECOMMISSION_SUCCEEDED, PERSIST_SUBREQUESTS_FAILURE_NO_SHARDS_AVAILABLE,
@@ -92,6 +92,8 @@ pub struct Ingester {
     memory_capacity: ByteSize,
     rate_limiter_settings: RateLimiterSettings,
     reconcile_shards_notify: Arc<Notify>,
+    /// See [`is_arrival_timestamps_enabled`].
+    arrival_timestamps_enabled: bool,
 }
 
 impl fmt::Debug for Ingester {
@@ -193,6 +195,7 @@ impl Ingester {
             memory_capacity,
             rate_limiter_settings,
             reconcile_shards_notify,
+            arrival_timestamps_enabled: is_arrival_timestamps_enabled(),
         };
         Ok(ingester)
     }
@@ -345,7 +348,9 @@ impl Ingester {
                         DocBatchV2::default()
                     }
                 };
-                let requested_capacity = estimate_size(&doc_batch);
+                // The doc bytes, without the WAL record overhead, are a good enough approximation
+                // and spare us from maintaining an estimate of the encoded record size.
+                let requested_capacity = ByteSize(doc_batch.num_bytes() as u64);
 
                 if let Err(error) = check_enough_capacity(
                     &state_guard.mrecordlog,
@@ -451,6 +456,7 @@ impl Ingester {
                     source_id: subrequest.source_id,
                     shard_id: Some(shard_id),
                     doc_batch: valid_doc_batch,
+                    arrival_timestamp_millis_opt: subrequest.arrival_timestamp_millis,
                     parse_failures,
                 };
                 pending_persist_subrequests.insert(
@@ -466,11 +472,18 @@ impl Ingester {
                 let queue_id = subrequest.queue_id;
 
                 let batch_num_docs = subrequest.doc_batch.num_docs() as u64;
-
+                // Requests sent to the router directly over gRPC or by older routers carry no
+                // arrival timestamp: use the ingester's clock.
+                let arrival_timestamp_millis_opt = self.arrival_timestamps_enabled.then(|| {
+                    subrequest
+                        .arrival_timestamp_millis_opt
+                        .unwrap_or_else(now_unix_timestamp_millis)
+                });
                 let append_result = append_non_empty_doc_batch(
                     &mut state_guard.mrecordlog,
                     &queue_id,
                     subrequest.doc_batch,
+                    arrival_timestamp_millis_opt,
                     force_commit,
                 )
                 .await;
@@ -1088,6 +1101,7 @@ struct PendingPersistSubrequest {
     source_id: SourceId,
     shard_id: Option<ShardId>,
     doc_batch: DocBatchV2,
+    arrival_timestamp_millis_opt: Option<i64>,
     parse_failures: Vec<ParseFailure>,
 }
 
@@ -1106,6 +1120,13 @@ fn report_persist_response(persist_response: &PersistResponse) {
         };
         counter.inc();
     }
+}
+
+/// Rollout gate for stamping docs with their arrival timestamp. Stamped docs are encoded with
+/// mrecord header v1, which binaries older than Quickwit 0.9.0 skip, losing the docs. Enable it
+/// only once no node in the rollback window runs such a binary.
+fn is_arrival_timestamps_enabled() -> bool {
+    quickwit_common::get_bool_from_env_cached!("QW_ENABLE_ARRIVAL_TIMESTAMPS", false)
 }
 
 #[cfg(test)]
@@ -1591,6 +1612,7 @@ mod tests {
                     index_uid: Some(index_uid_0.clone()),
                     source_id: source_id.clone(),
                     doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                    arrival_timestamp_millis: None,
                 },
                 PersistSubrequest {
                     subrequest_id: 1,
@@ -1600,6 +1622,7 @@ mod tests {
                         r#"{"doc": "test-doc-110"}"#,
                         r#"{"doc": "test-doc-111"}"#,
                     ])),
+                    arrival_timestamp_millis: None,
                 },
             ],
         };
@@ -1654,6 +1677,112 @@ mod tests {
                 (2, [0, 1], ""),
             ],
         );
+    }
+
+    #[tokio::test]
+    async fn test_ingester_persist_writes_arrival_timestamps() {
+        let (ingester_ctx, mut ingester) = IngesterForTest::default().build().await;
+        ingester.arrival_timestamps_enabled = true;
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let source_id = SourceId::from("test-source");
+
+        let doc_mapping_uid = DocMappingUid::random();
+        let doc_mapping_json = format!(
+            r#"{{
+                "doc_mapping_uid": "{doc_mapping_uid}"
+            }}"#
+        );
+        let init_shards_request = InitShardsRequest {
+            subrequests: vec![InitShardSubrequest {
+                subrequest_id: 0,
+                shard: Some(Shard {
+                    index_uid: Some(index_uid.clone()),
+                    source_id: source_id.clone(),
+                    shard_id: Some(ShardId::from(1)),
+                    shard_state: ShardState::Open as i32,
+                    ingester_id: ingester_ctx.node_id.to_string(),
+                    doc_mapping_uid: Some(doc_mapping_uid),
+                    ..Default::default()
+                }),
+                doc_mapping_json,
+                validate_docs: true,
+            }],
+        };
+        ingester.init_shards(init_shards_request).await.unwrap();
+
+        let advertise_shards_request = AdvertiseShardsRequest {
+            shard_pkeys: vec![ShardPKey {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                shard_id: Some(ShardId::from(1)),
+            }],
+        };
+        ingester
+            .advertise_shards(advertise_shards_request)
+            .await
+            .unwrap();
+
+        let persist_request = |arrival_timestamp_millis: Option<i64>| PersistRequest {
+            ingester_id: ingester_ctx.node_id.to_string(),
+            commit_type: CommitTypeV2::Auto as i32,
+            subrequests: vec![PersistSubrequest {
+                subrequest_id: 0,
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.clone(),
+                doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc"}"#])),
+                arrival_timestamp_millis,
+            }],
+        };
+        let persist_response = ingester
+            .persist(persist_request(Some(1_000)))
+            .await
+            .unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+
+        let before_millis = now_unix_timestamp_millis();
+        let persist_response = ingester.persist(persist_request(None)).await.unwrap();
+        let after_millis = now_unix_timestamp_millis();
+        assert_eq!(persist_response.successes.len(), 1);
+
+        ingester.arrival_timestamps_enabled = false;
+        let persist_response = ingester
+            .persist(persist_request(Some(2_000)))
+            .await
+            .unwrap();
+        assert_eq!(persist_response.successes.len(), 1);
+
+        let state_guard = ingester.state.lock_fully("test").await.unwrap();
+        let queue_id = queue_id(&index_uid, &source_id, &ShardId::from(1));
+        let mrecords: Vec<MRecord> = state_guard
+            .mrecordlog
+            .range(&queue_id, ..)
+            .unwrap()
+            .map(|record| MRecord::decode(&record.payload[..]).unwrap())
+            .collect();
+        let doc = |arrival_timestamp_millis_opt: Option<i64>| MRecord::Doc {
+            doc: r#"{"doc": "test-doc"}"#.into(),
+            arrival_timestamp_millis_opt,
+        };
+
+        assert_eq!(mrecords.len(), 3);
+        assert_eq!(mrecords[0], doc(Some(1_000)));
+
+        // Without a router timestamp, the ingester uses its own clock.
+        let MRecord::Doc {
+            arrival_timestamp_millis_opt: Some(arrival_timestamp_millis),
+            ..
+        } = mrecords[1]
+        else {
+            panic!(
+                "record should be a doc with an arrival timestamp, got `{:?}`",
+                mrecords[1]
+            );
+        };
+        assert!((before_millis..=after_millis).contains(&arrival_timestamp_millis));
+
+        // With the gate off, the router timestamp is not written.
+        assert_eq!(mrecords[2], doc(None));
     }
 
     #[tokio::test]
@@ -1719,6 +1848,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: None,
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -1796,6 +1926,7 @@ mod tests {
                     r#"{"foo": "bar"}"#,          // invalid
                     r#"{"doc": "test-doc-000"}"#, // valid
                 ])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -1883,6 +2014,7 @@ mod tests {
                     r#"{"foo": "bar"}"#,          // invalid
                     r#"{"doc": "test-doc-000"}"#, // valid
                 ])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -1953,6 +2085,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test(["", "[]", r#"{"foo": "bar"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2026,6 +2159,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test(["", "[]", r#"{"foo": "bar"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2084,6 +2218,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test([r#"test-doc-foo"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2133,6 +2268,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-foo"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2178,6 +2314,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2267,6 +2404,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2358,6 +2496,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: "test-source".to_string(),
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2460,12 +2599,14 @@ mod tests {
                     index_uid: Some(index_uid_0.clone()),
                     source_id: source_id.clone(),
                     doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                    arrival_timestamp_millis: None,
                 },
                 PersistSubrequest {
                     subrequest_id: 1,
                     index_uid: Some(index_uid_1.clone()),
                     source_id: source_id.clone(),
                     doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-110"}"#])),
+                    arrival_timestamp_millis: None,
                 },
             ],
         };
@@ -2535,6 +2676,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: source_id.clone(),
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request.clone()).await.unwrap();
@@ -2697,6 +2839,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id: source_id.clone(),
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request.clone()).await.unwrap();
@@ -2808,6 +2951,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id,
                 doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
@@ -2902,6 +3046,7 @@ mod tests {
                 index_uid: Some(index_uid.clone()),
                 source_id,
                 doc_batch: Some(DocBatchV2::for_test([large_doc])),
+                arrival_timestamp_millis: None,
             }],
         };
         let persist_response = ingester.persist(persist_request).await.unwrap();
