@@ -29,8 +29,7 @@ use quickwit_proto::opentelemetry::proto::collector::trace::v1::trace_service_se
 use quickwit_proto::search::search_service_server::SearchServiceServer;
 use quickwit_proto::tonic::codegen::CompressionEncoding;
 use quickwit_proto::tonic::transport::Server;
-use quickwit_proto::tonic::transport::server::TcpIncoming;
-use tokio::net::TcpListener;
+use quickwit_transport::NetListener;
 use tokio_rustls::TlsAcceptor;
 use tonic_health::pb::FILE_DESCRIPTOR_SET as HEALTH_FILE_DESCRIPTOR_SET;
 use tonic_health::pb::health_server::{Health, HealthServer};
@@ -44,7 +43,7 @@ use crate::{INDEXING_GRPC_SERVER_METRICS_LAYER, QuickwitServices};
 
 /// Starts and binds gRPC services to `grpc_listen_addr`.
 pub(crate) async fn start_grpc_server(
-    tcp_listener: TcpListener,
+    tcp_listener: Box<dyn NetListener>,
     grpc_config: GrpcConfig,
     services: Arc<QuickwitServices>,
     readiness_trigger: BoxFutureInfaillible<()>,
@@ -266,10 +265,7 @@ pub(crate) async fn start_grpc_server(
         grpc_listen_addr=?grpc_listen_addr,
         "starting gRPC server listening on {grpc_listen_addr}"
     );
-    // nodelay=true and keepalive=None are the default values for Server::builder()
-    let tcp_incoming = TcpIncoming::from(tcp_listener)
-        .with_nodelay(Some(true))
-        .with_keepalive(None);
+    let tcp_incoming = quickwit_transport::listener_incoming(tcp_listener);
 
     // When TLS is configured we terminate it ourselves so the certificate can be hot-reloaded;
     // otherwise we serve the plaintext TCP stream directly. The two branches produce different

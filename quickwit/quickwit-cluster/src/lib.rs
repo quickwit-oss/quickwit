@@ -27,10 +27,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chitchat::ChitchatEnvelope;
-pub use chitchat::transport::ChannelTransport as ChitchatTransport;
+pub use chitchat::transport::{
+    ChannelTransport as ChitchatTransport, Transport as GossipTransport,
+};
 use chitchat::transport::{RecvOutcome, SendOutcome, Socket, Transport, UdpSocket};
 pub use chitchat::{FailureDetectorConfig, KeyChangeEvent, ListenerHandle};
 pub use grpc_service::cluster_grpc_server;
+use quickwit_common::RuntimeEnv;
+use quickwit_common::clock::Clock;
 use quickwit_config::NodeConfig;
 use quickwit_config::service::QuickwitService;
 use quickwit_proto::indexing::CpuCapacity;
@@ -64,6 +68,11 @@ impl GenerationId {
 
     pub fn now() -> Self {
         Self(OffsetDateTime::now_utc().unix_timestamp_nanos() as u64)
+    }
+
+    /// Generates a [`GenerationId`] from an injected [`Clock`] (deterministic under DST).
+    pub fn from_clock(clock: &dyn Clock) -> Self {
+        Self(clock.now_unix_nanos())
     }
 }
 
@@ -112,14 +121,37 @@ impl Transport for CountingUdpTransport {
     }
 }
 
+/// Returns the default production UDP Chitchat transport with Prometheus byte/message counters.
+pub fn default_gossip_transport() -> Box<dyn GossipTransport> {
+    Box::new(CountingUdpTransport)
+}
+
 pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<Cluster> {
+    let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
+    start_cluster_service_with_env(
+        node_config,
+        &CountingUdpTransport,
+        channel_factory,
+        RuntimeEnv::default(),
+    )
+    .await
+}
+
+/// Starts the cluster gossip service with an injected Chitchat [`Transport`], gRPC
+/// [`ChannelFactory`], and [`RuntimeEnv`] (used by Deterministic Simulation Testing).
+pub async fn start_cluster_service_with_env(
+    node_config: &NodeConfig,
+    transport: &dyn Transport,
+    channel_factory: ChannelFactory,
+    runtime_env: RuntimeEnv,
+) -> anyhow::Result<Cluster> {
     let cluster_id = node_config.cluster_id.clone();
     let gossip_listen_addr = node_config.gossip_listen_addr;
     let peer_seed_addrs = node_config.peer_seed_addrs().await?;
     let indexing_tasks = Vec::new();
 
     let node_id = node_config.node_id.clone();
-    let generation_id = GenerationId::now();
+    let generation_id = GenerationId::from_clock(runtime_env.clock().as_ref());
     let is_ready = false;
     let indexing_cpu_capacity = if node_config.is_service_enabled(QuickwitService::Indexer) {
         node_config.indexer_config.cpu_capacity
@@ -143,8 +175,7 @@ pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<C
         dead_node_grace_period: Duration::from_mins(15),
         ..Default::default()
     };
-    let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
-    let cluster = Cluster::join(
+    let cluster = Cluster::join_with_env(
         cluster_id,
         node_config.extra_cluster_ids.iter().cloned().collect(),
         self_node,
@@ -153,8 +184,9 @@ pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<C
         node_config.gossip_interval,
         node_config.gossip_protocol_version,
         failure_detector_config,
-        &CountingUdpTransport,
+        transport,
         channel_factory,
+        runtime_env,
     )
     .await?;
     if node_config

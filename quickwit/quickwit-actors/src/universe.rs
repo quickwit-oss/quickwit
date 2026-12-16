@@ -16,9 +16,11 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
+use quickwit_common::RuntimeEnv;
+
 use crate::mailbox::create_mailbox;
 use crate::registry::ActorObservation;
-use crate::scheduler::start_scheduler;
+use crate::scheduler::{start_scheduler, start_scheduler_on};
 use crate::spawn_builder::{SpawnBuilder, SpawnContext};
 use crate::{Actor, ActorExitStatus, Command, Inbox, Mailbox, QueueCapacity};
 
@@ -41,10 +43,44 @@ impl Default for Universe {
 impl Universe {
     /// Creates a new universe.
     pub fn new() -> Universe {
+        Self::with_runtime_env(RuntimeEnv::default())
+    }
+
+    /// Creates a new universe with an injected [`RuntimeEnv`] (wall clock + RNG).
+    pub fn with_runtime_env(runtime_env: RuntimeEnv) -> Universe {
         let scheduler_client = start_scheduler();
         Universe {
-            spawn_ctx: SpawnContext::new(scheduler_client),
+            spawn_ctx: SpawnContext::with_runtime_env(scheduler_client, runtime_env),
         }
+    }
+
+    /// Creates a new universe whose actors (and scheduler) all execute on `runtime_handle`
+    /// instead of the process-global `quickwit_common::runtimes` pool.
+    ///
+    /// Useful for Deterministic Simulation Testing (for example `turmoil`), where each simulated
+    /// node runs on its own single-threaded Tokio runtime.
+    pub fn with_runtime_handle(runtime_handle: tokio::runtime::Handle) -> Universe {
+        Self::with_runtime_handle_and_env(runtime_handle, RuntimeEnv::default())
+    }
+
+    /// Creates a new universe pinned to `runtime_handle` with an injected [`RuntimeEnv`].
+    pub fn with_runtime_handle_and_env(
+        runtime_handle: tokio::runtime::Handle,
+        runtime_env: RuntimeEnv,
+    ) -> Universe {
+        let scheduler_client = start_scheduler_on(&runtime_handle);
+        Universe {
+            spawn_ctx: SpawnContext::with_runtime_handle_and_env(
+                scheduler_client,
+                runtime_handle,
+                runtime_env,
+            ),
+        }
+    }
+
+    /// Returns the injectable [`RuntimeEnv`] attached to this universe.
+    pub fn runtime_env(&self) -> &RuntimeEnv {
+        self.spawn_ctx.runtime_env()
     }
 
     /// Creates a universe were time is accelerated.
@@ -289,5 +325,71 @@ mod tests {
         let universe = Universe::with_accelerated_time();
         let actor_with_schedule = CountingMinutesActor::default();
         let _ = universe.spawn_builder().spawn(actor_with_schedule);
+    }
+
+    #[test]
+    fn test_universe_with_runtime_handle_and_env_pins_scheduler_and_propagates_env() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use quickwit_common::RuntimeEnv;
+        use quickwit_common::clock::Clock;
+        use quickwit_common::rand::RngProvider;
+
+        #[derive(Debug)]
+        struct FixedClock(u64);
+
+        impl Clock for FixedClock {
+            fn now_system(&self) -> SystemTime {
+                UNIX_EPOCH + Duration::from_secs(self.0)
+            }
+        }
+
+        #[derive(Default)]
+        struct EnvInspectActor {
+            observed_nanos: u64,
+            observed_sample: Vec<u32>,
+        }
+
+        #[async_trait]
+        impl Actor for EnvInspectActor {
+            type ObservableState = (u64, Vec<u32>);
+
+            fn observable_state(&self) -> Self::ObservableState {
+                (self.observed_nanos, self.observed_sample.clone())
+            }
+
+            async fn initialize(
+                &mut self,
+                ctx: &ActorContext<Self>,
+            ) -> Result<(), ActorExitStatus> {
+                ctx.sleep(Duration::from_millis(5)).await;
+                self.observed_nanos = ctx.clock().now_unix_nanos();
+                self.observed_sample = ctx.rng().sample_iter(0..20u32, 5);
+                Ok(())
+            }
+        }
+
+        let target_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let env = RuntimeEnv::new(Arc::new(FixedClock(1_767_225_600)), RngProvider::seeded(77));
+
+        // Constructing `Universe::with_runtime_handle_and_env` from *outside* `target_rt`
+        // proves the scheduler spawns onto `target_rt` rather than requiring a current runtime.
+        let universe = Universe::with_runtime_handle_and_env(target_rt.handle().clone(), env);
+
+        target_rt.block_on(async {
+            let (_mailbox, handle) = universe.spawn_builder().spawn(EnvInspectActor::default());
+            let (observed_nanos, observed_sample) =
+                handle.process_pending_and_observe().await.state;
+            assert_eq!(observed_nanos, 1_767_225_600 * 1_000_000_000);
+            assert_eq!(
+                observed_sample,
+                RngProvider::seeded(77).sample_iter(0..20u32, 5)
+            );
+            universe.assert_quit().await;
+        });
     }
 }

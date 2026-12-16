@@ -20,6 +20,7 @@ mod env;
 #[cfg(feature = "jemalloc-profiled")]
 pub(crate) mod alloc_tracker;
 pub mod binary_heap;
+pub mod clock;
 mod cpus;
 pub mod fs;
 pub mod io;
@@ -38,6 +39,7 @@ pub mod rate_limiter;
 pub mod rendezvous_hasher;
 pub mod retry;
 pub mod ring_buffer;
+pub mod runtime_env;
 pub mod runtimes;
 pub mod shared_consts;
 pub mod sorted_iter;
@@ -64,6 +66,7 @@ pub use env::{
 pub use kill_switch::KillSwitch;
 pub use path_hasher::PathHasher;
 pub use progress::{Progress, ProtectedZoneGuard};
+pub use runtime_env::RuntimeEnv;
 pub use stream_utils::{BoxStream, ServiceStream};
 
 /// Returns true at compile time. This function is mostly used with serde to initialize boolean

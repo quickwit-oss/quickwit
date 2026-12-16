@@ -18,7 +18,7 @@ use std::io;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::{error, warn};
@@ -41,12 +41,13 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// handshake inline on the accept path would let a single client that connects but never sends a
 /// `ClientHello` stall the `accept` await and block the server from accepting any further
 /// connections.
-pub fn accept_tls_incoming<S, E>(
+pub fn accept_tls_incoming<I, S, E>(
     tcp_incoming: S,
     tls_acceptor: TlsAcceptor,
-) -> impl Stream<Item = io::Result<TlsStream<TcpStream>>>
+) -> impl Stream<Item = io::Result<TlsStream<I>>>
 where
-    S: Stream<Item = Result<TcpStream, E>> + Send + 'static,
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: Stream<Item = Result<I, E>> + Send + 'static,
     E: std::fmt::Display,
 {
     tcp_incoming

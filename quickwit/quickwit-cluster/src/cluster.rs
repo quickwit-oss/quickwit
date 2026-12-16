@@ -181,6 +181,36 @@ impl Cluster {
         transport: &dyn Transport,
         channel_factory: ChannelFactory,
     ) -> anyhow::Result<Self> {
+        Self::join_with_env(
+            cluster_id,
+            extra_cluster_ids,
+            self_node,
+            gossip_listen_addr,
+            peer_seed_addrs,
+            gossip_interval,
+            gossip_protocol_version,
+            failure_detector_config,
+            transport,
+            channel_factory,
+            quickwit_common::RuntimeEnv::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn join_with_env(
+        cluster_id: String,
+        extra_cluster_ids: HashSet<String>,
+        self_node: ClusterMember,
+        gossip_listen_addr: SocketAddr,
+        peer_seed_addrs: Vec<String>,
+        gossip_interval: Duration,
+        gossip_protocol_version: u8,
+        failure_detector_config: FailureDetectorConfig,
+        transport: &dyn Transport,
+        channel_factory: ChannelFactory,
+        runtime_env: quickwit_common::RuntimeEnv,
+    ) -> anyhow::Result<Self> {
         info!(
             cluster_id=%cluster_id,
             node_id=%self_node.node_id,
@@ -259,6 +289,7 @@ impl Cluster {
             live_nodes_rx,
             catchup_callback_rx.clone(),
             channel_factory.clone(),
+            runtime_env.rng().clone(),
         )
         .await;
 

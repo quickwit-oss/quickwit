@@ -64,7 +64,14 @@ pub async fn init_ingest_api(
     config: &IngestApiConfig,
 ) -> anyhow::Result<Mailbox<IngestApiService>> {
     let mut guard = INGEST_API_SERVICE_MAILBOXES.lock().await;
-    if let Some(mailbox) = guard.get(queues_dir_path) {
+    // In production each node runs in its own OS process so this static map starts empty on
+    // restart. In in-process multi-node simulations (e.g. `quickwit-sim` / `turmoil` crash and
+    // bounce), a crashed node's actor drops and closes its inbox while this process-global map
+    // still holds the stale mailbox for `queues_dir_path`. Skip disconnected mailboxes so the
+    // restarted node spawns a fresh `IngestApiService` instead of failing to deliver messages.
+    if let Some(mailbox) = guard.get(queues_dir_path)
+        && !mailbox.is_disconnected()
+    {
         return Ok(mailbox.clone());
     }
     let ingest_api_actor = IngestApiService::with_queues_dir(
