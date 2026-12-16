@@ -131,6 +131,9 @@ jobs:
       - name: Run Docker Compose services (Azurite, Fake GCS, Pulsar)
         run: DOCKER_SERVICES=azurite,fake-gcs-server,pulsar make docker-compose-up
 
+      - name: Run NATS service
+        run: DOCKER_SERVICES=nats make docker-compose-up
+
       - name: Install Rust
         run: rustup toolchain install
         working-directory: ./quickwit
