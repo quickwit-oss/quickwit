@@ -118,6 +118,7 @@ static REQUEST_COORDINATOR: LazyLock<Arc<S3RequestCoordinator>> =
     LazyLock::new(|| Arc::new(S3RequestCoordinator::new(*S3_MAX_CONCURRENCY)));
 
 const ABORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+const ABORT_PRESSURE_PREEMPT_GRACE: Duration = Duration::from_secs(2);
 const MAX_QUEUED_MULTIPART_ABORTS: usize = 256;
 const MAX_ABORT_PREEMPT_RETRIES: u8 = 3;
 
@@ -494,10 +495,14 @@ struct MultipartAbortQueueState {
 
 struct WorkerSlotGuard {
     state: Arc<Mutex<MultipartAbortQueueState>>,
+    active: bool,
 }
 
 impl Drop for WorkerSlotGuard {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         let mut state = self
             .state
             .lock()
@@ -539,13 +544,17 @@ enum AbortAttemptOutcome {
 /// Multipart uploads reserve an [`AbortSlotReservation`] up front so pending aborts are capped at
 /// `max_queued` via backpressure without ever discarding an upload ID. Aborts interrupted
 /// mid-flight by foreground requests are re-queued up to `MAX_ABORT_PREEMPT_RETRIES` times, while
-/// yielding before an attempt starts does not consume the retry budget.
+/// yielding before an attempt starts does not consume the retry budget. When the reservation pool
+/// is full and a multipart upload is waiting for a slot, workers are given a bounded grace window
+/// (`pressure_preempt_grace`) before foreground waiters can preempt them.
 #[derive(Clone)]
 struct MultipartAbortDispatcher {
     coordinator: Arc<S3RequestCoordinator>,
     max_workers: usize,
     slot_semaphore: Arc<Semaphore>,
     abort_timeout: Duration,
+    pressure_preempt_grace: Duration,
+    reservation_waiters_tx: tokio::sync::watch::Sender<usize>,
     state: Arc<Mutex<MultipartAbortQueueState>>,
 }
 
@@ -556,19 +565,41 @@ impl MultipartAbortDispatcher {
         max_queued: usize,
         abort_timeout: Duration,
     ) -> Self {
+        let (reservation_waiters_tx, _) = tokio::sync::watch::channel(0usize);
         Self {
             coordinator,
             max_workers: max_workers.max(1),
             slot_semaphore: Arc::new(Semaphore::new(max_queued.max(1))),
             abort_timeout,
+            pressure_preempt_grace: abort_timeout.min(ABORT_PRESSURE_PREEMPT_GRACE),
+            reservation_waiters_tx,
             state: Arc::new(Mutex::new(MultipartAbortQueueState::default())),
         }
+    }
+
+    fn has_reservation_waiters(&self) -> bool {
+        *self.reservation_waiters_tx.borrow() > 0
+    }
+
+    fn subscribe_reservation_waiters(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.reservation_waiters_tx.subscribe()
     }
 
     async fn reserve_slot(&self) -> AbortSlotReservation {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.ensure_workers(&handle);
         }
+        if let Ok(permit) = Arc::clone(&self.slot_semaphore).try_acquire_owned() {
+            return AbortSlotReservation { _permit: permit };
+        }
+        struct WaiterGuard<'a>(&'a tokio::sync::watch::Sender<usize>);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.send_modify(|count| *count -= 1);
+            }
+        }
+        self.reservation_waiters_tx.send_modify(|count| *count += 1);
+        let _guard = WaiterGuard(&self.reservation_waiters_tx);
         let permit = Arc::clone(&self.slot_semaphore)
             .acquire_owned()
             .await
@@ -576,16 +607,18 @@ impl MultipartAbortDispatcher {
         AbortSlotReservation { _permit: permit }
     }
 
-    fn spawn_workers_for_queued(
-        &self,
-        handle: &tokio::runtime::Handle,
-        state: &mut MultipartAbortQueueState,
-    ) {
+    fn reserve_worker_slots(&self, state: &mut MultipartAbortQueueState) -> usize {
         let target_workers = state.queue.len().min(self.max_workers);
-        while state.active_workers < target_workers {
-            state.active_workers += 1;
+        let needed = target_workers.saturating_sub(state.active_workers);
+        state.active_workers += needed;
+        needed
+    }
+
+    fn spawn_reserved_workers(&self, handle: &tokio::runtime::Handle, count: usize) {
+        for _ in 0..count {
             let slot_guard = WorkerSlotGuard {
                 state: Arc::clone(&self.state),
+                active: true,
             };
             let dispatcher = self.clone();
             handle.spawn(async move {
@@ -595,28 +628,44 @@ impl MultipartAbortDispatcher {
     }
 
     fn ensure_workers(&self, handle: &tokio::runtime::Handle) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("multipart abort queue mutex poisoned");
-        self.spawn_workers_for_queued(handle, &mut state);
+        let needed = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("multipart abort queue mutex poisoned");
+            self.reserve_worker_slots(&mut state)
+        };
+        self.spawn_reserved_workers(handle, needed);
     }
 
     fn enqueue(&self, handle: &tokio::runtime::Handle, job: PendingMultipartAbort) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("multipart abort queue mutex poisoned");
-        state.queue.push_back(job);
-        self.spawn_workers_for_queued(handle, &mut state);
+        let needed = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("multipart abort queue mutex poisoned");
+            state.queue.push_back(job);
+            self.reserve_worker_slots(&mut state)
+        };
+        self.spawn_reserved_workers(handle, needed);
     }
 
-    fn pop_next(&self) -> Option<PendingMultipartAbort> {
+    fn pop_next_or_retire(
+        &self,
+        slot_guard: &mut WorkerSlotGuard,
+    ) -> Option<PendingMultipartAbort> {
         let mut state = self
             .state
             .lock()
             .expect("multipart abort queue mutex poisoned");
-        state.queue.pop_front()
+        if let Some(job) = state.queue.pop_front() {
+            return Some(job);
+        }
+        if slot_guard.active {
+            state.active_workers = state.active_workers.saturating_sub(1);
+            slot_guard.active = false;
+        }
+        None
     }
 
     fn requeue_preempted(&self, mut job: PendingMultipartAbort, charge_attempt: bool) {
@@ -638,28 +687,34 @@ impl MultipartAbortDispatcher {
         state.queue.push_back(job);
     }
 
-    async fn run_worker(&self, _slot_guard: WorkerSlotGuard) {
+    async fn run_worker(&self, mut slot_guard: WorkerSlotGuard) {
         let mut fg_rx = self.coordinator.subscribe_foreground_waiters();
-        while let Some(job) = self.pop_next() {
+        let mut res_rx = self.subscribe_reservation_waiters();
+        while let Some(job) = self.pop_next_or_retire(&mut slot_guard) {
             let mut active_job = ActiveJobGuard {
                 state: Arc::clone(&self.state),
                 job: Some(job),
             };
-            if self.coordinator.has_foreground_waiters()
-                && fg_rx.wait_for(|&waiters| waiters == 0).await.is_err()
-            {
-                return;
+            if self.coordinator.has_foreground_waiters() && !self.has_reservation_waiters() {
+                let unblocked = tokio::select! {
+                    res = fg_rx.wait_for(|&waiters| waiters == 0) => res.is_ok(),
+                    res = res_rx.wait_for(|&waiters| waiters > 0) => res.is_ok(),
+                };
+                if !unblocked {
+                    return;
+                }
             }
             let Ok(request_permit) = self.coordinator.request_semaphore.acquire().await else {
                 return;
             };
-            if self.coordinator.has_foreground_waiters() {
+            if self.coordinator.has_foreground_waiters() && !self.has_reservation_waiters() {
                 drop(request_permit);
                 if let Some(job) = active_job.take() {
                     self.requeue_preempted(job, false);
                 }
                 continue;
             }
+            let mut abort_started = false;
             let outcome = {
                 let job_ref = active_job
                     .job
@@ -669,19 +724,34 @@ impl MultipartAbortDispatcher {
                     max_attempts: 2,
                     ..job_ref.retry_params
                 };
-                tokio::select! {
-                    biased;
-                    Ok(_) = fg_rx.wait_for(|&waiters| waiters > 0) => AbortAttemptOutcome::Preempted,
-                    abort_res = tokio::time::timeout(
-                        self.abort_timeout,
-                        abort_multipart_upload_request(
-                            &job_ref.s3_client,
-                            &job_ref.bucket,
-                            &job_ref.key,
-                            &job_ref.upload_id,
-                            &abort_retry_params,
-                        ),
-                    ) => AbortAttemptOutcome::Finished(abort_res),
+                let abort_fut = tokio::time::timeout(self.abort_timeout, async {
+                    abort_started = true;
+                    abort_multipart_upload_request(
+                        &job_ref.s3_client,
+                        &job_ref.bucket,
+                        &job_ref.key,
+                        &job_ref.upload_id,
+                        &abort_retry_params,
+                    )
+                    .await
+                });
+                tokio::pin!(abort_fut);
+                let mut preempt_armed = !self.has_reservation_waiters();
+                let grace_sleep = tokio::time::sleep(self.pressure_preempt_grace);
+                tokio::pin!(grace_sleep);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Ok(_) = fg_rx.wait_for(|&waiters| waiters > 0), if preempt_armed => {
+                            break AbortAttemptOutcome::Preempted;
+                        }
+                        abort_res = &mut abort_fut => {
+                            break AbortAttemptOutcome::Finished(abort_res);
+                        }
+                        _ = &mut grace_sleep, if !preempt_armed => {
+                            preempt_armed = true;
+                        }
+                    }
                 }
             };
             drop(request_permit);
@@ -690,7 +760,7 @@ impl MultipartAbortDispatcher {
                 .expect("active job guard should hold job after select");
             match outcome {
                 AbortAttemptOutcome::Preempted => {
-                    self.requeue_preempted(job, true);
+                    self.requeue_preempted(job, abort_started);
                 }
                 AbortAttemptOutcome::Finished(Ok(Ok(()))) => {}
                 AbortAttemptOutcome::Finished(Ok(Err(abort_error))) => {
@@ -2888,6 +2958,214 @@ mod tests {
                 "live runtime must resume and drain re-queued abort after prior runtime shutdown",
             );
         });
+    }
+
+    #[test]
+    fn test_abort_multipart_enqueue_on_shutdown_runtime_does_not_deadlock() {
+        let client = StaticReplayClient::new(Vec::new());
+        let storage =
+            make_s3_storage_with_replay(client, quickwit_config::ChecksumAlgorithm::Crc32c);
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let dispatcher =
+            MultipartAbortDispatcher::new(coordinator, 1, 4, std::time::Duration::from_secs(5));
+
+        let temp_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = temp_runtime.block_on(dispatcher.reserve_slot());
+        let closed_handle = temp_runtime.handle().clone();
+        drop(temp_runtime);
+
+        // Enqueuing against a shut-down runtime handle drops the worker future synchronously on
+        // `handle.spawn`; worker slot reservation must not hold the mutex across `spawn`.
+        dispatcher.enqueue(
+            &closed_handle,
+            PendingMultipartAbort {
+                s3_client: storage.s3_client.clone(),
+                bucket: storage.bucket.clone(),
+                key: "closed-rt-key".to_string(),
+                upload_id: "upload-closed-rt".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: 0,
+                _abort_slot: slot,
+            },
+        );
+
+        let state = dispatcher.state.lock().unwrap();
+        assert_eq!(state.active_workers, 0);
+        assert_eq!(state.queue.len(), 1);
+    }
+
+    #[test]
+    fn test_abort_multipart_retires_worker_atomically_with_empty_queue() {
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let dispatcher =
+            MultipartAbortDispatcher::new(coordinator, 1, 4, std::time::Duration::from_secs(5));
+        {
+            let mut state = dispatcher.state.lock().unwrap();
+            assert_eq!(dispatcher.reserve_worker_slots(&mut state), 0);
+            state.active_workers = 1;
+        }
+        let mut slot_guard = WorkerSlotGuard {
+            state: Arc::clone(&dispatcher.state),
+            active: true,
+        };
+        assert!(dispatcher.pop_next_or_retire(&mut slot_guard).is_none());
+        assert!(!slot_guard.active);
+        assert_eq!(dispatcher.state.lock().unwrap().active_workers, 0);
+        drop(slot_guard);
+        assert_eq!(dispatcher.state.lock().unwrap().active_workers, 0);
+    }
+
+    #[tokio::test]
+    async fn test_abort_multipart_full_queue_makes_progress_under_foreground_waiters() {
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(204)
+                .body(SdkBody::empty())
+                .unwrap(),
+        )]);
+        let storage =
+            make_s3_storage_with_replay(client.clone(), quickwit_config::ChecksumAlgorithm::Crc32c);
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let dispatcher = MultipartAbortDispatcher::new(
+            Arc::clone(&coordinator),
+            1,
+            1,
+            std::time::Duration::from_secs(5),
+        );
+
+        coordinator.foreground_waiters_tx.send_modify(|c| *c = 1);
+        let slot1 = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
+            &tokio::runtime::Handle::current(),
+            PendingMultipartAbort {
+                s3_client: storage.s3_client.clone(),
+                bucket: storage.bucket.clone(),
+                key: "full-queue-key".to_string(),
+                upload_id: "upload-full-queue".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: 0,
+                _abort_slot: slot1,
+            },
+        );
+
+        // While no new upload is blocked on the abort queue, foreground waiters hold off cleanup.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(client.actual_requests().count(), 0);
+
+        // Once the full abort queue blocks a new multipart reservation, cleanup gets a turn and
+        // frees the slot even while foreground waiters remain non-zero.
+        let slot2 =
+            tokio::time::timeout(std::time::Duration::from_secs(2), dispatcher.reserve_slot())
+                .await
+                .expect(
+                    "full abort queue must make progress when a new multipart upload waits for a \
+                     slot",
+                );
+        drop(slot2);
+        assert_eq!(client.actual_requests().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_abort_multipart_full_queue_still_preempts_stalled_abort_after_grace() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let abort_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server_started = Arc::clone(&abort_started);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                server_started.notify_one();
+                let mut rx = release_rx.clone();
+                let should_reply = tokio::select! {
+                    _ = rx.wait_for(|&released| released) => true,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => false,
+                };
+                if should_reply {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let s3_client = S3Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(aws_behavior_version())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+                .endpoint_url(format!("http://{addr}"))
+                .force_path_style(true)
+                .build(),
+        );
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let mut dispatcher = MultipartAbortDispatcher::new(
+            Arc::clone(&coordinator),
+            1,
+            1,
+            std::time::Duration::from_secs(5),
+        );
+        dispatcher.pressure_preempt_grace = std::time::Duration::from_millis(40);
+        let dispatcher = Arc::new(dispatcher);
+
+        let held_permit = Arc::clone(&coordinator.request_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let slot1 = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
+            &tokio::runtime::Handle::current(),
+            PendingMultipartAbort {
+                s3_client,
+                bucket: "bucket".to_string(),
+                key: "stalled-pressure-key".to_string(),
+                upload_id: "upload-stalled-pressure".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: 0,
+                _abort_slot: slot1,
+            },
+        );
+
+        // Occupy the reservation queue before the abort attempt begins so `run_worker` enters
+        // `pressure_preempt_grace` (`preempt_armed == false`).
+        let pressure_dispatcher = Arc::clone(&dispatcher);
+        let waiter_task = tokio::spawn(async move { pressure_dispatcher.reserve_slot().await });
+        while !dispatcher.has_reservation_waiters() {
+            tokio::task::yield_now().await;
+        }
+
+        drop(held_permit);
+        tokio::time::timeout(std::time::Duration::from_secs(2), abort_started.notified())
+            .await
+            .expect("stalled abort should start");
+
+        let fg_permit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            coordinator.acquire_foreground(),
+        )
+        .await
+        .expect("stalled abort must still be preempted once pressure grace elapses")
+        .expect("semaphore should stay open");
+        drop(fg_permit);
+
+        let _ = release_tx.send(true);
+        let slot2 = tokio::time::timeout(std::time::Duration::from_secs(2), waiter_task)
+            .await
+            .expect("waiter should obtain slot once abort completes")
+            .unwrap();
+        drop(slot2);
+        server_task.abort();
     }
 }
 
