@@ -25,9 +25,10 @@ use quickwit_cli::jemalloc::start_jemalloc_metrics_loop;
 use quickwit_cli::metrics::register_build_info_metric;
 #[cfg(target_os = "linux")]
 use quickwit_cli::proc_io::start_proc_io_metrics_loop;
-use quickwit_cli::{busy_detector, install_default_crypto_provider};
+use quickwit_cli::{busy_detector, install_default_crypto_provider, load_node_resource_attributes};
 use quickwit_common::runtimes::metrics::register_runtime;
 use quickwit_serve::{BuildInfo, EnvFilterReloadFn};
+use quickwit_telemetry_exporters::NodeResourceAttributes;
 use tracing::error;
 
 #[cfg(feature = "tokio-console")]
@@ -84,6 +85,7 @@ fn parse_cli_command() -> (CliCommand, bool) {
 
 fn init_telemetry(
     service_version: &str,
+    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
     level: tracing::Level,
     ansi_colors: bool,
 ) -> anyhow::Result<(
@@ -93,8 +95,11 @@ fn init_telemetry(
     #[cfg(feature = "tokio-console")]
     {
         if quickwit_common::get_bool_from_env(QW_ENABLE_TOKIO_CONSOLE_ENV_KEY, false) {
-            let telemetry_handle =
-                quickwit_telemetry_exporters::init_meter_provider_only(service_version, &[])?;
+            let telemetry_handle = quickwit_telemetry_exporters::init_meter_provider_only(
+                service_version,
+                node_resource_attributes_opt,
+                &[],
+            )?;
             console_subscriber::init();
             return Ok((
                 telemetry_handle,
@@ -110,8 +115,12 @@ fn init_telemetry(
     let (registry, env_filter_reload_fn) =
         quickwit_telemetry_exporters::default_tracing_registry(level, ansi_colors)?;
 
-    let telemetry_handle =
-        quickwit_telemetry_exporters::init_telemetry(service_version, &[], registry)?;
+    let telemetry_handle = quickwit_telemetry_exporters::init_telemetry(
+        service_version,
+        node_resource_attributes_opt,
+        &[],
+        registry,
+    )?;
     Ok((telemetry_handle, env_filter_reload_fn))
 }
 
@@ -120,9 +129,13 @@ async fn main_impl() -> anyhow::Result<()> {
 
     install_default_crypto_provider();
 
+    let node_resource_attributes_opt: Option<NodeResourceAttributes> =
+        load_node_resource_attributes(&command).await;
+
     let build_info = BuildInfo::get();
     let (telemetry_handle, env_filter_reload_fn) = init_telemetry(
         &build_info.version,
+        node_resource_attributes_opt.as_ref(),
         command.default_log_level(),
         ansi_colors,
     )?;

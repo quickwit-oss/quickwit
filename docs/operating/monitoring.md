@@ -29,8 +29,8 @@ When the OTLP exporter is enabled (`QW_ENABLE_OPENTELEMETRY_OTLP_EXPORTER=true`)
 | --- | --- |
 | `service.name` | `quickwit` |
 | `service.version` | Quickwit version |
-| `quickwit.cluster_id` | `QW_CLUSTER_ID` |
-| `service.instance.id` | `QW_NODE_ID` |
-| `cloud.availability_zone` | `QW_AVAILABILITY_ZONE` |
+| `quickwit.cluster_id` | `cluster_id` |
+| `service.instance.id` | `node_id` |
+| `cloud.availability_zone` | `availability_zone` |
 
-The node identity attributes are read from the environment variables only: values set in the node configuration file are not reflected. Attributes set with `OTEL_RESOURCE_ATTRIBUTES` take precedence.
+The node identity attributes come from the node configuration when it is a local file. Otherwise, they are read from the `QW_CLUSTER_ID`, `QW_NODE_ID`, and `QW_AVAILABILITY_ZONE` environment variables. Attributes set with `OTEL_RESOURCE_ATTRIBUTES` take precedence.

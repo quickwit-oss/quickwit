@@ -36,6 +36,8 @@ mod metrics;
 mod otlp;
 pub mod prometheus;
 
+pub use otlp::NodeResourceAttributes;
+
 pub type EnvFilterReloadFn = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
 
 pub fn do_nothing_env_filter_reload_fn() -> EnvFilterReloadFn {
@@ -132,19 +134,26 @@ pub fn default_tracing_registry(
 /// The caller provides the tracing registry so binaries can add process-specific
 /// layers before OpenTelemetry layers are attached.
 ///
-/// `extra_resource_attributes` are added to the resource attached to OTLP signals. They have
-/// lower precedence than the node identity environment variables and `OTEL_RESOURCE_ATTRIBUTES`.
+/// `node_resource_attributes_opt` and `extra_resource_attributes` are added to the resource
+/// attached to OTLP signals. Without `node_resource_attributes_opt`, the node identity is read from
+/// the environment variables. `extra_resource_attributes` have lower precedence than the node
+/// identity and `OTEL_RESOURCE_ATTRIBUTES`.
 ///
 /// NOTE: this function must be called before any metric is emitted so metric handles
 /// are registered against the production recorder instead of a noop/default
 /// recorder.
 pub fn init_telemetry(
     service_version: &str,
+    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
     extra_resource_attributes: &[KeyValue],
     registry: impl Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 ) -> anyhow::Result<TelemetryHandle> {
     let otlp_config = otlp::OtlpExporterConfig::load_from_env();
-    let resource = otlp::quickwit_resource(service_version, extra_resource_attributes);
+    let resource = otlp::quickwit_resource(
+        service_version,
+        node_resource_attributes_opt,
+        extra_resource_attributes,
+    );
 
     let meter_provider = metrics::init_metrics_provider(resource.clone(), &otlp_config)?;
 
@@ -193,10 +202,15 @@ pub fn init_telemetry(
 /// Quickwit still needs to install its metrics recorder.
 pub fn init_meter_provider_only(
     service_version: &str,
+    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
     extra_resource_attributes: &[KeyValue],
 ) -> anyhow::Result<TelemetryHandle> {
     let otlp_config = otlp::OtlpExporterConfig::load_from_env();
-    let resource = otlp::quickwit_resource(service_version, extra_resource_attributes);
+    let resource = otlp::quickwit_resource(
+        service_version,
+        node_resource_attributes_opt,
+        extra_resource_attributes,
+    );
     let meter_provider = metrics::init_metrics_provider(resource, &otlp_config)?;
     Ok(TelemetryHandle {
         tracer_provider: None,

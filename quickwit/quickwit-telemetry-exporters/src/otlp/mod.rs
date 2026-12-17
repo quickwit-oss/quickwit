@@ -22,6 +22,7 @@ use std::time::Duration;
 
 pub(crate) use config::{OtlpExporterConfig, OtlpProtocol};
 use opentelemetry_otlp::RetryPolicy;
+pub use resource::NodeResourceAttributes;
 pub(crate) use resource::quickwit_resource;
 
 /// Common retry policy for OTLP exporters.

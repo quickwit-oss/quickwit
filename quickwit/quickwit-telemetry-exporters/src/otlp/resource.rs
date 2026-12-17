@@ -23,21 +23,52 @@ const CLUSTER_ID_ATTRIBUTE_KEY: &str = "quickwit.cluster_id";
 const NODE_ID_ATTRIBUTE_KEY: &str = "service.instance.id";
 const AVAILABILITY_ZONE_ATTRIBUTE_KEY: &str = "cloud.availability_zone";
 
-/// Maps the node identity environment variables to resource attribute keys. Telemetry is
-/// initialized before the node config is loaded, so only the environment variables are visible.
+/// Maps the node identity environment variables to resource attribute keys. Used when the node
+/// config could not be loaded before telemetry was initialized.
 const NODE_IDENTITY_ENV_KEYS: [(&str, &str); 3] = [
     ("QW_CLUSTER_ID", CLUSTER_ID_ATTRIBUTE_KEY),
     ("QW_NODE_ID", NODE_ID_ATTRIBUTE_KEY),
     ("QW_AVAILABILITY_ZONE", AVAILABILITY_ZONE_ATTRIBUTE_KEY),
 ];
 
-/// Builds the resource attached to all OTLP signals.
+/// Node resource attributes, read from the node config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeResourceAttributes {
+    pub cluster_id: String,
+    pub node_id: String,
+    pub availability_zone: Option<String>,
+}
+
+impl NodeResourceAttributes {
+    fn key_values(&self) -> Vec<KeyValue> {
+        let mut attributes = vec![
+            KeyValue::new(CLUSTER_ID_ATTRIBUTE_KEY, self.cluster_id.clone()),
+            KeyValue::new(NODE_ID_ATTRIBUTE_KEY, self.node_id.clone()),
+        ];
+        if let Some(availability_zone) = &self.availability_zone {
+            attributes.push(KeyValue::new(
+                AVAILABILITY_ZONE_ATTRIBUTE_KEY,
+                availability_zone.clone(),
+            ));
+        }
+        attributes
+    }
+}
+
+/// Builds the resource attached to all OTLP signals. Without `node_resource_attributes_opt`, the
+/// node identity is read from the environment variables.
 ///
-/// Precedence, from lowest to highest: `extra_attributes`, the node identity environment
-/// variables, `OTEL_RESOURCE_ATTRIBUTES`.
-pub(crate) fn quickwit_resource(service_version: &str, extra_attributes: &[KeyValue]) -> Resource {
-    let node_identity_attributes =
-        node_identity_attributes(|env_key| get_from_env_opt::<String>(env_key, false));
+/// Precedence, from lowest to highest: `extra_attributes`, the node identity,
+/// `OTEL_RESOURCE_ATTRIBUTES`.
+pub(crate) fn quickwit_resource(
+    service_version: &str,
+    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
+    extra_attributes: &[KeyValue],
+) -> Resource {
+    let node_identity_attributes = match node_resource_attributes_opt {
+        Some(node_resource_attributes) => node_resource_attributes.key_values(),
+        None => node_identity_attributes(|env_key| get_from_env_opt::<String>(env_key, false)),
+    };
     build_resource(
         service_version,
         extra_attributes,
@@ -121,6 +152,22 @@ mod tests {
             ]
         );
         assert!(node_identity_attributes(|_| None).is_empty());
+    }
+
+    #[test]
+    fn test_node_resource_attributes_key_values() {
+        let node_resource_attributes = NodeResourceAttributes {
+            cluster_id: "my-cluster".to_string(),
+            node_id: "my-node".to_string(),
+            availability_zone: None,
+        };
+        assert_eq!(
+            node_resource_attributes.key_values(),
+            vec![
+                KeyValue::new(CLUSTER_ID_ATTRIBUTE_KEY, "my-cluster"),
+                KeyValue::new(NODE_ID_ATTRIBUTE_KEY, "my-node"),
+            ]
+        );
     }
 
     #[test]
