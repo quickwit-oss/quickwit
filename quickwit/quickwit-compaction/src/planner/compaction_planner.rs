@@ -240,7 +240,9 @@ impl CompactionPlanner {
     }
 
     fn assign_tasks(&mut self, node_id: &NodeId, available_slots: u32) -> Vec<MergeTaskAssignment> {
-        let pending_merge_ops = self.state.pop_pending(available_slots as usize);
+        // Assign at most one task per RPC so each scan burst spreads evenly across compactors.
+        let max_tasks = (available_slots as usize).min(1);
+        let pending_merge_ops = self.state.pop_pending(max_tasks);
         let mut assignments = Vec::with_capacity(pending_merge_ops.len());
 
         for merge_op in pending_merge_ops {
@@ -689,6 +691,10 @@ mod tests {
         let (mut planner, _) = planner_with_pending_merges(&["s1", "s2", "s3", "s4"]).await;
         let node_id = NodeId::from_str("worker-1");
 
+        // Zero available slots yields no assignments.
+        let assignments = planner.assign_tasks(&node_id, 0);
+        assert!(assignments.is_empty());
+
         // Request only 1 slot.
         let assignments = planner.assign_tasks(&node_id, 1);
         assert_eq!(assignments.len(), 1);
@@ -696,6 +702,23 @@ mod tests {
         // The remaining operation is still pending.
         let assignments = planner.assign_tasks(&node_id, 10);
         assert_eq!(assignments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_assign_tasks_caps_to_one_per_rpc() {
+        // 6 splits with merge_factor=2 produces 3 merge operations.
+        let (mut planner, _) =
+            planner_with_pending_merges(&["s1", "s2", "s3", "s4", "s5", "s6"]).await;
+        let worker_a = NodeId::from_str("worker-a");
+        let worker_b = NodeId::from_str("worker-b");
+        let worker_c = NodeId::from_str("worker-c");
+
+        // Even when each worker advertises 10 slots, grants are capped at 1 per RPC
+        // so the burst spreads across workers.
+        assert_eq!(planner.assign_tasks(&worker_a, 10).len(), 1);
+        assert_eq!(planner.assign_tasks(&worker_b, 10).len(), 1);
+        assert_eq!(planner.assign_tasks(&worker_c, 10).len(), 1);
+        assert!(planner.assign_tasks(&worker_a, 10).is_empty());
     }
 
     #[tokio::test]
