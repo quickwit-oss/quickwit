@@ -15,12 +15,14 @@
 mod config;
 pub(crate) mod logs;
 pub(crate) mod metrics;
+mod resource;
 pub(crate) mod traces;
 
 use std::time::Duration;
 
-pub(crate) use config::{OtlpExporterConfig, OtlpProtocol, quickwit_resource};
+pub(crate) use config::{OtlpExporterConfig, OtlpProtocol};
 use opentelemetry_otlp::RetryPolicy;
+pub(crate) use resource::quickwit_resource;
 
 /// Common retry policy for OTLP exporters.
 ///

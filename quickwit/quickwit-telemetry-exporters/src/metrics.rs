@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use metrics_util::layers::FanoutBuilder;
+use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 
 use crate::otlp::OtlpExporterConfig;
 
 /// Sets up the global metrics recorder.
 pub(crate) fn init_metrics_provider(
-    service_version: &str,
+    resource: Resource,
     otlp_config: &OtlpExporterConfig,
 ) -> anyhow::Result<Option<SdkMeterProvider>> {
     quickwit_metrics::init_metrics_labels_env_var()?;
@@ -28,7 +29,7 @@ pub(crate) fn init_metrics_provider(
 
     let (recorder, meter_provider) = if otlp_config.is_enabled() {
         let (otlp_recorder, meter_provider) =
-            crate::otlp::metrics::build_recorder(service_version, otlp_config)?;
+            crate::otlp::metrics::build_recorder(resource, otlp_config)?;
         let recorder = FanoutBuilder::default()
             .add_recorder(prometheus_recorder)
             .add_recorder(otlp_recorder)

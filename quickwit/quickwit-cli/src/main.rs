@@ -94,7 +94,7 @@ fn init_telemetry(
     {
         if quickwit_common::get_bool_from_env(QW_ENABLE_TOKIO_CONSOLE_ENV_KEY, false) {
             let telemetry_handle =
-                quickwit_telemetry_exporters::init_meter_provider_only(service_version)?;
+                quickwit_telemetry_exporters::init_meter_provider_only(service_version, &[])?;
             console_subscriber::init();
             return Ok((
                 telemetry_handle,
@@ -110,7 +110,8 @@ fn init_telemetry(
     let (registry, env_filter_reload_fn) =
         quickwit_telemetry_exporters::default_tracing_registry(level, ansi_colors)?;
 
-    let telemetry_handle = quickwit_telemetry_exporters::init_telemetry(service_version, registry)?;
+    let telemetry_handle =
+        quickwit_telemetry_exporters::init_telemetry(service_version, &[], registry)?;
     Ok((telemetry_handle, env_filter_reload_fn))
 }
 

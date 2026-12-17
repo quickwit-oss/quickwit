@@ -20,3 +20,17 @@ Dashboards rely on a prometheus datasource fed with [Quickwit metrics](../refere
 ![Searchers Grafana Dashboard](../assets/images/screenshot-searchers-grafana-dashboard.png)
 
 ![Metastore Grafana Dashboard](../assets/images/screenshot-metastore-grafana-dashboard.png)
+
+## OpenTelemetry resource attributes
+
+When the OTLP exporter is enabled (`QW_ENABLE_OPENTELEMETRY_OTLP_EXPORTER=true`), Quickwit attaches the following resource attributes to its logs, metrics, and traces:
+
+| Attribute | Source |
+| --- | --- |
+| `service.name` | `quickwit` |
+| `service.version` | Quickwit version |
+| `quickwit.cluster_id` | `QW_CLUSTER_ID` |
+| `service.instance.id` | `QW_NODE_ID` |
+| `cloud.availability_zone` | `QW_AVAILABILITY_ZONE` |
+
+The node identity attributes are read from the environment variables only: values set in the node configuration file are not reflected. Attributes set with `OTEL_RESOURCE_ATTRIBUTES` take precedence.
