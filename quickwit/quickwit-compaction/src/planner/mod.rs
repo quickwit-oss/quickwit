@@ -109,12 +109,12 @@ impl PendingOperations {
         Some(pending)
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.inner.len()
     }
 
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
