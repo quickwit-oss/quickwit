@@ -604,9 +604,7 @@ async fn test_commit_force_searcher_only_router() {
     );
     let client = sandbox.rest_client(QuickwitService::Searcher);
     let index_id = "test_commit_force_searcher_only_router";
-    // `commit_timeout_secs` must stay strictly above the 30s completion deadline below.
-    // A natural commit inside that window would finish the request without Force publication
-    // reaching the searcher-only router, so the test would pass for the wrong reason.
+    // Keep the scheduled commit outside the 30s deadline so the test requires a forced commit.
     let index_config = format!(
         r#"
         version: 0.8
