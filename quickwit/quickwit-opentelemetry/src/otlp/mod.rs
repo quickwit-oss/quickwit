@@ -162,7 +162,6 @@ fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
-#[allow(clippy::result_large_err)]
 pub fn extract_otel_traces_index_id_patterns_from_metadata(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<Vec<String>, Status> {
@@ -191,7 +190,6 @@ pub fn extract_otel_traces_index_id_patterns_from_metadata(
     Ok(index_id_patterns)
 }
 
-#[allow(clippy::result_large_err)]
 pub(crate) fn extract_otel_index_id_from_metadata(
     metadata: &tonic::metadata::MetadataMap,
     otel_signal: OtelSignal,
@@ -219,6 +217,7 @@ pub async fn ingest_doc_batch_v2(
     index_id: String,
     doc_batch: DocBatchV2,
     commit_type: CommitType,
+    arrival_timestamp_millis: i64,
 ) -> Result<(), IngestServiceError> {
     let subrequest = IngestSubrequest {
         subrequest_id: 0,
@@ -229,6 +228,7 @@ pub async fn ingest_doc_batch_v2(
     let request = IngestRequestV2 {
         commit_type: commit_type.into(),
         subrequests: vec![subrequest],
+        arrival_timestamp_millis: Some(arrival_timestamp_millis),
     };
     let mut response = ingest_router.ingest(request).await?;
     let num_responses = response.successes.len() + response.failures.len();

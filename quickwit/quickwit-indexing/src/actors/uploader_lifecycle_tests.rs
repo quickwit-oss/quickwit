@@ -26,34 +26,34 @@ use super::*;
 use crate::merge_policy::NopMergePolicy;
 use crate::models::SplitAttrs;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_uploader_shutdown_waits_for_in_flight_upload() {
-    for kill in [false, true] {
-        assert_uploader_waits_for_upload(kill, false).await;
-    }
-}
-
 #[tokio::test]
-async fn test_uploader_panic_waits_for_in_flight_upload() {
+async fn test_uploader_shutdown_waits_for_in_flight_upload() {
+    assert_uploader_waits_for_upload(false, false).await;
+    assert_uploader_waits_for_upload(true, false).await;
     assert_uploader_waits_for_upload(false, true).await;
 }
 
-async fn assert_uploader_waits_for_upload(kill: bool, panic: bool) {
+async fn assert_uploader_waits_for_upload(kill: bool, expire: bool) {
     let universe = Universe::new();
     let (publisher, _inbox) = universe.create_test_mailbox::<Publisher>();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let finished = CancellationToken::new();
     let entered_clone = entered.clone();
     let release_clone = release.clone();
+    let finished_clone = finished.clone();
     let hold_stage = tower::layer::layer_fn(
         move |service: BoxService<StageSplitsRequest, EmptyResponse, MetastoreError>| {
             let entered = entered_clone.clone();
             let release = release_clone.clone();
+            let finished = finished_clone.clone();
             tower::service_fn(move |request| {
                 let service = service.clone();
                 let entered = entered.clone();
                 let release = release.clone();
+                let finished = finished.clone();
                 async move {
+                    let _finished = finished.drop_guard();
                     entered.notify_one();
                     release.notified().await;
                     service.oneshot(request).await
@@ -64,12 +64,14 @@ async fn assert_uploader_waits_for_upload(kill: bool, panic: bool) {
     let mut metastore = MockMetastoreService::new();
     metastore
         .expect_stage_splits()
-        .times(1)
+        .times(usize::from(!expire))
         .returning(|_| Ok(EmptyResponse {}));
     let metastore = MetastoreServiceClient::tower()
         .stack_stage_splits_layer(hold_stage)
         .build_from_mock(metastore);
     let storage = RamStorage::default();
+    let timeout = Duration::from_secs(30);
+    let upload_shutdown = UploadShutdown::new(timeout);
     let uploader = Uploader::new(
         UploaderType::IndexUploader,
         metastore,
@@ -79,7 +81,8 @@ async fn assert_uploader_waits_for_upload(kill: bool, panic: bool) {
         publisher.into(),
         4,
         EventBroker::default(),
-    );
+    )
+    .with_upload_shutdown(&upload_shutdown);
     let (mailbox, handle) = universe.spawn_builder().spawn(uploader);
     let batch = PackagedSplitBatch::new(
         vec![PackagedSplit {
@@ -102,29 +105,17 @@ async fn assert_uploader_waits_for_upload(kill: bool, panic: bool) {
             tags: Default::default(),
             hotcache_bytes: Vec::new(),
             split_files: Vec::new(),
+            split_stats: Default::default(),
         }],
-        None,
-        PublishLock::default(),
-        None,
-        Span::none(),
+        SplitBatchContext::default(),
     );
     mailbox.ask(batch).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
     let shutdown = async move {
-        if panic {
-            // A malformed batch panics after dispatching the first, held upload.
-            mailbox
-                .send_message(PackagedSplitBatch {
-                    splits: Vec::new(),
-                    checkpoint_delta_opt: None,
-                    publish_lock: PublishLock::default(),
-                    merge_task_opt: None,
-                    batch_parent_span: Span::none(),
-                })
-                .await
-                .unwrap();
+        if expire {
+            drop(mailbox);
             handle.join().await
         } else if kill {
             handle.kill().await
@@ -133,24 +124,39 @@ async fn assert_uploader_waits_for_upload(kill: bool, panic: bool) {
         }
     };
     tokio::pin!(shutdown);
-    let early_result = tokio::time::timeout(Duration::from_millis(100), &mut shutdown).await;
-    release.notify_one();
-    let returned_early = early_result.is_ok();
-    if !returned_early {
-        let (status, _) = tokio::time::timeout(Duration::from_secs(5), &mut shutdown)
-            .await
-            .unwrap();
-        if panic {
-            assert!(matches!(status, ActorExitStatus::Panicked), "{status:?}");
-        }
-    }
-    universe.quit().await;
     assert!(
-        !returned_early,
-        "shutdown returned while staging/uploading could still write"
+        time::timeout(Duration::from_millis(100), &mut shutdown)
+            .await
+            .is_err(),
+        "uploader exited while staging was still in flight"
     );
-    assert_eq!(
-        storage.list_files().await,
+
+    let _deadline = if expire {
+        Some(
+            upload_shutdown
+                .start_decommission(Instant::now() - timeout)
+                .1,
+        )
+    } else {
+        release.notify_one();
+        None
+    };
+    let (status, _) = time::timeout(Duration::from_secs(5), &mut shutdown)
+        .await
+        .unwrap();
+    if expire {
+        assert!(!status.is_success());
+    } else if kill {
+        assert!(matches!(status, ActorExitStatus::Killed));
+    } else {
+        assert!(matches!(status, ActorExitStatus::Quit));
+    }
+    assert!(finished.is_cancelled());
+    let expected_files = if expire {
+        Vec::new()
+    } else {
         vec![std::path::PathBuf::from("held-upload.split")]
-    );
+    };
+    assert_eq!(storage.list_files().await, expected_files);
+    universe.quit().await;
 }

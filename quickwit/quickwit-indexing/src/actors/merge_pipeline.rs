@@ -43,7 +43,7 @@ use super::merge_planner::RunFinalizeMergePolicyAndQuit;
 use super::{MergeExecutor, MergePlanner, MergeSplitDownloader, Packager};
 use crate::actors::indexing_pipeline::wait_duration_before_retry;
 use crate::actors::publisher::DisconnectMergePlanner;
-use crate::actors::{MergeSchedulerService, Publisher, Uploader, UploaderType};
+use crate::actors::{MergeSchedulerService, Publisher, UploadShutdown, Uploader, UploaderType};
 use crate::merge_policy::MergePolicy;
 use crate::metrics::{ACTOR_NAME, BACKPRESSURE_MICROS, ONGOING_MERGE_OPERATIONS};
 use crate::models::{MergeStatistics, SharedPublishToken};
@@ -103,6 +103,7 @@ struct Spawn {
 }
 
 pub struct MergePipeline {
+    upload_shutdown: UploadShutdown,
     params: MergePipelineParams,
     merge_planner_mailbox: Mailbox<MergePlanner>,
     merge_planner_inbox: Inbox<MergePlanner>,
@@ -151,6 +152,7 @@ impl MergePipeline {
         let (merge_planner_mailbox, merge_planner_inbox) = spawn_ctx
             .create_mailbox::<MergePlanner>("MergePlanner", MergePlanner::queue_capacity());
         Self {
+            upload_shutdown: UploadShutdown::default(),
             params,
             previous_generations_statistics: Default::default(),
             handles_opt: None,
@@ -163,6 +165,10 @@ impl MergePipeline {
         }
     }
 
+    pub(super) fn with_upload_shutdown(mut self, upload_shutdown: UploadShutdown) -> Self {
+        self.upload_shutdown = upload_shutdown;
+        self
+    }
     pub fn merge_planner_mailbox(&self) -> &Mailbox<MergePlanner> {
         &self.merge_planner_mailbox
     }
@@ -287,7 +293,8 @@ impl MergePipeline {
             merge_publisher_mailbox.into(),
             self.params.max_concurrent_split_uploads,
             self.params.event_broker.clone(),
-        );
+        )
+        .with_upload_shutdown(&self.upload_shutdown);
         let (merge_uploader_mailbox, merge_uploader_handle) = ctx
             .spawn_actor()
             .set_kill_switch(self.kill_switch.clone())

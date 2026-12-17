@@ -28,13 +28,30 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, Bytes};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use mrecordlog::MultiRecordLog;
-use quickwit_ingest::MRecord;
+use quickwit_ingest::{DEFAULT_WAL_PERSIST_POLICY, DocBatchV2Builder, MRecord};
+use quickwit_proto::types::DocUidGenerator;
 
 /// Representative document sizes (bytes): a small log line up to a large structured event.
 const DOC_SIZES: [usize; 4] = [128, 1_024, 8_192, 65_536];
 
 fn make_doc(size: usize) -> Bytes {
     Bytes::from(vec![b'x'; size])
+}
+
+/// A doc without arrival timestamp, encoded with header v0.
+fn doc_v0(doc: &Bytes) -> MRecord {
+    MRecord::Doc {
+        doc: doc.clone(),
+        arrival_timestamp_millis_opt: None,
+    }
+}
+
+/// A doc with an arrival timestamp, encoded with header v1.
+fn doc_v1(doc: &Bytes) -> MRecord {
+    MRecord::Doc {
+        doc: doc.clone(),
+        arrival_timestamp_millis_opt: Some(1_764_000_000_000),
+    }
 }
 
 /// Encodes a `Doc` and drains the result into a reused buffer, modelling the cost of producing the
@@ -47,11 +64,11 @@ fn bench_encode(criterion: &mut Criterion) {
 
     for doc_size in DOC_SIZES {
         let doc = make_doc(doc_size);
-        group.throughput(Throughput::Bytes(doc_size as u64));
+        group.throughput(Throughput::BytesDecimal(doc_size as u64));
 
         group.bench_with_input(BenchmarkId::new("v0", doc_size), &doc, |bencher, doc| {
             bencher.iter(|| {
-                let mut encoded = MRecord::Doc(doc.clone()).encode();
+                let mut encoded = doc_v0(doc).encode();
                 sink.clear();
                 sink.put(&mut encoded);
                 black_box(&sink);
@@ -60,7 +77,7 @@ fn bench_encode(criterion: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("v1", doc_size), &doc, |bencher, doc| {
             bencher.iter(|| {
-                let encoded = MRecord::Doc(doc.clone()).encode_v1();
+                let encoded = doc_v1(doc).encode_v1();
                 sink.clear();
                 sink.put_slice(&encoded);
                 black_box(&sink);
@@ -77,10 +94,10 @@ fn bench_decode(criterion: &mut Criterion) {
 
     for doc_size in DOC_SIZES {
         let doc = make_doc(doc_size);
-        group.throughput(Throughput::Bytes(doc_size as u64));
+        group.throughput(Throughput::BytesDecimal(doc_size as u64));
 
         let mut v0_buf: Vec<u8> = Vec::new();
-        v0_buf.put(MRecord::Doc(doc.clone()).encode());
+        v0_buf.put(doc_v0(&doc).encode());
         let v0_bytes = Bytes::from(v0_buf);
         group.bench_with_input(
             BenchmarkId::new("v0", doc_size),
@@ -90,7 +107,7 @@ fn bench_decode(criterion: &mut Criterion) {
             },
         );
 
-        let v1_bytes = MRecord::Doc(doc.clone()).encode_v1();
+        let v1_bytes = doc_v1(&doc).encode_v1();
         group.bench_with_input(
             BenchmarkId::new("v1", doc_size),
             &v1_bytes,
@@ -122,12 +139,13 @@ fn make_batch() -> (Vec<Bytes>, u64) {
     (docs, total_bytes)
 }
 
-/// Opens a fresh WAL backed by a temporary directory, using the same persist policy as production
-/// (`PersistPolicy::Always(PersistAction::Flush)`, the default of `MultiRecordLog::open`). The
-/// returned `TempDir` must be kept alive for the lifetime of the WAL.
+/// Opens a fresh WAL backed by a temporary directory, using the production persist policy
+/// (`DEFAULT_WAL_PERSIST_POLICY`). The returned `TempDir` must be kept alive for the lifetime of
+/// the WAL.
 fn open_bench_wal() -> (tempfile::TempDir, MultiRecordLog) {
     let tempdir = tempfile::tempdir().expect("failed to create temp dir");
-    let mut wal = MultiRecordLog::open(tempdir.path()).expect("failed to open WAL");
+    let mut wal = MultiRecordLog::open_with_prefs(tempdir.path(), DEFAULT_WAL_PERSIST_POLICY)
+        .expect("failed to open WAL");
     wal.create_queue(BENCH_QUEUE)
         .expect("failed to create queue");
     (tempdir, wal)
@@ -139,7 +157,7 @@ fn open_bench_wal() -> (tempfile::TempDir, MultiRecordLog) {
 fn bench_append_batch(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("mrecord_append_batch");
     let (docs, total_bytes) = make_batch();
-    group.throughput(Throughput::Bytes(total_bytes));
+    group.throughput(Throughput::BytesDecimal(total_bytes));
     // The WAL is re-created (untimed) on every iteration, so keep the iteration count modest.
     group.sample_size(20);
 
@@ -149,7 +167,7 @@ fn bench_append_batch(criterion: &mut Criterion) {
             for _ in 0..iters {
                 let (_tempdir, mut wal) = open_bench_wal();
                 let start = Instant::now();
-                let encoded_mrecords = docs.iter().map(|doc| MRecord::Doc(doc.clone()).encode());
+                let encoded_mrecords = docs.iter().map(|doc| doc_v0(doc).encode());
                 let outcome = wal
                     .append_records(BENCH_QUEUE, None, encoded_mrecords)
                     .expect("failed to append records");
@@ -166,7 +184,7 @@ fn bench_append_batch(criterion: &mut Criterion) {
             for _ in 0..iters {
                 let (_tempdir, mut wal) = open_bench_wal();
                 let start = Instant::now();
-                let encoded_mrecords = docs.iter().map(|doc| MRecord::Doc(doc.clone()).encode_v1());
+                let encoded_mrecords = docs.iter().map(|doc| doc_v1(doc).encode_v1());
                 let outcome = wal
                     .append_records(BENCH_QUEUE, None, encoded_mrecords)
                     .expect("failed to append records");
@@ -180,5 +198,44 @@ fn bench_append_batch(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_encode, bench_decode, bench_append_batch);
+fn bench_doc_batch_builder(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("doc_batch_v2_builder");
+    let docs: Vec<Bytes> = (0..10_000)
+        .map(|index| make_doc(BATCH_DOC_SIZES[index % BATCH_DOC_SIZES.len()]))
+        .collect();
+    let total_bytes: usize = docs.iter().map(Bytes::len).sum();
+    group.throughput(Throughput::BytesDecimal(total_bytes as u64));
+
+    group.bench_function("default", |bencher| {
+        bencher.iter(|| {
+            let mut builder = DocBatchV2Builder::default();
+            let mut doc_uid_generator = DocUidGenerator::default();
+            for doc in &docs {
+                builder.add_doc(doc_uid_generator.next_doc_uid(), doc);
+            }
+            black_box(builder.build())
+        });
+    });
+
+    group.bench_function("preallocated", |bencher| {
+        bencher.iter(|| {
+            let mut builder = DocBatchV2Builder::with_capacity(total_bytes);
+            let mut doc_uid_generator = DocUidGenerator::default();
+            for doc in &docs {
+                builder.add_doc(doc_uid_generator.next_doc_uid(), doc);
+            }
+            black_box(builder.build())
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_encode,
+    bench_decode,
+    bench_append_batch,
+    bench_doc_batch_builder
+);
 criterion_main!(benches);

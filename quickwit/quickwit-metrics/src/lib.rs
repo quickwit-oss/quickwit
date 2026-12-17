@@ -34,8 +34,10 @@
 //! ### 1. Declare metrics as lazy statics
 //!
 //! Each metric is defined once, typically at module level, wrapped in a
-//! [`LazyLock`](std::sync::LazyLock). The macro registers the metric with
-//! the current recorder on first access and returns a typed handle.
+//! [`LazyLock`](std::sync::LazyLock). The macro creates and caches a typed
+//! handle on first access; registration with the active recorder is deferred
+//! until the first write/observation (or until a [`GaugeGuard`] /
+//! [`HistogramTimer`] is constructed).
 //!
 //! ```rust,ignore
 //! use quickwit_metrics::*;
@@ -100,8 +102,11 @@
 //! ### 4. Install a recorder and initialize descriptions
 //!
 //! At the start of `main`, install a recorder (e.g. Prometheus) **before**
-//! any metric is accessed. Then call [`describe_metrics()`] to push all descriptions
-//! to the recorder. For histograms, iterate over
+//! any metric is first written/observed (or before creating a [`GaugeGuard`]
+//! or [`HistogramTimer`]). Accessing a handle or reading its shadow value
+//! via `get()` does not bind it to a recorder. Then call
+//! [`describe_metrics()`] to push all descriptions to the recorder. For
+//! histograms, iterate over
 //! histogram entries collected by [`inventory`] to configure
 //! per-metric bucket boundaries on the exporter.
 //!
@@ -199,7 +204,6 @@
 //!           │             │       │               │
 //!           │             │       ▼               │
 //!           │             │  build metrics::Key   │
-//!           │             │  register w/ recorder │
 //!           │             │  create Arc<Inner>    │
 //!           │             │  insert into DashMap  │
 //!           │             │       │               │
@@ -251,7 +255,11 @@
 //! changed since last call), the macro computes a cheap `u64` hash from the
 //! label name/value pairs and probes the shared `DashMap`. If the entry
 //! exists, it `Arc::clone`s and populates L1. Only on a full L2 miss does
-//! it construct the `metrics::Key`, register with the recorder, and insert.
+//! it construct the `metrics::Key`, allocate `Arc<Inner>` with an empty
+//! `OnceLock` recorder handle, and insert. Actual recorder registration is
+//! deferred until the first write/observation (or eagerly on
+//! [`GaugeGuard::new`] / [`HistogramTimer::new`]), permanently binding the
+//! handle to whichever [`metrics::Recorder`] is active at that point.
 //!
 //! Per-label hashes (via `FxHasher`) are combined with wrapping addition
 //! (mod 2^64), which is both **commutative** (order-independent) and

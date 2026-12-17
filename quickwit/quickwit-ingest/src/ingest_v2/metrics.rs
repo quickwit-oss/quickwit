@@ -113,6 +113,14 @@ pub(super) static RESET_SHARDS_OPERATIONS_TOTAL: LazyCounter = lazy_counter!(
         subsystem: "ingest",
 );
 
+pub(super) static RESET_SHARDS_UNSAFE_DELETES_TOTAL: LazyCounter = lazy_counter!(
+        name: "reset_shards_unsafe_deletes_total",
+        description: "Total number of shards the control plane advised deleting while they held \
+                      unpublished data or were open and not empty. These shards are closed \
+                      instead of deleted.",
+        subsystem: "ingest",
+);
+
 static SHARDS: LazyGauge = lazy_gauge!(
         name: "shards",
         description: "Number of shards hosted by the ingester.",
@@ -234,3 +242,45 @@ pub(super) fn report_wal_usage(
             .set(wal_usage.memory_used_bytes as f64 / memory_capacity.as_u64() as f64);
     }
 }
+
+static PERSIST_SUBREQUESTS_TOTAL: LazyCounter = lazy_counter!(
+        name: "persist_subrequests_total",
+        description: "Number of persist subrequests processed by the ingester, by result and failure reason.",
+        subsystem: "ingest",
+);
+
+pub(super) static PERSIST_SUBREQUESTS_SUCCESS: LazyCounter =
+    lazy_counter!(parent: PERSIST_SUBREQUESTS_TOTAL, "result" => "success");
+
+pub(super) static PERSIST_SUBREQUESTS_FAILURE_UNSPECIFIED: LazyCounter = lazy_counter!(parent: PERSIST_SUBREQUESTS_TOTAL, "result" => "failure", "reason" => "unspecified");
+
+pub(super) static PERSIST_SUBREQUESTS_FAILURE_WAL_FULL: LazyCounter =
+    lazy_counter!(parent: PERSIST_SUBREQUESTS_TOTAL, "result" => "failure", "reason" => "wal_full");
+
+pub(super) static PERSIST_SUBREQUESTS_FAILURE_TIMEOUT: LazyCounter =
+    lazy_counter!(parent: PERSIST_SUBREQUESTS_TOTAL, "result" => "failure", "reason" => "timeout");
+
+pub(super) static PERSIST_SUBREQUESTS_FAILURE_NO_SHARDS_AVAILABLE: LazyCounter = lazy_counter!(
+    parent: PERSIST_SUBREQUESTS_TOTAL,
+    "result" => "failure",
+    "reason" => "no_shards_available"
+);
+
+pub(super) static PERSIST_SUBREQUESTS_FAILURE_NODE_UNAVAILABLE: LazyCounter = lazy_counter!(
+    parent: PERSIST_SUBREQUESTS_TOTAL,
+    "result" => "failure",
+    "reason" => "node_unavailable"
+);
+
+pub(super) static FETCH_TASKS: LazyGauge = lazy_gauge!(
+        name: "fetch_tasks",
+        description: "Number of fetch stream tasks running on the ingester.",
+        subsystem: "ingest",
+);
+
+pub(super) static TIME_TO_FETCH_SECS: LazyHistogram = lazy_histogram!(
+        name: "time_to_fetch_secs",
+        description: "Time from a fetch stream task starting to wait for new data on its shard to reading the next batch, in seconds.",
+        subsystem: "ingest",
+        buckets: exponential_buckets(0.0001, 2.0, 17).unwrap(),
+);

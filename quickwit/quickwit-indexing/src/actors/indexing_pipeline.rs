@@ -22,6 +22,7 @@ use quickwit_actors::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, HEARTBEAT, Handler, Health, Mailbox,
     QueueCapacity, Supervisable,
 };
+use quickwit_common::metrics::index_label;
 use quickwit_common::pubsub::EventBroker;
 use quickwit_common::temp_dir::TempDirectory;
 use quickwit_common::{KillSwitch, io};
@@ -39,7 +40,7 @@ use tracing::{debug, error, info, instrument, warn};
 use super::{DocProcessor, IndexSerializer, Indexer, MergePlanner, Packager};
 use crate::SplitsUpdateMailbox;
 use crate::actors::sequencer::Sequencer;
-use crate::actors::uploader::UploaderType;
+use crate::actors::uploader::{UploadShutdown, UploaderType};
 use crate::actors::{Publisher, Uploader};
 use crate::docs_clustering::Fingerprinter;
 use crate::merge_policy::MergePolicy;
@@ -108,6 +109,7 @@ impl IndexingPipelineHandles {
 }
 
 pub struct IndexingPipeline {
+    upload_shutdown: UploadShutdown,
     params: IndexingPipelineParams,
     previous_generations_statistics: IndexingStatistics,
     statistics: IndexingStatistics,
@@ -158,10 +160,12 @@ impl Actor for IndexingPipeline {
 
 impl IndexingPipeline {
     pub fn new(params: IndexingPipelineParams) -> Self {
-        let indexing_pipelines_gauge = gauge!(parent: INDEXING_PIPELINES, "index" => params.pipeline_id.index_uid.index_id.clone());
+        let index_label = index_label(&params.pipeline_id.index_uid.index_id).to_string();
+        let indexing_pipelines_gauge = gauge!(parent: INDEXING_PIPELINES, "index" => index_label);
         let indexing_pipelines_gauge_guard = GaugeGuard::new(&indexing_pipelines_gauge, 1.0);
         let params_fingerprint = params.params_fingerprint;
         IndexingPipeline {
+            upload_shutdown: UploadShutdown::default(),
             params,
             previous_generations_statistics: Default::default(),
             handles_opt: None,
@@ -175,6 +179,11 @@ impl IndexingPipeline {
             publish_token: SharedPublishToken::default(),
             _indexing_pipelines_gauge_guard: indexing_pipelines_gauge_guard,
         }
+    }
+
+    pub(super) fn with_upload_shutdown(mut self, upload_shutdown: UploadShutdown) -> Self {
+        self.upload_shutdown = upload_shutdown;
+        self
     }
 
     fn supervisables(&self) -> Vec<&dyn Supervisable> {
@@ -369,7 +378,8 @@ impl IndexingPipeline {
             SplitsUpdateMailbox::Sequencer(sequencer_mailbox),
             self.params.max_concurrent_split_uploads_index,
             self.params.event_broker.clone(),
-        );
+        )
+        .with_upload_shutdown(&self.upload_shutdown);
         let (uploader_mailbox, uploader_handle) = ctx
             .spawn_actor()
             .set_backpressure_micros_counter(counter!(parent: BACKPRESSURE_MICROS, labels: [label_values!(ACTOR_NAME => "uploader")]))
@@ -445,6 +455,7 @@ impl IndexingPipeline {
             .spawn_actor()
             .set_mailboxes(source_mailbox, source_inbox)
             .set_kill_switch(self.kill_switch.clone())
+            .set_backpressure_micros_counter(counter!(parent: BACKPRESSURE_MICROS, labels: [label_values!(ACTOR_NAME => "source")]))
             .spawn(actor_source);
         let assign_shards_message = AssignShards(Assignment {
             shard_ids: self.shard_ids.clone(),

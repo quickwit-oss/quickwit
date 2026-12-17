@@ -7,6 +7,11 @@ pub struct IngestRequestV2 {
     pub subrequests: ::prost::alloc::vec::Vec<IngestSubrequest>,
     #[prost(enumeration = "super::CommitTypeV2", tag = "2")]
     pub commit_type: i32,
+    /// Time at which the ingest API handler (REST, Elasticsearch bulk, OTLP)
+    /// received the request, in milliseconds since the Unix epoch. Ingesters use
+    /// their own clock when absent.
+    #[prost(int64, optional, tag = "3")]
+    pub arrival_timestamp_millis: ::core::option::Option<i64>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, ::prost::Message)]

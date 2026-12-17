@@ -48,4 +48,4 @@ pub use packager::Packager;
 pub use publisher::{Publisher, PublisherCounters, PublisherType};
 pub use quickwit_proto::indexing::IndexingError;
 pub use sequencer::Sequencer;
-pub use uploader::{SplitsUpdateMailbox, Uploader, UploaderCounters, UploaderType};
+pub use uploader::{SplitsUpdateMailbox, UploadShutdown, Uploader, UploaderCounters, UploaderType};

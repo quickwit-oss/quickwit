@@ -15,6 +15,7 @@
 use async_trait::async_trait;
 use itertools::Itertools;
 use quickwit_common::rand::append_random_suffix;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::{IndexConfig, SourceConfig};
 use quickwit_proto::compatibility_shard_update_timestamp;
 use quickwit_proto::ingest::{Shard, ShardState};
@@ -24,7 +25,6 @@ use quickwit_proto::metastore::{
     OpenShardsRequest, PruneShardsRequest, PublishSplitsRequest,
 };
 use quickwit_proto::types::{DocMappingUid, IndexUid, Position, PublishToken, ShardId, SourceId};
-use time::OffsetDateTime;
 
 use super::DefaultForTest;
 use crate::checkpoint::{IndexCheckpointDelta, PartitionId, SourceCheckpointDelta};
@@ -685,7 +685,7 @@ pub async fn test_metastore_prune_shards<
     )
     .await;
 
-    let now_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let now_timestamp = now_unix_timestamp_secs();
     let oldest_shard_age = 10000u32;
 
     // Create shards with timestamp intervals of 100s starting from

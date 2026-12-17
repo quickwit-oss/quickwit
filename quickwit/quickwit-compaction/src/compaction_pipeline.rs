@@ -26,7 +26,8 @@ use quickwit_common::temp_dir::TempDirectory;
 use quickwit_config::RetentionPolicy;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_indexing::actors::{
-    MergeExecutor, MergeSplitDownloader, Packager, Publisher, Uploader, UploaderType,
+    MergeExecutor, MergeSplitDownloader, Packager, Publisher, UploadShutdown, Uploader,
+    UploaderType,
 };
 use quickwit_indexing::merge_policy::{MergeOperation, MergeSource};
 use quickwit_indexing::models::SharedPublishToken;
@@ -115,6 +116,7 @@ pub struct CompactionPipeline {
     event_broker: EventBroker,
     merge_execution_semaphore: Arc<Semaphore>,
     pipeline_start: Option<Instant>,
+    upload_shutdown: UploadShutdown,
 }
 
 impl CompactionPipeline {
@@ -133,6 +135,7 @@ impl CompactionPipeline {
         max_concurrent_split_uploads: NonZeroUsize,
         event_broker: EventBroker,
         merge_execution_semaphore: Arc<Semaphore>,
+        upload_shutdown: UploadShutdown,
     ) -> Self {
         CompactionPipeline {
             task_id,
@@ -152,6 +155,7 @@ impl CompactionPipeline {
             event_broker,
             merge_execution_semaphore,
             pipeline_start: None,
+            upload_shutdown,
         }
     }
 
@@ -307,7 +311,8 @@ impl CompactionPipeline {
             SplitsUpdateMailbox::from(merge_publisher_mailbox),
             self.max_concurrent_split_uploads.get(),
             self.event_broker.clone(),
-        );
+        )
+        .with_upload_shutdown(&self.upload_shutdown);
         let (merge_uploader_mailbox, merge_uploader_handle) = spawn_ctx
             .spawn_builder()
             .set_kill_switch(self.kill_switch.child())
@@ -392,7 +397,7 @@ pub(crate) mod tests {
     use quickwit_storage::RamStorage;
     use tokio::sync::Semaphore;
 
-    use super::{CompactionPipeline, PipelineStatus};
+    use super::{CompactionPipeline, PipelineStatus, UploadShutdown};
 
     pub fn test_pipeline(task_id: &str, split_ids: &[&str]) -> CompactionPipeline {
         let storage = Arc::new(RamStorage::default());
@@ -422,6 +427,7 @@ pub(crate) mod tests {
             NonZeroUsize::new(2).unwrap(),
             EventBroker::default(),
             Arc::new(Semaphore::new(2)),
+            UploadShutdown::default(),
         )
     }
 

@@ -197,6 +197,10 @@ impl CacheMetrics {
     pub fn for_component(component_name: &str) -> Self {
         let component_name = component_name.to_string();
         let labels = label_values!(COMPONENT_NAME => component_name.clone());
+        let evict_num_items = counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]);
+        let evict_num_bytes = counter!(parent: CACHE_EVICT_BYTES, labels: [labels]);
+        evict_num_items.inc_by(0);
+        evict_num_bytes.inc_by(0);
         CacheMetrics {
             component_name,
             cache_metrics: SingleCacheMetrics {
@@ -205,10 +209,21 @@ impl CacheMetrics {
                 hits_num_items: counter!(parent: CACHE_HITS_TOTAL, labels: [labels]),
                 hits_num_bytes: counter!(parent: CACHE_HITS_BYTES, labels: [labels]),
                 misses_num_items: counter!(parent: CACHE_MISSES_TOTAL, labels: [labels]),
-                evict_num_items: counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]),
-                evict_num_bytes: counter!(parent: CACHE_EVICT_BYTES, labels: [labels]),
+                evict_num_items,
+                evict_num_bytes,
             },
             virtual_caches_metrics: RwLock::default(),
+        }
+    }
+
+    /// Record a lookup, supplying the payload length for a hit.
+    pub fn record_get(&self, num_bytes: Option<usize>) {
+        match num_bytes {
+            Some(num_bytes) => {
+                self.cache_metrics.hits_num_items.inc();
+                self.cache_metrics.hits_num_bytes.inc_by(num_bytes as u64);
+            }
+            None => self.cache_metrics.misses_num_items.inc(),
         }
     }
 
@@ -225,7 +240,7 @@ impl CacheMetrics {
         let labels = label_values!(
             COMPONENT_CAPACITY_POLICY =>
             self.component_name.clone(),
-            config.capacity().as_u64().to_string(),
+            config.memory_capacity().as_u64().to_string(),
             config.policy().to_string(),
         );
         let new_virtual_cache_metrics = SingleCacheMetrics {
@@ -330,9 +345,6 @@ static VIRTUAL_CACHE_EVICT_BYTES: LazyCounter = lazy_counter!(
         description: "Number of cache entry evicted in bytes by component",
         subsystem: "cache",
 );
-
-pub(crate) static FAST_FIELD_CACHE: LazyLock<CacheMetrics> =
-    LazyLock::new(|| CacheMetrics::for_component("fastfields"));
 
 pub(crate) static FD_CACHE_METRICS: LazyLock<CacheMetrics> =
     LazyLock::new(|| CacheMetrics::for_component("fd"));

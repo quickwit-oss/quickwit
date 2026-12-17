@@ -59,6 +59,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use super::merge_pipeline::{MergePipeline, MergePipelineParams};
+use super::uploader::UploadShutdown;
 use super::{FinishPendingMergesAndShutdownPipeline, MergePlanner, MergeSchedulerService};
 use crate::docs_clustering::Fingerprinter;
 use crate::models::{DetachIndexingPipeline, DetachMergePipeline, ObservePipeline, SpawnPipeline};
@@ -123,6 +124,7 @@ pub struct IndexingService {
     indexing_io_throughput_limiter_opt: Option<io::Limiter>,
     merge_io_throughput_limiter_opt: Option<io::Limiter>,
     event_broker: EventBroker,
+    upload_shutdown: UploadShutdown,
 }
 
 impl Debug for IndexingService {
@@ -185,7 +187,13 @@ impl IndexingService {
             merge_io_throughput_limiter_opt,
             cooperative_indexing_permits,
             event_broker,
+            upload_shutdown: UploadShutdown::default(),
         })
+    }
+
+    pub(crate) fn with_upload_shutdown(mut self, upload_shutdown: UploadShutdown) -> Self {
+        self.upload_shutdown = upload_shutdown;
+        self
     }
 
     async fn detach_indexing_pipeline(
@@ -406,7 +414,8 @@ impl IndexingService {
             params_fingerprint,
             event_broker: self.event_broker.clone(),
         };
-        let pipeline = IndexingPipeline::new(pipeline_params);
+        let pipeline = IndexingPipeline::new(pipeline_params)
+            .with_upload_shutdown(self.upload_shutdown.clone());
         let (mailbox, handle) = ctx.spawn_actor().spawn(pipeline);
         Ok(IndexingPipelineHandle {
             pipeline_id: indexing_pipeline_id,
@@ -617,7 +626,8 @@ impl IndexingService {
         }
         let merge_pipeline_id = merge_pipeline_params.pipeline_id.clone();
         let merge_pipeline =
-            MergePipeline::new(merge_pipeline_params, immature_splits_opt, ctx.spawn_ctx());
+            MergePipeline::new(merge_pipeline_params, immature_splits_opt, ctx.spawn_ctx())
+                .with_upload_shutdown(self.upload_shutdown.clone());
         let merge_planner_mailbox = merge_pipeline.merge_planner_mailbox().clone();
         let (_pipeline_mailbox, pipeline_handle) = ctx.spawn_actor().spawn(merge_pipeline);
         let merge_pipeline_handle = MergePipelineHandle {

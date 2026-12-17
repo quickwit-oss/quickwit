@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use metrics::CounterFn;
@@ -30,38 +30,35 @@ static COUNTERS: LazyLock<DashMap<u64, Arc<CounterInner>>> = LazyLock::new(DashM
 /// Looks up or creates a `Counter` in the global `COUNTERS` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the
+/// process; the recorder handle is registered lazily on first write.
 ///
 /// # Recorder-binding invariant
 ///
 /// The `metrics::Counter` handle returned by `register_counter` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent increments.
+/// lazily initialized on the **first mutation** (`increment` or
+/// `absolute`) and permanently bound to whichever [`metrics::Recorder`]
+/// is active at that time. Constructing a [`Counter`] inside
+/// `with_local_recorder` and mutating it after leaving that scope binds
+/// it to the outer recorder; mutating before the production recorder is
+/// installed binds it to the noop default and silently discards
+/// subsequent increments.
 ///
-/// **Callers must ensure that the global recorder is installed before
-/// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Counter>` is forced.
+/// **Callers must ensure that the intended recorder is active before
+/// any counter is first mutated.** In Quickwit this is guaranteed by
+/// `init_telemetry()` running before any service records metrics.
 ///
 /// Prefer the `counter!` macro over calling this directly.
 #[doc(hidden)]
 pub fn __counter_get_or_register(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static MetricInfo,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Counter {
     let counter_arc = COUNTERS
         .entry(hash)
         .or_insert_with(|| {
-            let (info, key, metadata) = build();
-            let recorder_counter =
-                metrics::with_recorder(|recorder| recorder.register_counter(&key, &metadata));
-            Arc::new(CounterInner::new(hash, info, key, recorder_counter))
+            let (info, key) = build();
+            Arc::new(CounterInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -77,8 +74,9 @@ struct CounterInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided counter handle for the actual recording backend.
-    inner: metrics::Counter,
+    /// Recorder-provided counter handle, lazily registered on first mutation
+    /// so parent-only handles never emit phantom zero series.
+    inner: OnceLock<metrics::Counter>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicU64,
@@ -92,7 +90,7 @@ impl CounterInner {
         hash: u64,
         info: &'static MetricInfo,
         key: metrics::Key,
-        inner: metrics::Counter,
+        inner: OnceLock<metrics::Counter>,
     ) -> Self {
         Self {
             info,
@@ -104,7 +102,8 @@ impl CounterInner {
     }
 }
 
-/// A registered counter metric backed by [`metrics::Counter`].
+/// A counter metric backed by [`metrics::Counter`], lazily registered
+/// with the active recorder on first mutation.
 ///
 /// Created via the `counter!` macro, either as a base declaration with
 /// static labels or as a child that extends a parent's labels at runtime.
@@ -153,7 +152,12 @@ impl Counter {
         key: metrics::Key,
         inner: metrics::Counter,
     ) -> Self {
-        Self(Arc::new(CounterInner::new(hash, info, key, inner)))
+        Self(Arc::new(CounterInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -172,10 +176,19 @@ impl Counter {
         &self.0.key
     }
 
+    #[inline]
+    fn recorder_handle(&self) -> &metrics::Counter {
+        self.0.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_counter(&self.0.key, self.0.info.metadata)
+            })
+        })
+    }
+
     /// Adds `value` to the counter and its shadow atomic.
     pub fn inc_by(&self, value: u64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.recorder_handle().increment(value);
     }
 
     /// Increments the counter by 1 and its shadow atomic.
@@ -190,7 +203,7 @@ impl Counter {
     /// the current one, preserving counter monotonicity.
     pub fn absolute(&self, value: u64) {
         self.0.shadow.fetch_max(value, Ordering::Relaxed);
-        self.0.inner.absolute(value);
+        self.recorder_handle().absolute(value);
     }
 
     /// Returns the current counter value from the shadow atomic.
@@ -213,7 +226,12 @@ impl Counter {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local counters never enter the DashMap.
-        let inner = CounterInner::new(0, &INFO, KEY.clone(), metrics::Counter::noop());
+        let inner = CounterInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Counter::noop()),
+        );
         Counter(Arc::new(inner))
     }
 }
@@ -379,7 +397,8 @@ macro_rules! counter {
 
 /// A lazily-initialized [`Counter`].
 ///
-/// The counter is registered with the recorder on first access.
+/// The handle is initialized on first access and registered with the
+/// active recorder on first mutation.
 /// See [`lazy_counter!`][macro@crate::lazy_counter] for the recommended way to construct this type.
 pub type LazyCounter = LazyLock<Counter>;
 

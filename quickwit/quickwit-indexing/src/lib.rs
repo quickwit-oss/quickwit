@@ -45,6 +45,7 @@ pub mod docs_clustering;
 pub mod merge_policy;
 mod metrics;
 pub mod models;
+mod no_fsync_mmap_directory;
 pub mod source;
 #[cfg(test)]
 mod split_recovery_tests;
@@ -76,6 +77,7 @@ pub async fn start_indexing_service(
     event_broker: EventBroker,
     merge_scheduler_mailbox_opt: Option<Mailbox<MergeSchedulerService>>,
     indexing_split_cache: Arc<IndexingSplitCache>,
+    upload_shutdown: actors::UploadShutdown,
 ) -> anyhow::Result<Mailbox<IndexingService>> {
     info!("starting indexer service");
     let ingest_api_service_mailbox = universe.get_one::<IngestApiService>();
@@ -98,7 +100,8 @@ pub async fn start_indexing_service(
         indexing_split_cache,
         fingerprinter_opt,
     )
-    .await?;
+    .await?
+    .with_upload_shutdown(upload_shutdown);
     let (indexing_service, _) = universe.spawn_builder().spawn(indexing_service);
     Ok(indexing_service)
 }

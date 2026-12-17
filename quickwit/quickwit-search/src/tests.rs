@@ -17,13 +17,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use assert_json_diff::{assert_json_eq, assert_json_include};
+use bytesize::ByteSize;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::SearcherConfig;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
 use quickwit_indexing::TestSandbox;
 use quickwit_proto::search::{
-    CountHits, LeafListTermsResponse, ListTermsRequest, SearchRequest, SortByValue, SortField,
-    SortOrder, SortValue, TraceId,
+    CalculatedField, CountHits, LeafListTermsResponse, LeafSearchResponse, ListTermsRequest,
+    SearchRequest, SortByValue, SortField, SortOrder, SortValue, TraceId,
 };
 use quickwit_query::query_ast::{
     BoolQuery, HitSet, PredicateCache, QueryAst, RangeQuery, qast_helper, qast_json_helper,
@@ -31,7 +33,6 @@ use quickwit_query::query_ast::{
 };
 use serde_json::{Value as JsonValue, json};
 use tantivy::schema::OwnedValue as TantivyValue;
-use tantivy::time::OffsetDateTime;
 use tantivy::{DocSet, Term};
 
 use self::leaf::single_doc_mapping_leaf_search;
@@ -347,7 +348,7 @@ async fn test_single_node_filtering() -> anyhow::Result<()> {
     .await?;
 
     let mut docs = Vec::new();
-    let start_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let start_timestamp = now_unix_timestamp_secs();
     for i in 0..30 {
         let body = format!("info @ t:{}", i + 1);
         docs.push(json!({"body": body, "ts": start_timestamp + i + 1}));
@@ -453,7 +454,7 @@ async fn test_single_node_without_timestamp_with_query_start_timestamp_enabled()
     .await?;
 
     let mut docs = Vec::new();
-    let start_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let start_timestamp = now_unix_timestamp_secs();
     for i in 0..30 {
         let body = format!("info @ t:{}", i + 1);
         docs.push(json!({ "body": body }));
@@ -793,6 +794,196 @@ async fn test_sort_by_static_and_dynamic_field() {
 }
 
 #[tokio::test]
+async fn test_sort_by_tie_breaker() {
+    let index_id = "sort_by_tie_breaker".to_string();
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+              - name: tie_breaker
+                type: tie_breaker
+            "#;
+    let test_sandbox = TestSandbox::create(&index_id, doc_mapping_yaml, "{}", &["body"])
+        .await
+        .unwrap();
+    // Each call creates a separate split. The value supplied for `tie_breaker` is ignored.
+    test_sandbox
+        .add_documents(vec![
+            json!({"body": "a", "tie_breaker": 0i64}),
+            json!({"body": "b"}),
+            json!({"body": "c"}),
+        ])
+        .await
+        .unwrap();
+    test_sandbox
+        .add_documents(vec![json!({"body": "d"}), json!({"body": "e"})])
+        .await
+        .unwrap();
+
+    let search_hits = |order: SortOrder| {
+        let search_request = SearchRequest {
+            index_id_patterns: vec![index_id.to_string()],
+            query_ast: serde_json::to_string(&QueryAst::MatchAll).unwrap(),
+            max_hits: 1_000,
+            sort_fields: vec![SortField {
+                field_name: "tie_breaker".to_string(),
+                sort_order: order as i32,
+                sort_datetime_format: None,
+            }],
+            ..Default::default()
+        };
+        let metastore = test_sandbox.metastore();
+        let storage_resolver = test_sandbox.storage_resolver();
+        async move {
+            let search_resp = single_node_search(search_request, metastore, storage_resolver)
+                .await
+                .unwrap();
+            assert_eq!(search_resp.num_hits, 5);
+            search_resp
+                .hits
+                .into_iter()
+                .map(|hit| {
+                    let partial_hit = hit.partial_hit.unwrap();
+                    let Some(SortByValue {
+                        sort_value: Some(SortValue::I64(tie_breaker)),
+                    }) = partial_hit.sort_value
+                    else {
+                        panic!("expected an i64 tie_breaker sort value");
+                    };
+                    (partial_hit.split_id, partial_hit.doc_id, tie_breaker)
+                })
+                .collect::<Vec<(String, u32, i64)>>()
+        }
+    };
+
+    let ascending_hits = search_hits(SortOrder::Asc).await;
+    assert!(ascending_hits.is_sorted_by_key(|(_, _, tie_breaker)| *tie_breaker));
+    let mut tie_breakers_per_split: BTreeMap<String, Vec<(u32, i64)>> = BTreeMap::new();
+    for (split_id, doc_id, tie_breaker) in &ascending_hits {
+        tie_breakers_per_split
+            .entry(split_id.clone())
+            .or_default()
+            .push((*doc_id, *tie_breaker));
+    }
+    assert_eq!(tie_breakers_per_split.len(), 2);
+    // Within a split, values are consecutive in doc id order.
+    for tie_breakers in tie_breakers_per_split.values_mut() {
+        tie_breakers.sort();
+        for (doc_offset, (doc_id, tie_breaker)) in tie_breakers.iter().enumerate() {
+            assert_eq!(*doc_id as usize, doc_offset);
+            assert_eq!(*tie_breaker, tie_breakers[0].1 + doc_offset as i64);
+        }
+    }
+
+    let descending_hits = search_hits(SortOrder::Desc).await;
+    let mut expected_descending_hits = ascending_hits.clone();
+    expected_descending_hits.reverse();
+    assert_eq!(descending_hits, expected_descending_hits);
+
+    // Term queries on the fast-only tie-breaker field run as exact range queries.
+    let (split_id, doc_id, tie_breaker) = &ascending_hits[0];
+    let search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper(&format!("tie_breaker:{tie_breaker}"), &[]),
+        max_hits: 10,
+        ..Default::default()
+    };
+    let search_resp = single_node_search(
+        search_request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    assert!(search_resp.hits.iter().any(|hit| {
+        let partial_hit = hit.partial_hit.as_ref().unwrap();
+        partial_hit.split_id == *split_id && partial_hit.doc_id == *doc_id
+    }));
+
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
+async fn test_search_after_with_tie_breaker() {
+    let index_id = "search_after_with_tie_breaker";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: timestamp
+                type: datetime
+                fast: true
+              - name: tie_breaker
+                type: tie_breaker
+            "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &[])
+        .await
+        .unwrap();
+    // All documents share the primary sort value. Each call creates a separate split.
+    for num_docs in [3, 2] {
+        test_sandbox
+            .add_documents(vec![json!({"timestamp": "2025-04-01T00:00:00Z"}); num_docs])
+            .await
+            .unwrap();
+    }
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let mut request = SearchRequest {
+            index_id_patterns: vec![index_id.to_string()],
+            query_ast: serde_json::to_string(&QueryAst::MatchAll).unwrap(),
+            max_hits: 10,
+            sort_fields: ["timestamp", "tie_breaker"]
+                .into_iter()
+                .map(|field_name| SortField {
+                    field_name: field_name.to_string(),
+                    sort_order: order as i32,
+                    sort_datetime_format: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let response = single_node_search(
+            request.clone(),
+            test_sandbox.metastore(),
+            test_sandbox.storage_resolver(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.num_hits, 5);
+        assert_eq!(response.hits.len(), 5);
+
+        request.max_hits = 1;
+        for hit in response.hits {
+            let expected_hit = hit.partial_hit.unwrap();
+            assert!(matches!(
+                expected_hit.sort_value2,
+                Some(SortByValue {
+                    sort_value: Some(SortValue::I64(_)),
+                })
+            ));
+            let page = single_node_search(
+                request.clone(),
+                test_sandbox.metastore(),
+                test_sandbox.storage_resolver(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.hits[0].partial_hit.as_ref(), Some(&expected_hit));
+            request.search_after = Some(expected_hit);
+        }
+        let page = single_node_search(
+            request,
+            test_sandbox.metastore(),
+            test_sandbox.storage_resolver(),
+        )
+        .await
+        .unwrap();
+        assert!(page.hits.is_empty());
+    }
+
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
 async fn test_sort_by_2_field() {
     let index_id = "sort_by_dynamic_field".to_string();
     // In this test, we will try sorting docs by several fields.
@@ -1050,6 +1241,124 @@ async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
         .into_iter()
         .map(|partial_hit| partial_hit.doc_id)
         .collect::<Vec<u32>>()
+}
+
+/// Indexes 1,000 documents in a single split, and runs a phrase query leaf search on it with
+/// `searcher_config`.
+async fn phrase_query_leaf_search_with_config(
+    index_id: &str,
+    searcher_config: SearcherConfig,
+) -> LeafSearchResponse {
+    let searcher_context = SearcherContext::new_without_invoker(searcher_config, None);
+    phrase_query_leaf_search_with_context(index_id, searcher_context).await
+}
+
+/// Indexes 1,000 documents in a single split, and runs a phrase query leaf search on it with
+/// `searcher_context`.
+async fn phrase_query_leaf_search_with_context(
+    index_id: &str,
+    searcher_context: SearcherContext,
+) -> LeafSearchResponse {
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+                record: position
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["body"])
+        .await
+        .unwrap();
+    let docs: Vec<serde_json::Value> = (0..1_000)
+        .map(|doc_id| json!({"body": format!("hello happy tax payer {doc_id}")}))
+        .collect();
+    test_sandbox.add_documents(docs).await.unwrap();
+    let splits = test_sandbox
+        .metastore()
+        .list_splits(ListSplitsRequest::try_from_index_uid(test_sandbox.index_uid()).unwrap())
+        .await
+        .unwrap()
+        .collect_splits()
+        .await
+        .unwrap();
+    let splits_offsets: Vec<_> = splits
+        .into_iter()
+        .map(|split| extract_split_and_footer_offsets(&split.split_metadata))
+        .collect();
+    let request = Arc::new(SearchRequest {
+        index_id_patterns: vec![test_sandbox.index_uid().index_id.to_string()],
+        query_ast: qast_json_helper("\"happy tax\"", &["body"]),
+        max_hits: 10,
+        ..Default::default()
+    });
+    let leaf_search_response = single_doc_mapping_leaf_search(
+        Arc::new(searcher_context),
+        request,
+        test_sandbox.storage(),
+        splits_offsets,
+        test_sandbox.doc_mapper(),
+    )
+    .await
+    .unwrap();
+    test_sandbox.assert_quit().await;
+    leaf_search_response
+}
+
+#[tokio::test]
+async fn test_leaf_search_fails_when_warmup_exceeds_split_max_allocation() {
+    // The searcher has plenty of warmup memory (100GB by default), but a single split search can
+    // only reserve 1 byte.
+    let mut searcher_config = SearcherConfig::default();
+    searcher_config.warmup_single_split_initial_allocation = ByteSize(10);
+    searcher_config.warmup_single_split_max_allocation = Some(ByteSize(10));
+    searcher_config.validate().unwrap();
+    let leaf_search_response = phrase_query_leaf_search_with_config(
+        "leaf_search_warmup_split_max_allocation",
+        searcher_config,
+    )
+    .await;
+
+    assert_eq!(leaf_search_response.failed_splits.len(), 1);
+    let split_error = &leaf_search_response.failed_splits[0].error;
+    assert!(
+        split_error.contains("out of warmup memory"),
+        "unexpected split error: {split_error}"
+    );
+    // Running out of warmup memory is not retried on another searcher.
+    assert!(!leaf_search_response.failed_splits[0].retryable_error);
+}
+
+#[tokio::test]
+async fn test_leaf_search_fails_when_split_exceeds_max_num_storage_requests() {
+    let mut searcher_context =
+        SearcherContext::new_without_invoker(SearcherConfig::default(), None);
+    // Opening the split fetches the footer and the hotcache in 1 request. The warmup needs more.
+    searcher_context.split_search_max_num_storage_requests = 1;
+    let leaf_search_response = phrase_query_leaf_search_with_context(
+        "leaf_search_split_max_num_storage_requests",
+        searcher_context,
+    )
+    .await;
+
+    assert_eq!(leaf_search_response.failed_splits.len(), 1);
+    let split_error = &leaf_search_response.failed_splits[0].error;
+    assert!(
+        split_error.contains("too many storage read requests"),
+        "unexpected split error: {split_error}"
+    );
+    // Going over the storage request limit is not retried on another searcher.
+    assert!(!leaf_search_response.failed_splits[0].retryable_error);
+}
+
+#[tokio::test]
+async fn test_leaf_search_succeeds_within_split_max_allocation() {
+    // With the default per-split limit (100GB / 4), the same search succeeds.
+    let leaf_search_response = phrase_query_leaf_search_with_config(
+        "leaf_search_warmup_split_max_allocation_default",
+        SearcherConfig::default(),
+    )
+    .await;
+    assert!(leaf_search_response.failed_splits.is_empty());
+    assert_eq!(leaf_search_response.num_hits, 1_000);
 }
 
 #[tokio::test]
@@ -1386,6 +1695,182 @@ async fn test_single_node_aggregation() -> anyhow::Result<()> {
     assert!(single_node_result.elapsed_time_micros < 1_000_000);
     test_sandbox.assert_quit().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_single_node_aggregation_on_calculated_fields() {
+    let index_id = "single-node-agg-calculated-fields";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: color
+                type: text
+                tokenizer: raw
+                fast: true
+              - name: price
+                type: f64
+                fast: true
+              - name: quantity
+                type: u64
+                fast: true
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["color"])
+        .await
+        .unwrap();
+    let docs = vec![
+        json!({"color": "blue", "price": 10.0, "quantity": 2}),
+        json!({"color": "Blue", "price": 15.0, "quantity": 1}),
+        json!({"color": "green", "price": 10.0, "quantity": 3}),
+        // No quantity: the calculated `#total` has no value for this document.
+        json!({"color": "green", "price": 100.0}),
+    ];
+    test_sandbox.add_documents(docs).await.unwrap();
+    let agg_req = r##"
+ {
+   "colors": {
+     "terms": { "field": "#upper_color", "order": { "_count": "desc" } },
+     "aggs": {
+       "total": { "sum": { "field": "#total" } }
+     }
+   }
+ }"##;
+    let search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("*", &[]),
+        max_hits: 0,
+        aggregation_request: Some(agg_req.to_string()),
+        calculated_fields: vec![
+            CalculatedField {
+                name: "#upper_color".to_string(),
+                expression: "(UPPER color)".to_string(),
+            },
+            CalculatedField {
+                name: "#total".to_string(),
+                expression: "(MULTIPLY price quantity)".to_string(),
+            },
+        ],
+        ..Default::default()
+    };
+    let single_node_result = single_node_search(
+        search_request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    let agg_res_struct =
+        AggregationResults::from_postcard(&single_node_result.aggregation_postcard.unwrap())
+            .unwrap();
+    let agg_res_json: JsonValue = serde_json::to_value(&agg_res_struct).unwrap();
+    let mut buckets: Vec<(String, u64, f64)> = agg_res_json["colors"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["key"].as_str().unwrap().to_string(),
+                bucket["doc_count"].as_u64().unwrap(),
+                bucket["total"]["value"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    buckets.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        buckets,
+        vec![
+            ("BLUE".to_string(), 2, 35.0),
+            ("GREEN".to_string(), 2, 30.0),
+        ]
+    );
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
+async fn test_single_node_aggregation_calculated_field_shadows_fast_field() {
+    let index_id = "single-node-agg-calculated-field-shadows";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: price
+                type: f64
+                fast: true
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &[])
+        .await
+        .unwrap();
+    let docs = vec![
+        json!({"price": 10.0}),
+        json!({"price": 15.0}),
+        json!({"price": 100.0}),
+    ];
+    test_sandbox.add_documents(docs).await.unwrap();
+    // The aggregation reads the calculated `price`, whose expression reads the fast field
+    // `price`: inputs are always fast fields, never calculated fields.
+    let search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("*", &[]),
+        max_hits: 0,
+        aggregation_request: Some(r#"{"total": {"sum": {"field": "price"}}}"#.to_string()),
+        calculated_fields: vec![CalculatedField {
+            name: "price".to_string(),
+            expression: "(MULTIPLY price 2f64)".to_string(),
+        }],
+        ..Default::default()
+    };
+    let single_node_result = single_node_search(
+        search_request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    let agg_res_struct =
+        AggregationResults::from_postcard(&single_node_result.aggregation_postcard.unwrap())
+            .unwrap();
+    let agg_res_json: JsonValue = serde_json::to_value(&agg_res_struct).unwrap();
+    assert_eq!(agg_res_json["total"]["value"].as_f64().unwrap(), 250.0);
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
+async fn test_single_node_aggregation_calculated_field_requires_fast_inputs() {
+    let index_id = "single-node-agg-calculated-fields-not-fast";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: color
+                type: text
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["color"])
+        .await
+        .unwrap();
+    test_sandbox
+        .add_documents(vec![json!({"color": "blue"})])
+        .await
+        .unwrap();
+    let search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("*", &[]),
+        aggregation_request: Some(
+            r##"{ "colors": { "terms": { "field": "#upper_color" } } }"##.to_string(),
+        ),
+        calculated_fields: vec![CalculatedField {
+            name: "#upper_color".to_string(),
+            expression: "(UPPER color)".to_string(),
+        }],
+        ..Default::default()
+    };
+    let single_node_error = single_node_search(
+        search_request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        single_node_error
+            .to_string()
+            .contains("Field \"color\" is not configured as a fast field"),
+        "{single_node_error}"
+    );
+    test_sandbox.assert_quit().await;
 }
 
 #[tokio::test]
@@ -1965,7 +2450,8 @@ async fn test_cached_hits_prune_uncached_splits_before_warmup() {
                     };
                     let count_response = searcher_context
                         .leaf_search_cache
-                        .get(splits[1].clone(), count_request)
+                        .get_async(splits[1].clone(), count_request)
+                        .await
                         .expect("the uncached split should have executed a count-only request");
                     assert_eq!(count_response.num_hits, 1);
                     assert!(count_response.partial_hits.is_empty());
@@ -2042,6 +2528,7 @@ async fn test_negative_cache_records_term_absence() {
         searcher_context
             .predicate_cache
             .get(split_id.clone(), key.clone())
+            .await
             .is_none()
     );
 
@@ -2058,7 +2545,7 @@ async fn test_negative_cache_records_term_absence() {
 
     // The absent term was recorded per-term, so any later query carrying it — with any
     // other filters or time window — can short-circuit before warmup.
-    let entry = searcher_context.predicate_cache.get(split_id, key);
+    let entry = searcher_context.predicate_cache.get(split_id, key).await;
     let (_segment_id, hits) = entry.expect("absent term should be recorded");
     assert!(hits.is_empty());
 
@@ -2095,9 +2582,13 @@ async fn test_negative_cache_short_circuits_query_with_extra_terms() {
     let key = term_absence_key_for(&doc_mapper, "body", "hello");
     let segment_id =
         tantivy::index::SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap();
-    searcher_context
-        .predicate_cache
-        .put(split_id, key, segment_id, HitSet::empty());
+    searcher_context.predicate_cache.put(
+        split_id,
+        key,
+        segment_id,
+        HitSet::empty(),
+        std::time::Duration::ZERO,
+    );
 
     // A *larger* query that merely contains `hello` as a required term: despite `hello`
     // (and `world`) being present, the cached absence of `hello` proves the whole
@@ -2158,6 +2649,7 @@ async fn test_negative_cache_records_then_prunes_query_with_added_term() {
     let (_segment_id, hits) = searcher_context
         .predicate_cache
         .get(split_id, key)
+        .await
         .expect("the first query should have recorded the absent term");
     assert!(hits.is_empty());
 
@@ -2455,6 +2947,7 @@ async fn test_time_bounded_query_populates_and_reuses_complete_predicate_cache()
     let (_segment_id, complete_hits) = searcher_context
         .predicate_cache
         .get(split_id.clone(), predicate_key)
+        .await
         .expect("the first window should populate the predicate cache");
     assert_eq!(complete_hits.size_hint(), 10);
 
@@ -2520,6 +3013,7 @@ async fn test_time_bounded_query_populates_and_reuses_complete_predicate_cache()
     let (_segment_id, different_hits) = searcher_context
         .predicate_cache
         .get(split_id, different_predicate_key)
+        .await
         .expect("a different predicate should populate a separate entry");
     assert_eq!(different_hits.size_hint(), 1);
 
@@ -2559,9 +3053,13 @@ async fn test_negative_cache_short_circuits_across_time_windows() {
     let key = term_absence_key_for(&doc_mapper, "body", "info");
     let segment_id =
         tantivy::index::SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap();
-    searcher_context
-        .predicate_cache
-        .put(split_id, key, segment_id, HitSet::empty());
+    searcher_context.predicate_cache.put(
+        split_id,
+        key,
+        segment_id,
+        HitSet::empty(),
+        std::time::Duration::ZERO,
+    );
 
     // Query a specific, different window: despite `info` matching, the seeded absence
     // short-circuits the search.

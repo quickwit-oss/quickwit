@@ -13,23 +13,19 @@
 // limitations under the License.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::iter::FromIterator;
-use std::mem;
-use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use fail::fail_point;
-use futures::FutureExt;
 use itertools::Itertools;
 use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, QueueCapacity};
 use quickwit_common::pubsub::EventBroker;
-use quickwit_common::spawn_named_task;
+use quickwit_common::{spawn_named_task, split_file};
 use quickwit_config::RetentionPolicy;
-use quickwit_metastore::checkpoint::IndexCheckpointDelta;
 use quickwit_metastore::{SplitMaturity, SplitMetadata, StageSplitsRequestExt};
 use quickwit_metrics::{gauge, label_values};
 use quickwit_proto::metastore::{
@@ -41,15 +37,18 @@ use quickwit_storage::{SplitPayload, SplitPayloadBuilder};
 use serde::Serialize;
 use tokio::sync::oneshot::Sender;
 use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
-use tokio_util::task::TaskTracker;
+use tokio::time::{self, Instant};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{Instrument, Span, debug, error, info, instrument, warn};
 
 use crate::actors::Publisher;
 use crate::actors::sequencer::{Sequencer, SequencerCommand};
-use crate::merge_policy::{MergePolicy, MergeTask};
+use crate::merge_policy::MergePolicy;
 use crate::metrics::{AVAILABLE_CONCURRENT_UPLOAD_PERMITS, COMPONENT};
 use crate::models::{
-    EmptySplit, PackagedSplit, PackagedSplitBatch, PublishLock, SplitsUpdate, create_split_metadata,
+    EmptySplit, PackagedSplit, PackagedSplitBatch, SplitBatchContext, SplitsUpdate,
+    create_split_metadata,
 };
 use crate::split_store::IndexingSplitStore;
 
@@ -152,7 +151,7 @@ impl SplitsUpdateSender {
                 {
                     bail!(
                         "failed to send upload split `{:?}`. the publisher is probably dead",
-                        &publisher_message
+                        publisher_message
                     );
                 }
             }
@@ -161,6 +160,48 @@ impl SplitsUpdateSender {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct UploadShutdown {
+    timeout: Duration,
+    expired: CancellationToken,
+}
+
+impl Default for UploadShutdown {
+    fn default() -> Self {
+        Self::new(Duration::from_mins(5))
+    }
+}
+
+impl UploadShutdown {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            expired: CancellationToken::new(),
+        }
+    }
+
+    /// Keep the handle alive through actor shutdown so uploads share the role's deadline.
+    pub fn start_decommission(&self, start: Instant) -> (Instant, AbortOnDropHandle<()>) {
+        let deadline = start + self.timeout;
+        let expired = self.expired.clone();
+        let timer = AbortOnDropHandle::new(spawn_named_task(
+            async move {
+                time::sleep_until(deadline).await;
+                expired.cancel();
+            },
+            "upload_decommission_deadline",
+        ));
+        (deadline, timer)
+    }
+
+    fn child(&self) -> Self {
+        Self {
+            timeout: self.timeout,
+            expired: self.expired.child_token(),
+        }
     }
 }
 
@@ -176,6 +217,8 @@ pub struct Uploader {
     counters: UploaderCounters,
     event_broker: EventBroker,
     upload_tasks: TaskTracker,
+    upload_cancelled: Arc<AtomicBool>,
+    upload_shutdown: UploadShutdown,
 }
 
 impl Uploader {
@@ -201,8 +244,16 @@ impl Uploader {
             counters: Default::default(),
             event_broker,
             upload_tasks: TaskTracker::new(),
+            upload_cancelled: Default::default(),
+            upload_shutdown: UploadShutdown::default(),
         }
     }
+
+    pub fn with_upload_shutdown(mut self, upload_shutdown: &UploadShutdown) -> Self {
+        self.upload_shutdown = upload_shutdown.clone();
+        self
+    }
+
     async fn acquire_semaphore(
         &self,
         ctx: &ActorContext<Self>,
@@ -244,6 +295,14 @@ pub struct UploaderCounters {
 impl Actor for Uploader {
     type ObservableState = UploaderCounters;
 
+    async fn initialize(&mut self, _ctx: &ActorContext<Self>) -> Result<(), ActorExitStatus> {
+        // The janitor clones its uploader when starting a new supervised generation.
+        self.upload_tasks = TaskTracker::new();
+        self.upload_cancelled = Default::default();
+        self.upload_shutdown = self.upload_shutdown.child();
+        Ok(())
+    }
+
     #[allow(clippy::unused_unit)]
     fn observable_state(&self) -> Self::ObservableState {
         self.counters.clone()
@@ -264,14 +323,31 @@ impl Actor for Uploader {
         format!("{:?}", self.uploader_type)
     }
 
+    fn task_metrics_label(&self) -> &'static str {
+        match self.uploader_type {
+            UploaderType::IndexUploader => "index_uploader",
+            UploaderType::MergeUploader => "merge_uploader",
+            UploaderType::DeleteUploader => "delete_uploader",
+        }
+    }
+
     async fn finalize(
         &mut self,
-        _exit_status: &ActorExitStatus,
+        exit_status: &ActorExitStatus,
         ctx: &ActorContext<Self>,
     ) -> anyhow::Result<()> {
-        // Joining an uploader must also quiesce its storage and metastore writes.
         self.upload_tasks.close();
-        ctx.protect_future(self.upload_tasks.wait()).await;
+        let _guard = ctx.protect_zone();
+        if time::timeout(self.upload_shutdown.timeout, self.upload_tasks.wait())
+            .await
+            .is_err()
+        {
+            self.upload_shutdown.expired.cancel();
+            self.upload_tasks.wait().await;
+        }
+        if exit_status.is_success() && self.upload_cancelled.load(Ordering::Relaxed) {
+            bail!("uploader shut down before all uploads finished");
+        }
         Ok(())
     }
 }
@@ -281,43 +357,23 @@ impl Handler<PackagedSplitBatch> for Uploader {
     type Reply = ();
 
     #[instrument(name = "uploader",
-        parent=batch.batch_parent_span.id(),
+        parent=batch.context.batch_parent_span.id(),
         skip_all)]
     async fn handle(
         &mut self,
         batch: PackagedSplitBatch,
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
-        drain_uploads_on_panic(
-            self.upload_tasks.clone(),
-            ctx,
-            self.handle_batch(batch, ctx),
-        )
-        .await
-    }
-}
-
-impl Uploader {
-    async fn handle_batch(
-        &mut self,
-        batch: PackagedSplitBatch,
-        ctx: &ActorContext<Self>,
-    ) -> Result<(), ActorExitStatus> {
         fail_point!("uploader:before");
-        let split_update_sender = self
-            .split_update_mailbox
-            .get_split_update_sender(ctx)
-            .await?;
-
-        // The permit will be added back manually to the semaphore the task after it is finished.
-        // This is not a valid usage of protected zone here.
-        //
-        // Protected zone are supposed to be used when the cause for blocking is
-        // outside of the responsibility of the current actor.
-        // For instance, when sending a message on a downstream actor with a saturated
-        // mailbox.
-        // This is meant to be fixed with ParallelActors.
-        let permit_guard = self.acquire_semaphore(ctx).await?;
+        let (split_update_sender, permit_guard) = tokio::select! {
+            biased;
+            _ = self.upload_shutdown.expired.cancelled() => return Err(ActorExitStatus::Killed),
+            result = async {
+                let sender = self.split_update_mailbox.get_split_update_sender(ctx).await?;
+                let permit = self.acquire_semaphore(ctx).await?;
+                anyhow::Ok((sender, permit))
+            } => result?,
+        };
         let kill_switch = ctx.kill_switch().clone();
         let split_ids = batch.split_ids();
         if kill_switch.is_dead() {
@@ -334,119 +390,143 @@ impl Uploader {
         debug!(split_ids=?split_ids, "start-stage-and-store-splits");
         let event_broker = self.event_broker.clone();
         let upload_task = self.upload_tasks.token();
+        let upload_expired = self.upload_shutdown.expired.clone();
+        let upload_cancelled = self.upload_cancelled.clone();
+        let uploader_type = self.uploader_type;
         spawn_named_task(
             async move {
                 let _upload_task = upload_task;
-                fail_point!("uploader:intask:before");
+                let _permit_guard = permit_guard;
+                let mut pending_split_ids = split_ids.as_slice();
+                let upload_index_uid = index_uid.clone();
+                let upload = async {
+                    fail_point!("uploader:intask:before");
 
-                let mut split_metadata_list = Vec::with_capacity(batch.splits.len());
-                let mut split_payloads = Vec::with_capacity(batch.splits.len());
-                let mut report_splits: Vec<ReportSplit> = Vec::with_capacity(batch.splits.len());
+                    let mut split_metadata_list = Vec::with_capacity(batch.splits.len());
+                    let mut split_payloads = Vec::with_capacity(batch.splits.len());
+                    let mut report_splits: Vec<ReportSplit> =
+                        Vec::with_capacity(batch.splits.len());
 
-                for packaged_split in batch.splits.iter() {
-                    if batch.publish_lock.is_dead() {
-                        // TODO: Remove the junk right away?
-                        info!("splits' publish lock is dead");
+                    for packaged_split in batch.splits.iter() {
+                        if batch.context.publish_lock.is_dead() {
+                            // TODO: Remove the junk right away?
+                            info!("splits' publish lock is dead");
 
-                        if let Err(error) = split_update_sender.discard() {
-                            error!(?error, "failed to discard split");
+                            if let Err(error) = split_update_sender.discard() {
+                                error!(?error, "failed to discard split");
+                            }
+                            return;
                         }
-                        return;
+
+                        let (split_metadata, split_payload) = match prepare_split_for_upload(
+                            packaged_split,
+                            &merge_policy,
+                            retention_policy.as_ref(),
+                        ) {
+                            Ok(prepared_split) => prepared_split,
+                            Err(error) => {
+                                error!(
+                                    ?error,
+                                    split_id = packaged_split.split_id(),
+                                    "failed to prepare split for upload"
+                                );
+                                return;
+                            }
+                        };
+
+                        report_splits.push(ReportSplit {
+                            storage_uri: split_store.remote_uri().to_string(),
+                            split_id: packaged_split.split_id().to_string(),
+                        });
+
+                        split_metadata_list.push(split_metadata);
+                        split_payloads.push(split_payload);
                     }
 
-                    let (split_metadata, split_payload) = match prepare_split_for_upload(
-                        packaged_split,
-                        &merge_policy,
-                        retention_policy.as_ref(),
+                    let stage_splits_request = match StageSplitsRequest::try_from_splits_metadata(
+                        index_uid.clone(),
+                        split_metadata_list.clone(),
                     ) {
-                        Ok(prepared_split) => prepared_split,
+                        Ok(stage_splits_request) => stage_splits_request,
                         Err(error) => {
-                            error!(
-                                ?error,
-                                split_id = packaged_split.split_id(),
-                                "failed to prepare split for upload"
-                            );
+                            error!(?error, "failed to create stage splits request");
                             return;
                         }
                     };
-
-                    report_splits.push(ReportSplit {
-                        storage_uri: split_store.remote_uri().to_string(),
-                        split_id: packaged_split.split_id().to_string(),
-                    });
-
-                    split_metadata_list.push(split_metadata);
-                    split_payloads.push(split_payload);
-                }
-
-                let stage_splits_request = match StageSplitsRequest::try_from_splits_metadata(
-                    index_uid.clone(),
-                    split_metadata_list.clone(),
-                ) {
-                    Ok(stage_splits_request) => stage_splits_request,
-                    Err(error) => {
-                        error!(?error, "failed to create stage splits request");
+                    if let Err(error) = metastore.stage_splits(stage_splits_request).await {
+                        error!(?error, "failed to stage splits");
                         return;
+                    };
+
+                    counters
+                        .num_staged_splits
+                        .fetch_add(split_metadata_list.len() as u64, Ordering::Relaxed);
+
+                    let mut packaged_splits_and_metadata = Vec::with_capacity(batch.splits.len());
+
+                    event_broker.publish(ReportSplitsRequest { report_splits });
+
+                    for ((packaged_split, metadata), split_payload) in batch
+                        .splits
+                        .into_iter()
+                        .zip(split_metadata_list)
+                        .zip(split_payloads)
+                    {
+                        let upload_result = upload_split(
+                            &packaged_split,
+                            &metadata,
+                            split_payload,
+                            &split_store,
+                            counters.clone(),
+                        )
+                        .await;
+
+                        if let Err(error) = upload_result {
+                            kill_switch.kill_with_fault(error.context(format!(
+                                "failed to upload split `{}`",
+                                packaged_split.split_id()
+                            )));
+                            return;
+                        }
+                        pending_split_ids = &pending_split_ids[1..];
+                        packaged_split
+                            .split_stats
+                            .log(&metadata, &packaged_split.split_attrs.replaced_split_ids);
+                        packaged_splits_and_metadata.push((packaged_split, metadata));
+                    }
+
+                    let splits_update = make_publish_operation(
+                        upload_index_uid,
+                        packaged_splits_and_metadata,
+                        batch.context,
+                    );
+
+                    let target = match &split_update_sender {
+                        SplitsUpdateSender::Sequencer(_) => "sequencer",
+                        SplitsUpdateSender::Publisher(_) => "publisher",
+                    };
+                    if let Err(error) = split_update_sender.send(splits_update, &ctx_clone).await {
+                        error!(?error, "failed to send splits update to {target}");
                     }
                 };
-                if let Err(error) = metastore.stage_splits(stage_splits_request).await {
-                    error!(?error, "failed to stage splits");
-                    return;
-                };
-
-                counters
-                    .num_staged_splits
-                    .fetch_add(split_metadata_list.len() as u64, Ordering::Relaxed);
-
-                let mut packaged_splits_and_metadata = Vec::with_capacity(batch.splits.len());
-
-                event_broker.publish(ReportSplitsRequest { report_splits });
-
-                for ((packaged_split, metadata), split_payload) in batch
-                    .splits
-                    .into_iter()
-                    .zip(split_metadata_list)
-                    .zip(split_payloads)
-                {
-                    let upload_result = upload_split(
-                        &packaged_split,
-                        &metadata,
-                        split_payload,
-                        &split_store,
-                        counters.clone(),
-                    )
-                    .await;
-
-                    if let Err(error) = upload_result {
-                        kill_switch.kill_with_fault(error.context(format!(
-                            "failed to upload split `{}`",
-                            packaged_split.split_id()
-                        )));
-                        return;
+                tokio::select! {
+                    biased;
+                    _ = upload_expired.cancelled() => {
+                        upload_cancelled.store(true, Ordering::Relaxed);
+                        let split_uris = pending_split_ids
+                            .iter()
+                            .map(|split_id| split_store.remote_uri().join(split_file(split_id)))
+                            .collect::<Result<Vec<_>, _>>();
+                        warn!(
+                            ?uploader_type,
+                            index_uid=%index_uid,
+                            num_splits = pending_split_ids.len(),
+                            ?split_uris,
+                            "stopped in-flight upload at shutdown deadline"
+                        );
                     }
-                    packaged_splits_and_metadata.push((packaged_split, metadata));
+                    _ = upload => {}
                 }
-
-                let splits_update = make_publish_operation(
-                    index_uid,
-                    packaged_splits_and_metadata,
-                    batch.checkpoint_delta_opt,
-                    batch.publish_lock,
-                    batch.merge_task_opt,
-                    batch.batch_parent_span,
-                );
-
-                let target = match &split_update_sender {
-                    SplitsUpdateSender::Sequencer(_) => "sequencer",
-                    SplitsUpdateSender::Publisher(_) => "publisher",
-                };
-                if let Err(error) = split_update_sender.send(splits_update, &ctx_clone).await {
-                    error!(?error, "failed to send splits update to {target}");
-                    return;
-                }
-                // We explicitly drop it in order to force move the permit guard into the async
-                // task.
-                mem::drop(permit_guard);
             }
             .instrument(Span::current()),
             "upload_single_task",
@@ -545,21 +625,6 @@ impl Handler<EmptySplit> for Uploader {
         empty_split: EmptySplit,
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
-        drain_uploads_on_panic(
-            self.upload_tasks.clone(),
-            ctx,
-            self.handle_empty_split(empty_split, ctx),
-        )
-        .await
-    }
-}
-
-impl Uploader {
-    async fn handle_empty_split(
-        &mut self,
-        empty_split: EmptySplit,
-        ctx: &ActorContext<Self>,
-    ) -> Result<(), ActorExitStatus> {
         let split_update_sender = self
             .split_update_mailbox
             .get_split_update_sender(ctx)
@@ -568,10 +633,13 @@ impl Uploader {
             index_uid: empty_split.index_uid,
             new_splits: Vec::new(),
             replaced_split_ids: Vec::new(),
-            checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
-            publish_lock: empty_split.publish_lock,
-            merge_task: None,
-            parent_span: empty_split.batch_parent_span,
+            context: SplitBatchContext {
+                checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
+                min_arrival_timestamp_millis_opt: None,
+                publish_lock: empty_split.publish_lock,
+                merge_task_opt: None,
+                batch_parent_span: empty_split.batch_parent_span,
+            },
         };
 
         split_update_sender.send(splits_update, ctx).await?;
@@ -579,29 +647,10 @@ impl Uploader {
     }
 }
 
-async fn drain_uploads_on_panic<T>(
-    upload_tasks: TaskTracker,
-    ctx: &ActorContext<Uploader>,
-    work: impl Future<Output = T>,
-) -> T {
-    match AssertUnwindSafe(work).catch_unwind().await {
-        Ok(result) => result,
-        Err(panic) => {
-            // Actor finalization is skipped on panic, but uploads must still finish before join.
-            upload_tasks.close();
-            ctx.protect_future(upload_tasks.wait()).await;
-            resume_unwind(panic)
-        }
-    }
-}
-
 fn make_publish_operation(
     index_uid: IndexUid,
     packaged_splits_and_metadatas: Vec<(PackagedSplit, SplitMetadata)>,
-    checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-    publish_lock: PublishLock,
-    merge_task: Option<MergeTask>,
-    parent_span: Span,
+    context: SplitBatchContext,
 ) -> SplitsUpdate {
     assert!(!packaged_splits_and_metadatas.is_empty());
     let replaced_split_ids = packaged_splits_and_metadatas
@@ -615,10 +664,7 @@ fn make_publish_operation(
             .map(|split_and_meta| split_and_meta.1)
             .collect_vec(),
         replaced_split_ids: Vec::from_iter(replaced_split_ids),
-        checkpoint_delta_opt,
-        publish_lock,
-        merge_task,
-        parent_span,
+        context,
     }
 }
 
@@ -667,7 +713,7 @@ mod tests {
 
     use super::*;
     use crate::merge_policy::{NopMergePolicy, default_merge_policy};
-    use crate::models::{SplitAttrs, SplitsUpdate};
+    use crate::models::{PublishLock, SplitAttrs, SplitsUpdate};
 
     #[test]
     fn test_split_recovery_metadata_preserves_maturity() {
@@ -763,11 +809,12 @@ mod tests {
                     tags: Default::default(),
                     hotcache_bytes: Vec::new(),
                     split_files: Vec::new(),
+                    split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -788,7 +835,7 @@ mod tests {
         let SplitsUpdate {
             index_uid,
             new_splits,
-            checkpoint_delta_opt,
+            context,
             replaced_split_ids,
             ..
         } = publisher_message;
@@ -796,7 +843,7 @@ mod tests {
         assert_eq!(index_uid.index_id, "test-index");
         assert_eq!(new_splits.len(), 1);
         assert_eq!(new_splits[0].split_id(), "test-split");
-        let checkpoint_delta = checkpoint_delta_opt.unwrap();
+        let checkpoint_delta = context.checkpoint_delta_opt.unwrap();
         assert_eq!(checkpoint_delta.source_id, "test-source");
         assert_eq!(
             checkpoint_delta.source_delta,
@@ -876,6 +923,7 @@ mod tests {
             tags: Default::default(),
             split_files: Vec::new(),
             hotcache_bytes: Vec::new(),
+            split_stats: Default::default(),
         };
         let package_split_2 = PackagedSplit {
             split_attrs: SplitAttrs {
@@ -903,14 +951,12 @@ mod tests {
             tags: Default::default(),
             split_files: Vec::new(),
             hotcache_bytes: Vec::new(),
+            split_stats: Default::default(),
         };
         uploader_mailbox
             .send_message(PackagedSplitBatch::new(
                 vec![packaged_split_1, package_split_2],
-                None,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext::default(),
             ))
             .await?;
         assert_eq!(
@@ -932,7 +978,7 @@ mod tests {
             index_uid,
             new_splits,
             mut replaced_split_ids,
-            checkpoint_delta_opt,
+            context,
             ..
         } = publisher_message;
         assert_eq!(index_uid.index_id, "test-index");
@@ -948,7 +994,7 @@ mod tests {
                 SplitId::from("replaced-split-2"),
             ]
         );
-        assert!(checkpoint_delta_opt.is_none());
+        assert!(context.checkpoint_delta_opt.is_none());
 
         let mut files = ram_storage.list_files().await;
         files.sort();
@@ -1022,11 +1068,12 @@ mod tests {
                     tags: Default::default(),
                     hotcache_bytes: Vec::new(),
                     split_files: Vec::new(),
+                    split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
@@ -1098,14 +1145,14 @@ mod tests {
         let SplitsUpdate {
             index_uid,
             new_splits,
-            checkpoint_delta_opt,
+            context,
             replaced_split_ids,
             ..
         } = publisher_message;
 
         assert_eq!(index_uid.index_id, "test-index");
         assert_eq!(new_splits.len(), 0);
-        let checkpoint_delta = checkpoint_delta_opt.unwrap();
+        let checkpoint_delta = context.checkpoint_delta_opt.unwrap();
         assert_eq!(checkpoint_delta.source_id, "test-source");
         assert_eq!(
             checkpoint_delta.source_delta,
@@ -1202,18 +1249,19 @@ mod tests {
                     tags: Default::default(),
                     hotcache_bytes: Vec::new(),
                     split_files: Vec::new(),
+                    split_stats: Default::default(),
                 }],
-                checkpoint_delta_opt,
-                PublishLock::default(),
-                None,
-                Span::none(),
+                SplitBatchContext {
+                    checkpoint_delta_opt,
+                    ..Default::default()
+                },
             ))
             .await?;
         assert_eq!(
             uploader_handle.process_pending_and_observe().await.obs_type,
             ObservationType::Alive
         );
-        mem::drop(uploader_mailbox);
+        drop(uploader_mailbox);
         let report_splits: ReportSplitsRequest = report_splits_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();

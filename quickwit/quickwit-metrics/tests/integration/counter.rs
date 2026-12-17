@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod common;
-
-use common::with_recorder;
 use metrics::with_local_recorder;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use quickwit_metrics::{Counter, SYSTEM, counter, label_names, label_values, labels};
+
+use super::common::with_recorder;
 
 #[test]
 fn base_increments() {
@@ -67,9 +66,8 @@ fn parent_extends_labels() {
         child.inc_by(10);
     });
 
-    let child_entry = entries.iter().find(|(_, labels, _)| labels.len() == 2);
-    assert!(child_entry.is_some(), "child metric not found");
-    let (name, labels, value) = child_entry.unwrap();
+    assert_eq!(entries.len(), 1, "unused parent should not be registered");
+    let (name, labels, value) = &entries[0];
     assert_eq!(name, "quickwit_test_c_parent");
     assert_eq!(
         labels,
@@ -79,6 +77,35 @@ fn parent_extends_labels() {
         ]
     );
     assert_eq!(*value, DebugValue::Counter(10));
+}
+
+#[test]
+fn chained_parents_not_registered() {
+    let entries = with_recorder(|| {
+        static ROOT: quickwit_metrics::LazyCounter = quickwit_metrics::lazy_counter!(
+            name: "c_chained_root",
+            description: "chained root counter",
+            subsystem: "test",
+        );
+        static MID: quickwit_metrics::LazyCounter =
+            quickwit_metrics::lazy_counter!(parent: ROOT, "tier" => "mid");
+        let leaf = counter!(parent: MID, "leaf" => "a");
+        assert_eq!(ROOT.get(), 0);
+        assert_eq!(MID.get(), 0);
+        leaf.inc();
+    });
+
+    assert_eq!(entries.len(), 1);
+    let (name, labels, value) = &entries[0];
+    assert_eq!(name, "quickwit_test_c_chained_root");
+    assert_eq!(
+        labels,
+        &[
+            ("tier".to_string(), "mid".to_string()),
+            ("leaf".to_string(), "a".to_string()),
+        ]
+    );
+    assert_eq!(*value, DebugValue::Counter(1));
 }
 
 #[test]

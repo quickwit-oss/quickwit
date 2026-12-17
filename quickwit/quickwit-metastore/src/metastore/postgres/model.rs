@@ -20,7 +20,7 @@ use std::str::FromStr;
 use quickwit_proto::ingest::{Shard, ShardState};
 use quickwit_proto::metastore::{DeleteQuery, DeleteTask, MetastoreError, MetastoreResult};
 use quickwit_proto::types::{DocMappingUid, IndexId, IndexUid, ShardId, SourceId};
-use sea_query::{Iden, Write};
+use sea_query::Iden;
 use tracing::error;
 
 use crate::{IndexMetadata, Split, SplitMetadata, SplitState};
@@ -93,8 +93,8 @@ pub enum Splits {
 pub(super) struct ToTimestampFunc;
 
 impl Iden for ToTimestampFunc {
-    fn unquoted(&self, s: &mut dyn Write) {
-        write!(s, "TO_TIMESTAMP").unwrap()
+    fn unquoted(&self) -> &str {
+        "TO_TIMESTAMP"
     }
 }
 
@@ -132,6 +132,24 @@ pub(super) struct PgSplit {
 }
 
 impl PgSplit {
+    /// Columns read into a `PgSplit`. Queries must select these instead of `*`: adding a column to
+    /// `splits` would otherwise change the result type of the statements cached by metastores
+    /// running an older version and fail them with "cached plan must not change result type".
+    pub(super) const COLUMNS: [Splits; 12] = [
+        Splits::IndexUid,
+        Splits::SplitId,
+        Splits::SplitState,
+        Splits::SplitMetadataJson,
+        Splits::TimeRangeStart,
+        Splits::TimeRangeEnd,
+        Splits::Tags,
+        Splits::PublishTimestamp,
+        Splits::CreateTimestamp,
+        Splits::UpdateTimestamp,
+        Splits::MaturityTimestamp,
+        Splits::DeleteOpstamp,
+    ];
+
     /// Deserializes and returns the split's metadata.
     fn split_metadata(&self) -> MetastoreResult<SplitMetadata> {
         serde_json::from_str::<SplitMetadata>(&self.split_metadata_json).map_err(|error| {

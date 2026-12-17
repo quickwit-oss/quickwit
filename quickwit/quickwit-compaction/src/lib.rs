@@ -31,6 +31,7 @@ use quickwit_common::pubsub::EventBroker;
 use quickwit_common::temp_dir::TempDirectory;
 use quickwit_config::CompactorConfig;
 use quickwit_indexing::IndexingSplitCache;
+use quickwit_indexing::actors::UploadShutdown;
 use quickwit_proto::compaction::CompactionPlannerServiceClient;
 use quickwit_proto::metastore::MetastoreServiceClient;
 use quickwit_proto::types::{IndexUid, NodeId, SourceId};
@@ -53,6 +54,7 @@ pub async fn start_compactor_service(
     split_cache: Arc<IndexingSplitCache>,
     event_broker: EventBroker,
     compaction_root_directory: TempDirectory,
+    upload_shutdown: UploadShutdown,
 ) -> anyhow::Result<Mailbox<CompactorService>> {
     info!("starting compactor service");
     let compactor_config = compactor_config.clone();
@@ -67,6 +69,7 @@ pub async fn start_compactor_service(
             event_broker.clone(),
             compaction_root_directory.clone(),
         )
+        .with_upload_shutdown(upload_shutdown.clone())
     });
     Ok(mailbox)
 }

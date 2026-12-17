@@ -21,6 +21,7 @@ use std::time::Instant;
 use itertools::{Either, Itertools};
 use prost::Message;
 use prost_types::{Duration as WellKnownDuration, Timestamp as WellKnownTimestamp};
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::JaegerConfig;
 use quickwit_metrics::{counter, histogram, label_values};
 use quickwit_opentelemetry::otlp::{
@@ -194,7 +195,7 @@ impl JaegerService {
         debug_assert_eq!(request.trace_id.len(), 16);
         let trace_id = TraceId::try_from(request.trace_id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let end = OffsetDateTime::now_utc().unix_timestamp();
+        let end = now_unix_timestamp_secs();
         let start = end - self.lookback_period_secs;
         let search_window = start..=end;
         let response = self
@@ -496,7 +497,7 @@ pub(crate) async fn get_services_impl(
     debug!(index_ids=?index_id_patterns, "`get_services` request");
 
     let max_hits = Some(1_000);
-    let start_timestamp = Some(OffsetDateTime::now_utc().unix_timestamp() - lookback_period_secs);
+    let start_timestamp = Some(now_unix_timestamp_secs() - lookback_period_secs);
 
     let search_request = ListTermsRequest {
         index_id_patterns,
@@ -529,7 +530,7 @@ pub(crate) async fn get_operations_impl(
     debug!(service=%service, span_kind=%span_kind, index_ids=?index_id_patterns, "`get_operations` request");
 
     let max_hits = Some(1_000);
-    let start_timestamp = Some(OffsetDateTime::now_utc().unix_timestamp() - lookback_period_secs);
+    let start_timestamp = Some(now_unix_timestamp_secs() - lookback_period_secs);
 
     let span_kind_opt = span_kind.parse().ok();
     let start_key = SpanFingerprint::start_key(&service, span_kind_opt.clone());
@@ -723,7 +724,6 @@ pub(crate) fn build_aggregations_query(num_traces: usize) -> String {
     query
 }
 
-#[allow(clippy::result_large_err)]
 fn qw_span_to_jaeger_span(qw_span_json: &str) -> Result<JaegerSpan, Status> {
     let mut qw_span: QwSpan = json_deserialize(qw_span_json, "span")?;
 
@@ -995,7 +995,6 @@ fn otlp_attributes_to_jaeger_tags_inner(
 
 /// Converts OpenTelemetry links to Jaeger span references.
 /// <https://opentelemetry.io/docs/specs/otel/trace/sdk_exporters/jaeger/#links>
-#[allow(clippy::result_large_err)]
 fn otlp_links_to_jaeger_references(
     trace_id: &TraceId,
     parent_span_id_opt: Option<SpanId>,
@@ -1027,7 +1026,6 @@ fn otlp_links_to_jaeger_references(
     Ok(references)
 }
 
-#[allow(clippy::result_large_err)]
 fn qw_event_to_jaeger_log(event: QwEvent) -> Result<JaegerLog, Status> {
     let timestamp = to_well_known_timestamp(event.event_timestamp_nanos);
     // "OpenTelemetry Event’s name field should be added to Jaeger Log’s fields map as follows: name
@@ -1057,7 +1055,6 @@ fn qw_event_to_jaeger_log(event: QwEvent) -> Result<JaegerLog, Status> {
     Ok(log)
 }
 
-#[allow(clippy::result_large_err)]
 fn collect_trace_ids(
     trace_ids_postcard: &[u8],
 ) -> Result<(Vec<TraceId>, TimeIntervalSecs), Status> {
@@ -1078,7 +1075,6 @@ fn collect_trace_ids(
     Ok((trace_ids, start..=end))
 }
 
-#[allow(clippy::result_large_err)]
 fn json_deserialize<'a, T>(json: &'a str, label: &'static str) -> Result<T, Status>
 where T: Deserialize<'a> {
     match serde_json::from_str(json) {
@@ -1092,7 +1088,6 @@ where T: Deserialize<'a> {
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn postcard_deserialize<'a, T>(json: &'a [u8], label: &'static str) -> Result<T, Status>
 where T: Deserialize<'a> {
     match postcard::from_bytes(json) {

@@ -27,6 +27,8 @@ mod publisher_message;
 mod raw_doc_batch;
 mod shard_positions;
 mod split_attrs;
+mod split_batch_context;
+mod split_stats;
 
 use std::sync::Arc;
 
@@ -47,10 +49,12 @@ pub use processed_doc::{ProcessedDoc, ProcessedDocBatch};
 pub use publish_lock::{NewPublishLock, PublishLock};
 pub use publisher_message::SplitsUpdate;
 use quickwit_proto::types::PublishToken;
-pub use raw_doc_batch::RawDocBatch;
+pub use raw_doc_batch::{RawDoc, RawDocBatch};
 pub(crate) use shard_positions::LocalShardPositionsUpdate;
 pub use shard_positions::ShardPositionsService;
 pub use split_attrs::{SplitAttrs, create_split_metadata};
+pub use split_batch_context::SplitBatchContext;
+pub use split_stats::SplitStats;
 
 /// Shared, live publish token owned by an indexing pipeline. The source writes it on reset and
 /// shard re-acquisition; the publisher reads it at publish time. `None` means no token (merge

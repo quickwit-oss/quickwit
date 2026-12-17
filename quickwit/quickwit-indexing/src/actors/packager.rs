@@ -43,7 +43,7 @@ const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")
 
 use crate::actors::Uploader;
 use crate::models::{
-    EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch,
+    EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch, SplitStats,
 };
 
 /// The role of the packager is to get an index writer and
@@ -78,7 +78,7 @@ impl Packager {
         }
     }
 
-    pub async fn process_indexed_split(
+    pub fn process_indexed_split(
         &self,
         split: IndexedSplit,
         ctx: &ActorContext<Self>,
@@ -107,6 +107,10 @@ impl Actor for Packager {
         self.actor_name.to_string()
     }
 
+    fn task_metrics_label(&self) -> &'static str {
+        quickwit_actors::to_task_metrics_label(self.actor_name)
+    }
+
     fn runtime_handle(&self) -> Handle {
         RuntimeType::Blocking.get_runtime_handle()
     }
@@ -116,7 +120,12 @@ impl Actor for Packager {
 impl Handler<IndexedSplitBatch> for Packager {
     type Reply = ();
 
-    #[instrument(level = "info", name = "packager", parent=batch.batch_parent_span.id(), skip_all)]
+    #[instrument(
+        level = "info",
+        name = "packager",
+        parent=batch.context.batch_parent_span.id(),
+        skip_all
+    )]
     async fn handle(
         &mut self,
         batch: IndexedSplitBatch,
@@ -134,7 +143,7 @@ impl Handler<IndexedSplitBatch> for Packager {
         fail_point!("packager:before");
         let mut packaged_splits = Vec::with_capacity(batch.splits.len());
         for split in batch.splits {
-            if batch.publish_lock.is_dead() {
+            if batch.context.publish_lock.is_dead() {
                 // TODO: Remove the junk right away?
                 info!(
                     split_ids=?split_ids,
@@ -142,18 +151,12 @@ impl Handler<IndexedSplitBatch> for Packager {
                 );
                 return Ok(());
             }
-            let packaged_split = self.process_indexed_split(split, ctx).await?;
+            let packaged_split = self.process_indexed_split(split, ctx)?;
             packaged_splits.push(packaged_split);
         }
         ctx.send_message(
             &self.uploader_mailbox,
-            PackagedSplitBatch::new(
-                packaged_splits,
-                batch.checkpoint_delta_opt,
-                batch.publish_lock,
-                batch.merge_task_opt,
-                batch.batch_parent_span,
-            ),
+            PackagedSplitBatch::new(packaged_splits, batch.context),
         )
         .await?;
         fail_point!("packager:after");
@@ -308,6 +311,18 @@ fn create_packaged_split(
 
     let serialized_split_fields = serialize_fields_metadata(&fields_metadata);
 
+    let searcher = index_reader.searcher();
+    let split_stats = match searcher.segment_readers().first() {
+        Some(segment_reader) => SplitStats::compute(
+            segment_reader,
+            &fields_metadata,
+            &split_files,
+            serialized_split_fields.len() as u64,
+            hotcache_bytes.len() as u64,
+        )?,
+        None => SplitStats::default(),
+    };
+
     let packaged_split = PackagedSplit {
         serialized_split_fields,
         split_attrs: split.split_attrs,
@@ -315,6 +330,7 @@ fn create_packaged_split(
         tags,
         split_files,
         hotcache_bytes,
+        split_stats,
     };
     Ok(packaged_split)
 }
@@ -381,11 +397,10 @@ mod tests {
     use tantivy::directory::MmapDirectory;
     use tantivy::schema::{FAST, NumericOptions, STRING, Schema, TEXT, Type};
     use tantivy::{DateTime, IndexBuilder, IndexSettings, doc};
-    use tracing::Span;
 
     use super::*;
     use crate::controlled_directory::ControlledDirectory;
-    use crate::models::{PublishLock, SplitAttrs};
+    use crate::models::{SplitAttrs, SplitBatchContext};
 
     #[test]
     fn serialize_field_metadata_test() {
@@ -569,10 +584,11 @@ mod tests {
         packager_mailbox
             .send_message(IndexedSplitBatch {
                 splits: vec![indexed_split],
-                checkpoint_delta_opt: IndexCheckpointDelta::for_test("source_id", 10..20).into(),
-                publish_lock: PublishLock::default(),
-                merge_task_opt: None,
-                batch_parent_span: Span::none(),
+                context: SplitBatchContext {
+                    checkpoint_delta_opt: IndexCheckpointDelta::for_test("source_id", 10..20)
+                        .into(),
+                    ..Default::default()
+                },
             })
             .await?;
         assert_eq!(

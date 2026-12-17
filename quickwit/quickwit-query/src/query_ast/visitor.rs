@@ -133,6 +133,118 @@ pub trait QueryAstVisitor<'a> {
     }
 }
 
+/// Simple trait to implement a mutable Visitor over the QueryAst.
+pub trait QueryAstVisitorMut<'a> {
+    type Err;
+
+    fn visit(&mut self, query_ast: &'a mut QueryAst) -> Result<(), Self::Err> {
+        match query_ast {
+            QueryAst::Bool(bool_query) => self.visit_bool(bool_query),
+            QueryAst::Term(term_query) => self.visit_term(term_query),
+            QueryAst::TermSet(term_set_query) => self.visit_term_set(term_set_query),
+            QueryAst::FullText(full_text_query) => self.visit_full_text(full_text_query),
+            QueryAst::PhrasePrefix(phrase_prefix_query) => {
+                self.visit_phrase_prefix(phrase_prefix_query)
+            }
+            QueryAst::Range(range_query) => self.visit_range(range_query),
+            QueryAst::MatchAll => self.visit_match_all(),
+            QueryAst::MatchNone => self.visit_match_none(),
+            QueryAst::Boost { underlying, boost } => self.visit_boost(underlying, *boost),
+            QueryAst::UserInput(user_text_query) => self.visit_user_text(user_text_query),
+            QueryAst::FieldPresence(exists) => self.visit_exists(exists),
+            QueryAst::Wildcard(wildcard) => self.visit_wildcard(wildcard),
+            QueryAst::Regex(regex) => self.visit_regex(regex),
+            QueryAst::Cache(cache_node) => self.visit_cache_node(cache_node),
+            QueryAst::CalcField(calc_field_query) => self.visit_calc_field(calc_field_query),
+        }
+    }
+
+    fn visit_bool(&mut self, bool_query: &'a mut BoolQuery) -> Result<(), Self::Err> {
+        for ast in bool_query
+            .must
+            .iter_mut()
+            .chain(bool_query.should.iter_mut())
+            .chain(bool_query.must_not.iter_mut())
+            .chain(bool_query.filter.iter_mut())
+        {
+            self.visit(ast)?;
+        }
+        Ok(())
+    }
+
+    fn visit_term(&mut self, _term_query: &'a mut TermQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_term_set(&mut self, _term_query: &'a mut TermSetQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_full_text(&mut self, _full_text: &'a mut FullTextQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_phrase_prefix(
+        &mut self,
+        _phrase_query: &'a mut PhrasePrefixQuery,
+    ) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_match_all(&mut self) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_match_none(&mut self) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_boost(
+        &mut self,
+        underlying: &'a mut QueryAst,
+        _boost: NotNaNf32,
+    ) -> Result<(), Self::Err> {
+        self.visit(underlying)
+    }
+
+    fn visit_range(&mut self, _range_query: &'a mut RangeQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_user_text(
+        &mut self,
+        _user_text_query: &'a mut UserInputQuery,
+    ) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_exists(&mut self, _exists_query: &'a mut FieldPresenceQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_wildcard(&mut self, _wildcard_query: &'a mut WildcardQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_regex(&mut self, _regex_query: &'a mut RegexQuery) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_calc_field(
+        &mut self,
+        _calc_field_query: &'a mut CalcFieldQuery,
+    ) -> Result<(), Self::Err> {
+        Ok(())
+    }
+
+    fn visit_cache_node(&mut self, cache_node: &'a mut CacheNode) -> Result<(), Self::Err> {
+        if !matches!(cache_node.state, CacheState::CacheHit(_)) {
+            self.visit(&mut cache_node.inner)?;
+        }
+        Ok(())
+    }
+}
+
 /// Simple trait to implement a Visitor over the QueryAst.
 pub trait QueryAstTransformer {
     type Err;

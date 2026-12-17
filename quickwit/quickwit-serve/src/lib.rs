@@ -14,6 +14,7 @@
 
 #![recursion_limit = "256"]
 
+mod body_limit;
 mod build_info;
 mod cluster_api;
 mod decompression;
@@ -58,7 +59,6 @@ use bytesize::ByteSize;
 pub(crate) use decompression::Body;
 pub use format::BodyFormat;
 use futures::StreamExt;
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use quickwit_actors::{ActorExitStatus, ActorHandle, Mailbox, SpawnContext, Universe};
 use quickwit_cluster::{
@@ -80,11 +80,11 @@ use quickwit_compaction::{
     wait_for_compactor_decommission,
 };
 use quickwit_config::service::QuickwitService;
-use quickwit_config::{ClusterConfig, IngestApiConfig, NodeConfig, disable_ingest_v1};
+use quickwit_config::{IngestApiConfig, NodeConfig, disable_ingest_v1};
 use quickwit_control_plane::control_plane::{ControlPlane, ControlPlaneEventSubscriber};
 use quickwit_control_plane::{IndexerPool, IndexerPoolEntry};
 use quickwit_index_management::{IndexService as IndexManager, IndexServiceError};
-use quickwit_indexing::actors::{IndexingService, MergeSchedulerService};
+use quickwit_indexing::actors::{IndexingService, MergeSchedulerService, UploadShutdown};
 use quickwit_indexing::models::ShardPositionsService;
 use quickwit_indexing::{IndexingSplitCache, start_indexing_service};
 use quickwit_ingest::{
@@ -123,6 +123,7 @@ pub use quickwit_telemetry_exporters::{EnvFilterReloadFn, do_nothing_env_filter_
 pub use quickwit_transport::reload_tls_cert;
 use tcp_listener::TcpListenerResolver;
 use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tonic::codec::CompressionEncoding;
 use tonic_health::ServingStatus;
@@ -424,7 +425,6 @@ async fn start_control_plane_if_needed(
             universe,
             event_broker,
             self_node_id,
-            cluster.clone(),
             indexer_pool.clone(),
             ingester_pool.clone(),
             primary_metastore_client.clone(),
@@ -506,9 +506,9 @@ async fn shutdown_signal_handler(
     shutdown_token: CancellationToken,
     universe: Universe,
     ingester_opt: Option<Ingester>,
-    ingester_decommission_timeout: Duration,
+    indexer_upload_shutdown: UploadShutdown,
     compactor_service_opt: Option<Mailbox<CompactorService>>,
-    compactor_decommission_timeout: Duration,
+    compactor_upload_shutdown: UploadShutdown,
     grpc_shutdown_trigger_tx: oneshot::Sender<()>,
     rest_shutdown_trigger_tx: oneshot::Sender<()>,
     health_shutdown_trigger_tx_opt: Option<oneshot::Sender<()>>,
@@ -522,31 +522,48 @@ async fn shutdown_signal_handler(
             error!("server supervisor exited; initiating shutdown");
         }
     }
-    if let Some(ingester) = &ingester_opt
-        && let Err(error) = ingester.decommission(DecommissionRequest {}).await
-    {
-        error!("failed to initiate ingester decommission: {:?}", error);
-    }
-    let compactor_status_rx_opt = notify_compactor_decommission(compactor_service_opt.as_ref())
+    let now = Instant::now();
+    let (indexer_deadline, _indexer_upload_timer) = indexer_upload_shutdown.start_decommission(now);
+    let (compactor_deadline, _compactor_upload_timer) =
+        compactor_upload_shutdown.start_decommission(now);
+
+    let decommission_ingester = async {
+        let Some(ingester) = &ingester_opt else {
+            return Ok(());
+        };
+        let result = timeout_at(
+            indexer_deadline,
+            ingester.decommission(DecommissionRequest {}),
+        )
         .await
-        .unwrap_or_else(|error| {
-            error!("failed to initiate compactor decommission: {:?}", error);
-            None
-        });
-    let ingester_decommission = OptionFuture::from(
-        ingester_opt
-            .as_ref()
-            .map(|ingester| ingester.wait_for_decommission(ingester_decommission_timeout)),
-    );
-    let (ingester_result, compactor_result) = tokio::join!(
-        ingester_decommission,
-        wait_for_compactor_decommission(compactor_status_rx_opt, compactor_decommission_timeout),
-    );
-    if let Some(Err(error)) = ingester_result {
-        error!("failed to decommission ingester gracefully: {:?}", error);
+        .context("timed out initiating ingester decommission")?;
+        if let Err(error) = result {
+            error!(?error, "failed to initiate ingester decommission");
+        }
+        ingester
+            .wait_for_decommission(indexer_deadline.saturating_duration_since(Instant::now()))
+            .await
+    };
+    let decommission_compactor = async {
+        let status_rx_opt = timeout_at(
+            compactor_deadline,
+            notify_compactor_decommission(compactor_service_opt.as_ref()),
+        )
+        .await
+        .context("timed out initiating compactor decommission")??;
+        wait_for_compactor_decommission(
+            status_rx_opt,
+            compactor_deadline.saturating_duration_since(Instant::now()),
+        )
+        .await
+    };
+    let (ingester_result, compactor_result) =
+        tokio::join!(decommission_ingester, decommission_compactor);
+    if let Err(error) = ingester_result {
+        error!(?error, "failed to decommission ingester gracefully");
     }
     if let Err(error) = compactor_result {
-        error!("failed to decommission compactor gracefully: {:?}", error);
+        error!(?error, "failed to decommission compactor gracefully");
     }
     let actor_exit_statuses = universe.quit().await;
 
@@ -584,6 +601,10 @@ pub async fn serve_quickwit(
     let indexer_pool = IndexerPool::default();
     let ingester_pool = IngesterPool::default();
     let universe = Universe::new();
+    let ingester_decommission_timeout = node_config.ingest_api_config.decommission_timeout();
+    let compactor_decommission_timeout = node_config.compactor_config.decommission_timeout();
+    let indexer_upload_shutdown = UploadShutdown::new(ingester_decommission_timeout);
+    let compactor_upload_shutdown = UploadShutdown::new(compactor_decommission_timeout);
     let grpc_config = node_config.grpc_config.clone();
 
     // Instantiate the local metastore gRPC server for this node (the primary metastore, a
@@ -657,6 +678,7 @@ pub async fn serve_quickwit(
             event_broker.clone(),
             merge_scheduler_mailbox_opt,
             split_cache,
+            indexer_upload_shutdown.clone(),
         )
         .await
         .context("failed to start indexing service")?;
@@ -741,7 +763,7 @@ pub async fn serve_quickwit(
         };
 
     // Initialize Lambda invoker if enabled and searcher service is running
-    let searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
+    let mut searcher_context = if node_config.is_service_enabled(QuickwitService::Searcher) {
         if let Some(lambda_config) = &node_config.searcher_config.lambda {
             #[cfg(feature = "lambda")]
             {
@@ -749,11 +771,11 @@ pub async fn serve_quickwit(
                 warn!("offloading to lambda is EXPERIMENTAL. Use at your own risk");
                 let invoker =
                     quickwit_lambda_client::try_get_or_deploy_invoker(lambda_config).await?;
-                Arc::new(SearcherContext::new(
+                SearcherContext::new(
                     node_config.searcher_config.clone(),
                     search_split_cache_opt,
                     Some(invoker),
-                ))
+                )
             }
             #[cfg(not(feature = "lambda"))]
             {
@@ -761,17 +783,26 @@ pub async fn serve_quickwit(
                 bail!("lambda support is statically disabled, but enabled in configuration");
             }
         } else {
-            Arc::new(SearcherContext::new_without_invoker(
+            SearcherContext::new_without_invoker(
                 node_config.searcher_config.clone(),
                 search_split_cache_opt,
-            ))
+            )
         }
     } else {
-        Arc::new(SearcherContext::new_without_invoker(
+        SearcherContext::new_without_invoker(
             node_config.searcher_config.clone(),
             search_split_cache_opt,
-        ))
+        )
     };
+
+    if node_config.is_service_enabled(QuickwitService::Searcher) {
+        searcher_context
+            .initialize_storage_caches(&storage_resolver)
+            .await
+            .context("failed to open searcher storage caches")?;
+    }
+
+    let searcher_context = Arc::new(searcher_context);
 
     let read_replica_metastore_client_opt = local_metastore_server
         .resolve_read_only_client(&cluster, &node_config)
@@ -862,6 +893,7 @@ pub async fn serve_quickwit(
             split_cache,
             event_broker.clone(),
             compaction_root_directory,
+            compactor_upload_shutdown.clone(),
         )
         .await
         .context("failed to start compactor service")?;
@@ -903,8 +935,6 @@ pub async fn serve_quickwit(
 
     let grpc_listen_addr = node_config.grpc_listen_addr;
     let rest_listen_addr = node_config.rest_config.listen_addr;
-    let ingester_decommission_timeout = node_config.ingest_api_config.decommission_timeout();
-    let compactor_decommission_timeout = node_config.compactor_config.decommission_timeout();
     let quickwit_services: Arc<QuickwitServices> = Arc::new(QuickwitServices {
         node_config: Arc::new(node_config),
         cluster: cluster.clone(),
@@ -1016,9 +1046,9 @@ pub async fn serve_quickwit(
         shutdown_token.clone(),
         universe,
         ingester_opt,
-        ingester_decommission_timeout,
+        indexer_upload_shutdown,
         compactor_service_opt,
-        compactor_decommission_timeout,
+        compactor_upload_shutdown,
         grpc_shutdown_trigger_tx,
         rest_shutdown_trigger_tx,
         health_shutdown_trigger_tx_opt,
@@ -1116,6 +1146,7 @@ fn ingester_service_layer_stack(
         .stack_retain_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_truncate_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_close_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
+        .stack_advertise_shards_layer(quickwit_common::tower::OneTaskPerCallLayer)
         .stack_decommission_layer(quickwit_common::tower::OneTaskPerCallLayer)
 }
 
@@ -1382,24 +1413,16 @@ async fn setup_control_plane(
     universe: &Universe,
     event_broker: &EventBroker,
     self_node_id: NodeId,
-    cluster: Cluster,
     indexer_pool: IndexerPool,
     ingester_pool: IngesterPool,
     metastore: MetastoreServiceClient,
     default_index_root_uri: Uri,
     ingest_api_config: &IngestApiConfig,
 ) -> anyhow::Result<Mailbox<ControlPlane>> {
-    let cluster_id = cluster.cluster_id().to_string();
-    let cluster_config = ClusterConfig {
-        cluster_id,
-        auto_create_indexes: true,
-        default_index_root_uri,
-        shard_throughput_limit: ingest_api_config.shard_throughput_limit,
-        shard_scale_up_factor: ingest_api_config.shard_scale_up_factor,
-    };
     let (control_plane_mailbox, _control_plane_handle, mut readiness_rx) = ControlPlane::spawn(
         universe,
-        cluster_config,
+        default_index_root_uri,
+        ingest_api_config,
         self_node_id,
         indexer_pool,
         ingester_pool,

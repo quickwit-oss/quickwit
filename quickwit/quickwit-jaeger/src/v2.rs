@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use prost_types::Timestamp as WellKnownTimestamp;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_metrics::{counter, histogram, label_values};
 use quickwit_opentelemetry::otlp::{
     OTEL_TRACES_INDEX_ID, Span as QwSpan, TraceId,
@@ -44,7 +45,6 @@ use quickwit_query::BooleanOperand;
 use quickwit_query::query_ast::{BoolQuery, QueryAst, TermQuery, UserInputQuery};
 use quickwit_search::SearchService;
 use serde_json::Value as JsonValue;
-use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -161,7 +161,7 @@ impl TraceReader for JaegerService {
                     }
                 };
 
-                let end = OffsetDateTime::now_utc().unix_timestamp();
+                let end = now_unix_timestamp_secs();
                 let search_window = (end - lookback_period_secs)..=end;
 
                 let otel_spans = match stream_otel_spans_impl(
@@ -615,7 +615,6 @@ fn json_value_to_otel_kv(key: String, value: JsonValue) -> OtelKeyValue {
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn qw_span_from_json(qw_span_json: &str) -> Result<QwSpan, Status> {
     json_deserialize(qw_span_json, "span")
 }
