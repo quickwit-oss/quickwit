@@ -729,7 +729,6 @@ fn split_query_predicate(split: &&Split, query: &ListSplitsQuery) -> bool {
     {
         return false;
     }
-
     if !query.excluded_split_ids.is_empty()
         && query
             .excluded_split_ids
@@ -737,33 +736,33 @@ fn split_query_predicate(split: &&Split, query: &ListSplitsQuery) -> bool {
     {
         return false;
     }
-
+    if query
+        .excluded_doc_mapping_uids
+        .contains(&split.split_metadata.doc_mapping_uid)
+    {
+        return false;
+    }
     if !split_tag_filter(&split.split_metadata, query.tags.as_ref()) {
         return false;
     }
-
     if !query.split_states.is_empty() && !query.split_states.contains(&split.split_state) {
         return false;
     }
-
     if !query
         .delete_opstamp
         .contains(&split.split_metadata.delete_opstamp)
     {
         return false;
     }
-
     if !query.update_timestamp.contains(&split.update_timestamp) {
         return false;
     }
-
     if !query
         .create_timestamp
         .contains(&split.split_metadata.create_timestamp)
     {
         return false;
     }
-
     match &query.mature {
         Bound::Included(evaluation_datetime) => {
             return split.split_metadata.is_mature(*evaluation_datetime);
@@ -773,7 +772,6 @@ fn split_query_predicate(split: &&Split, query: &ListSplitsQuery) -> bool {
         }
         Bound::Unbounded => {}
     }
-
     if let Some(range) = &split.split_metadata.time_range {
         if !query.time_range.overlaps_with(range.clone()) {
             return false;
@@ -784,13 +782,11 @@ fn split_query_predicate(split: &&Split, query: &ListSplitsQuery) -> bool {
             return false;
         }
     }
-
     if let Some(node_id) = &query.node_id
         && split.split_metadata.node_id != *node_id
     {
         return false;
     }
-
     if let Some((index_uid, split_id)) = &query.after_split {
         if *index_uid > split.split_metadata.index_uid {
             return false;
@@ -801,7 +797,6 @@ fn split_query_predicate(split: &&Split, query: &ListSplitsQuery) -> bool {
             return false;
         }
     }
-
     true
 }
 
