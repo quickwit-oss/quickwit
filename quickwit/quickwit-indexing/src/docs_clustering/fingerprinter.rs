@@ -81,22 +81,43 @@ const DEFAULT_MAX_GROUPING_TOKENS: usize = 50;
 // Inline 4 hashes to avoid heap allocations.
 // This is usually enough for most use cases.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Fingerprint(SmallVec<[u64; 4]>);
+pub struct Fingerprint {
+    hashes: SmallVec<[u64; 4]>,
+    /// Bitmask of policy levels (bit `i` = level `i`, for `i < 64`) where every configured method
+    /// saw an absent value (no field present / no paths found).
+    absent_levels_mask: u64,
+}
+
+impl Fingerprint {
+    pub(crate) fn absent_levels_mask(&self) -> u64 {
+        self.absent_levels_mask
+    }
+}
 
 impl Deref for Fingerprint {
     type Target = [u64];
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.hashes
     }
 }
 
 #[cfg(test)]
 impl Fingerprint {
     pub(crate) fn new<const N: usize>(hashes: [u64; N]) -> Self {
+        Self::with_absent_levels_mask(hashes, 0)
+    }
+
+    pub(crate) fn with_absent_levels_mask<const N: usize>(
+        hashes: [u64; N],
+        absent_levels_mask: u64,
+    ) -> Self {
         let mut fingerprint = SmallVec::new();
         fingerprint.extend_from_slice(&hashes);
-        Self(fingerprint)
+        Self {
+            hashes: fingerprint,
+            absent_levels_mask,
+        }
     }
 }
 
@@ -128,31 +149,45 @@ impl Fingerprinter {
     }
 
     pub fn fingerprint(&self, json_value: &JsonValue) -> Fingerprint {
-        let mut fingerprint = SmallVec::new();
-        for policy in self.policies.iter() {
+        let mut hashes = SmallVec::new();
+        let mut absent_levels_mask = 0u64;
+        for (level, policy) in self.policies.iter().enumerate() {
             let mut hasher = FnvHasher::default();
+            let mut any_present = false;
 
             for method in policy.fingerprint.iter() {
-                match method {
+                let present = match method {
                     ClusteringMethod::Structure { exclude } => {
-                        self.hash_structure(json_value, exclude, &mut hasher);
+                        self.hash_structure(json_value, exclude, &mut hasher)
                     }
                     ClusteringMethod::Raw { path } => {
-                        self.hash_raw_value(json_value, path, &mut hasher);
+                        self.hash_raw_value(json_value, path, &mut hasher)
                     }
                     ClusteringMethod::Tokenized { path, max_tokens } => {
-                        self.hash_string_tokenized(json_value, path, *max_tokens, &mut hasher);
+                        self.hash_string_tokenized(json_value, path, *max_tokens, &mut hasher)
                     }
-                }
+                };
+                any_present |= present;
             }
 
-            fingerprint.push(hasher.finish());
+            if !any_present && level < u64::BITS as usize {
+                absent_levels_mask |= 1u64 << level;
+            }
+            hashes.push(hasher.finish());
         }
 
-        Fingerprint(fingerprint)
+        Fingerprint {
+            hashes,
+            absent_levels_mask,
+        }
     }
 
-    fn hash_structure(&self, value: &JsonValue, exclude: &[JsonPath], hasher: &mut FnvHasher) {
+    fn hash_structure(
+        &self,
+        value: &JsonValue,
+        exclude: &[JsonPath],
+        hasher: &mut FnvHasher,
+    ) -> bool {
         fn walk<'a>(
             json_value: &'a JsonValue,
             exclude: &[JsonPath],
@@ -189,6 +224,7 @@ impl Fingerprinter {
         walk(value, exclude, &mut current, &mut paths);
         paths.sort_unstable();
 
+        let has_paths = !paths.is_empty();
         for path in paths {
             for component in path {
                 hasher.write(component.as_bytes());
@@ -196,9 +232,15 @@ impl Fingerprinter {
             }
             hasher.write_u8(PATH_SEPARATOR);
         }
+        has_paths
     }
 
-    fn hash_raw_value(&self, json_value: &JsonValue, path: &JsonPath, hasher: &mut FnvHasher) {
+    fn hash_raw_value(
+        &self,
+        json_value: &JsonValue,
+        path: &JsonPath,
+        hasher: &mut FnvHasher,
+    ) -> bool {
         fn hash_raw_value_inner(json_value: &JsonValue, hasher: &mut FnvHasher) {
             const RAW_NULL: u8 = 0;
             const RAW_BOOL: u8 = 1;
@@ -245,11 +287,12 @@ impl Fingerprinter {
         let Some(json_value) = get_leaf_json_value(json_value, path) else {
             hasher.write_u8(FIELD_ABSENT);
             hasher.write_u8(FIELD_BOUNDARY);
-            return;
+            return false;
         };
         hasher.write_u8(FIELD_PRESENT);
         hash_raw_value_inner(json_value, hasher);
         hasher.write_u8(FIELD_BOUNDARY);
+        true
     }
 
     fn hash_string_tokenized(
@@ -258,11 +301,11 @@ impl Fingerprinter {
         path: &JsonPath,
         max_tokens: Option<usize>,
         hasher: &mut FnvHasher,
-    ) {
+    ) -> bool {
         let Some(value) = get_leaf_string(json_value, path) else {
             hasher.write_u8(FIELD_ABSENT);
             hasher.write_u8(FIELD_BOUNDARY);
-            return;
+            return false;
         };
         hasher.write_u8(FIELD_PRESENT);
 
@@ -273,6 +316,7 @@ impl Fingerprinter {
         }
 
         hasher.write_u8(FIELD_BOUNDARY);
+        true
     }
 }
 
@@ -550,5 +594,42 @@ mod tests {
 
         assert_eq!(doc1_fingerprint[0], doc2_fingerprint[0]);
         assert_ne!(doc1_fingerprint[1], doc2_fingerprint[1]);
+    }
+
+    #[test]
+    fn absent_levels_mask_tracks_levels_with_no_present_fields() {
+        let docs_clustering_config = docs_clustering_config(serde_json::json!([
+            {
+                "fingerprint": [
+                    {"path": "source", "kind": "raw"},
+                    {"path": "service", "kind": "raw"}
+                ]
+            },
+            {
+                "fingerprint": [{"path": "status", "kind": "raw"}]
+            },
+            {
+                "fingerprint": [{"path": "message", "kind": "tokenized"}]
+            }
+        ]));
+        let fingerprinter = Fingerprinter::new(&docs_clustering_config);
+
+        // All levels have at least one present field.
+        let full = parse(r#"{"source":"nginx","status":"info","message":"GET /health"}"#);
+        assert_eq!(fingerprinter.fingerprint(&full).absent_levels_mask(), 0);
+
+        // Level 2 (`message`) missing or non-string -> bit 2 set.
+        let no_msg = parse(r#"{"source":"nginx","status":"info","message":123}"#);
+        assert_eq!(
+            fingerprinter.fingerprint(&no_msg).absent_levels_mask(),
+            1 << 2
+        );
+
+        // Level 0 (`source` and `service` both missing) and level 2 missing -> bits 0 and 2 set.
+        let only_status = parse(r#"{"status":"error"}"#);
+        assert_eq!(
+            fingerprinter.fingerprint(&only_status).absent_levels_mask(),
+            (1 << 0) | (1 << 2)
+        );
     }
 }

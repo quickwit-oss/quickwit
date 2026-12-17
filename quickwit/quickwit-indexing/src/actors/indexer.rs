@@ -339,7 +339,7 @@ impl IndexerState {
             let split_doc_id = indexed_split.split_attrs.num_docs as DocId;
             indexed_split.split_attrs.num_docs += 1;
             if let Some(doc_id_clusterer) = indexed_split.doc_id_clusterer_opt.as_mut() {
-                doc_id_clusterer.push(fingerprint_opt, split_doc_id);
+                doc_id_clusterer.push(fingerprint_opt, split_doc_id, num_bytes as u64);
             }
             if let Some(timestamp) = timestamp_opt {
                 record_timestamp(timestamp, &mut indexed_split.split_attrs.time_range);

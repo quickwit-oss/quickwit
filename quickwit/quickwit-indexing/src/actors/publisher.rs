@@ -241,6 +241,7 @@ impl Handler<SplitsUpdate> for Publisher {
         let SplitsUpdate {
             index_uid,
             new_splits,
+            new_split_stats,
             replaced_split_ids,
             context,
         } = split_update;
@@ -292,8 +293,8 @@ impl Handler<SplitsUpdate> for Publisher {
             }
             return Err(publish_error);
         }
-        for split in &new_splits {
-            record_published_split(&index_id, split);
+        for (idx, split) in new_splits.iter().enumerate() {
+            record_published_split(&index_id, split, new_split_stats.get(idx));
         }
         let num_docs: usize = new_splits.iter().map(|split| split.num_docs).sum();
         // `footer_offsets.end` is the on-disk size of the split file in bytes.
@@ -397,6 +398,7 @@ mod tests {
                         split_id: "split".into(),
                         ..Default::default()
                     }],
+                    new_split_stats: Vec::new(),
                     replaced_split_ids: Vec::new(),
                     context: SplitBatchContext {
                         checkpoint_delta_opt: Some(IndexCheckpointDelta {
@@ -473,6 +475,7 @@ mod tests {
                 .send_message(SplitsUpdate {
                     index_uid: ref_index_uid.clone(),
                     new_splits: Vec::new(),
+                    new_split_stats: Vec::new(),
                     replaced_split_ids: Vec::new(),
                     context: SplitBatchContext {
                         checkpoint_delta_opt: Some(IndexCheckpointDelta {
@@ -539,6 +542,7 @@ mod tests {
                     split_id: "split3".into(),
                     ..Default::default()
                 }],
+                new_split_stats: Vec::new(),
                 replaced_split_ids: vec![SplitId::from("split1"), SplitId::from("split2")],
                 context: SplitBatchContext::default(),
             })
@@ -578,6 +582,7 @@ mod tests {
             .send_message(SplitsUpdate {
                 index_uid: IndexUid::new_with_random_ulid("index"),
                 new_splits: vec![SplitMetadata::for_test("test-split".into())],
+                new_split_stats: Vec::new(),
                 replaced_split_ids: Vec::new(),
                 context: SplitBatchContext {
                     publish_lock,
@@ -629,6 +634,7 @@ mod tests {
                     split_id: SplitId::from("split"),
                     ..Default::default()
                 }],
+                new_split_stats: Vec::new(),
                 replaced_split_ids: Vec::new(),
                 context: SplitBatchContext::default(),
             })
@@ -670,6 +676,7 @@ mod tests {
                 split_id: SplitId::from(split_id),
                 ..Default::default()
             }],
+            new_split_stats: Vec::new(),
             replaced_split_ids: Vec::new(),
             context: SplitBatchContext {
                 publish_lock: publish_lock.clone(),
@@ -738,6 +745,7 @@ mod tests {
                     split_id: SplitId::from("split"),
                     ..Default::default()
                 }],
+                new_split_stats: Vec::new(),
                 replaced_split_ids: Vec::new(),
                 context: SplitBatchContext {
                     publish_lock: publish_lock.clone(),
