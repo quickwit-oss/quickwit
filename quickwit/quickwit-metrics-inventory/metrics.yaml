@@ -90,6 +90,10 @@ quickwit_cluster_gossip_sent_messages_total:
   module: quickwit_cluster::metrics
   kind: counter
   description: Total number of gossip messages sent.
+quickwit_cluster_grpc_address_reuse_total:
+  module: quickwit_cluster::metrics
+  kind: counter
+  description: Total number of times a node became ready while another ready node advertised the same gRPC address.
 quickwit_cluster_grpc_gossip_rounds_total:
   module: quickwit_cluster::metrics
   kind: counter
