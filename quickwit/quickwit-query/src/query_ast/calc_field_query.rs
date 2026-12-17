@@ -15,6 +15,7 @@
 use anyhow::Context as _;
 use regex_syntax::ast::{self, AssertionKind, Ast};
 use serde::{Deserialize, Serialize};
+use tantivy::columnar::StrColumnCodec;
 use tantivy::jitexpr::ast::{Function, Literal, UntypedExpr};
 use tantivy::query::doc_predicate_query::{DocPredicateQuery, JitExprPredicate};
 use tantivy::schema::{FieldType, Schema as TantivySchema, TextFieldIndexing};
@@ -35,15 +36,18 @@ use crate::{InvalidQuery, find_field_or_hit_dynamic};
 ///
 /// Eligible predicates of the form
 /// `(EQ (REGEXP_EXTRACT field "prefix(capture)suffix" 1u64) "literal")` (or the swapped
-/// literal/extract form, with any capture index or none for the whole match) on a string fast
-/// field or a fast JSON subfield are evaluated once per distinct value instead of once per
-/// document: the dictionary is walked with an FST *prefilter* regex, each accepted value is checked
-/// exactly, and documents are selected by their first value. When every matching value is indexed,
-/// the scorer prefers the postings of those terms over scanning every document. They match the
-/// same documents as the JIT path.
+/// literal/extract form, with any capture index or none for the whole match) on a
+/// dictionary-encoded string fast field or a fast JSON subfield are evaluated once per distinct
+/// value instead of once per document: the dictionary is walked with an FST *prefilter* regex,
+/// each accepted value is checked exactly, and documents are selected by their first value. When
+/// every matching value is indexed, the scorer prefers the postings of those terms over scanning
+/// every document. They match the same documents as the JIT path.
 ///
 /// In particular, `REGEXP_EXTRACT` sees only the first value of a multivalued field. A matching
 /// later value does not make the predicate match.
+///
+/// A string fast field using the plain codec has no dictionary: these predicates stay on the JIT
+/// path, which decodes the first value of every document.
 ///
 /// On raw-indexed fields, including JSON subfields, segments where every matching value is indexed
 /// visit only the postings of the matching terms. Other segments fall back to checking every
@@ -87,6 +91,13 @@ impl CalcFieldQuery {
         let (field, field_entry, json_path) = find_field_or_hit_dynamic(field_name, schema)?;
         // Non-fast fields cannot use the value dictionary scorer.
         if !field_entry.is_fast() {
+            return None;
+        }
+        // Plain-encoded fields have no value dictionary either: the predicate stays on the JIT
+        // path, which decodes the first value of each document.
+        if let FieldType::Str(text_options) = field_entry.field_type()
+            && text_options.get_fast_field_codec() == Some(StrColumnCodec::Plain)
+        {
             return None;
         }
         // The fast-field scorer remains valid without indexing. Postings are safe only when raw

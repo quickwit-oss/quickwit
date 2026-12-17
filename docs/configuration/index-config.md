@@ -135,7 +135,25 @@ fast:
 | `tokenizer` | Name of the `Tokenizer`. ([See tokenizers](#description-of-available-tokenizers)) for a list of available tokenizers.  | `default` |
 | `record`    | Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `fieldnorms` | Whether to store fieldnorms for the field. Fieldnorms are required to calculate the BM25 Score of the document. | `false` |
-| `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. | `false` |
+| `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. The codec of the fast field can be configured via `codec: plain` ([See fast field codecs](#description-of-available-fast-field-codecs)). | `false` |
+
+##### Description of available fast field codecs
+
+| Codec        | Description   |
+| ------------ | ------------- |
+| `dictionary` | Default. Stores a sorted dictionary of the values, and the term id of each value. Requires a `normalizer`. |
+| `plain`      | Stores compressed blocks of values, without dictionary nor term ids. Better suited to long, high cardinality values, such as log messages. Without `normalizer`, values are stored as is, whatever their length. A plain fast field cannot be used directly in aggregations or to sort, but calculated fields can read it. Not supported for JSON fields. |
+
+Example of a text field using the plain codec:
+
+```yaml
+name: message
+type: text
+tokenizer: default
+record: position
+fast:
+  codec: plain
+```
 
 ##### Description of available tokenizers
 
