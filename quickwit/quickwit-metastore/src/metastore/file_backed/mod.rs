@@ -305,69 +305,63 @@ impl FileBackedMetastore {
     ///
     /// If `index_id` is in a transitioning state `Creating` or `Deleting`, it will
     /// trigger an error.
-    /// If `index_id` is not yet in `per_index_metastores` map,
+    /// If `index_id` is not yet in the index map,
     /// a fetch to the storage will be initiated and might trigger an error.
     ///
     /// For a given index_id, only copies of the same index_view are returned.
     async fn index(&self, index_id: &str) -> MetastoreResult<Arc<Mutex<FileBackedIndex>>> {
-        {
-            // Happy path!
-            // If the object is already in our cache then we just return a copy.
-            //
-            // The handle is cloned and the guard released *before* awaiting: `get()` loads
-            // the index from storage on first access, and tokio's `RwLock` is
-            // write-preferring, so holding the read guard across that download lets a single
-            // queued writer block every later reader -- including readers of unrelated
-            // indexes whose metadata is already in memory.
+        loop {
             let lazy_index_opt = {
                 let state_rlock_guard = self.state.read().await;
-                state_rlock_guard
-                    .indexes
-                    .get(index_id)
-                    .map(|index_state| resolve_lazy_index(index_id, index_state))
-                    .transpose()?
+                if let Some(index_state) = state_rlock_guard.indexes.get(index_id) {
+                    let lazy_index = resolve_lazy_index(index_id, index_state)?;
+                    if let Some(index) = lazy_index.get_if_loaded() {
+                        return Ok(index);
+                    }
+                    Some(lazy_index.clone())
+                } else {
+                    None
+                }
             };
-            if let Some(lazy_index) = lazy_index_opt {
-                return lazy_index.get().await;
+            let lazy_index = if let Some(lazy_index) = lazy_index_opt {
+                lazy_index
+            } else {
+                // Recheck the map even if the storage load failed, since a concurrent caller may
+                // have already populated the entry.
+                let index_result = load_index(&*self.storage, index_id).await;
+                let mut state_wlock_guard = self.state.write().await;
+                match state_wlock_guard.indexes.entry(index_id.to_string()) {
+                    Entry::Occupied(entry) => resolve_lazy_index(index_id, entry.get())?.clone(),
+                    Entry::Vacant(entry) => {
+                        let lazy_index = Arc::new(LazyFileBackedIndex::new(
+                            self.storage.clone(),
+                            index_id.to_string(),
+                            self.polling_interval_opt,
+                            Some(index_result?),
+                        ));
+                        entry.insert(LazyIndexStatus::Active(lazy_index.clone()));
+                        lazy_index
+                    }
+                }
+            };
+
+            // Load outside the state lock and use the result only if the handle is still current.
+            let index_result = lazy_index.get().await;
+            let state_rlock_guard = self.state.read().await;
+            match state_rlock_guard.indexes.get(index_id) {
+                Some(LazyIndexStatus::Active(current_index))
+                    if Arc::ptr_eq(current_index, &lazy_index) =>
+                {
+                    return index_result;
+                }
+                Some(_) => {}
+                None => {
+                    return Err(MetastoreError::NotFound(EntityKind::Index {
+                        index_id: index_id.to_string(),
+                    }));
+                }
             }
         }
-        // At this point we do not hold our mutex, so we need to do a little dance
-        // to make sure we return the same instance.
-        //
-        // If there is an error here, note we do not return right away.
-        // That's because we want to observe the property that after one success
-        // all subsequent calls will succeed.
-        let index_result = load_index(&*self.storage, index_id).await;
-
-        // Here we retake the lock, still no io ongoing.
-        let mut state_wlock_guard = self.state.write().await;
-
-        // At this point, some other client might have added another instance of the Metadataet in
-        // the map. We want to avoid two copies to exist in the application, so we keep only
-        // one.
-        if let Some(index_state) = state_wlock_guard.indexes.get(index_id) {
-            let lazy_index = resolve_lazy_index(index_id, index_state)?;
-            drop(state_wlock_guard);
-            return lazy_index.get().await;
-        }
-
-        // We need to instantiate a `LazyFileBackedIndex` that will hold the mutex
-        // and take care of spawning the polling if needed.
-        let index = index_result?;
-        let lazy_index = Arc::new(LazyFileBackedIndex::new(
-            self.storage.clone(),
-            index_id.to_string(),
-            self.polling_interval_opt,
-            Some(index),
-        ));
-        state_wlock_guard.indexes.insert(
-            index_id.to_string(),
-            LazyIndexStatus::Active(lazy_index.clone()),
-        );
-        drop(state_wlock_guard);
-        // The index was handed to the constructor, so the `OnceCell` is already populated
-        // and this resolves without touching storage.
-        lazy_index.get().await
     }
 
     async fn index_metadata_inner(
@@ -1335,12 +1329,12 @@ impl MetastoreServiceExt for FileBackedMetastore {}
 ///
 /// Deliberately synchronous: callers hold the metastore state lock, and loading the index
 /// has to happen after that guard is dropped. See [`FileBackedMetastore::index`].
-fn resolve_lazy_index(
+fn resolve_lazy_index<'a>(
     index_id: &str,
-    lazy_index_status: &LazyIndexStatus,
-) -> MetastoreResult<Arc<LazyFileBackedIndex>> {
+    lazy_index_status: &'a LazyIndexStatus,
+) -> MetastoreResult<&'a Arc<LazyFileBackedIndex>> {
     match lazy_index_status {
-        LazyIndexStatus::Active(lazy_index) => Ok(lazy_index.clone()),
+        LazyIndexStatus::Active(lazy_index) => Ok(lazy_index),
         LazyIndexStatus::Creating => Err(MetastoreError::Internal {
             message: format!("index `{index_id}` cannot be retrieved"),
             cause: "index `{index_id}` is in transitioning state `creating` and this should not \
