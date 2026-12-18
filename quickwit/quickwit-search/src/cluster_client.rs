@@ -22,14 +22,15 @@ use futures::{Future, StreamExt};
 use quickwit_proto::search::{
     FetchDocsRequest, FetchDocsResponse, GetKvRequest, LeafListFieldsRequest, LeafListTermsRequest,
     LeafListTermsResponse, LeafSearchRequest, LeafSearchResponse, ListFieldsResponse, PutKvRequest,
-    SplitSearchError,
+    SearchRequest, SplitSearchError,
 };
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tracing::{debug, error, info, warn};
 
+use crate::collector::{sort_by_from_request, top_k_partial_hits};
 use crate::retry::search::LeafSearchRetryPolicy;
 use crate::retry::{DefaultRetryPolicy, RetryPolicy, retry_client};
-use crate::{SearchJobPlacer, SearchServiceClient, merge_leaf_stats_it};
+use crate::{SearchError, SearchJobPlacer, SearchServiceClient, merge_leaf_stats_it};
 
 /// Maximum number of put requests emitted to perform a replicated given PUT KV.
 const MAX_PUT_KV_ATTEMPTS: usize = 6;
@@ -120,9 +121,13 @@ impl ClusterClient {
             "Leaf search response error: `{:?}`. Retry once to execute {:?} with {:?}",
             response_res, retry_request, client
         );
+        let search_request = retry_request
+            .search_request
+            .clone()
+            .ok_or_else(|| SearchError::Internal("no search request".to_string()))?;
         leaf_search_call_count.fetch_add(1u64, std::sync::atomic::Ordering::Relaxed);
         let retry_result = client.leaf_search(retry_request).await;
-        merge_original_with_retry_leaf_search_results(response_res, retry_result)
+        merge_original_with_retry_leaf_search_results(response_res, retry_result, &search_request)
     }
 
     /// Leaf search with retry on another node client.
@@ -249,8 +254,9 @@ fn merge_intermediate_aggregation(left: &[u8], right: &[u8]) -> crate::Result<Ve
 /// failed splits of the left one, so that the list of the overall failed splits is the list of
 /// non-retryable failed splits of the left one, plus the failed splits of the `right_response`.
 fn merge_original_with_retry_leaf_search_response(
-    mut original_response: LeafSearchResponse,
+    original_response: LeafSearchResponse,
     retry_response: LeafSearchResponse,
+    search_request: &SearchRequest,
 ) -> crate::Result<LeafSearchResponse> {
     // Non-retryable failed splits were not retried (see `LeafSearchRetryPolicy`), so they are
     // still failed. The retryable ones were retried: their outcome is in `retry_response`.
@@ -260,9 +266,24 @@ fn merge_original_with_retry_leaf_search_response(
         .filter(|failed_split| !failed_split.retryable_error)
         .collect();
     failed_splits.extend(retry_response.failed_splits);
-    original_response
-        .partial_hits
-        .extend(retry_response.partial_hits);
+    // Preserve the `LeafSearchResponse` invariant that `partial_hits` are sorted and capped to
+    // `start_offset + max_hits`, since single-leaf root merges skip re-sorting.
+    let (sort_order1, sort_order2) = sort_by_from_request(search_request).sort_orders();
+    let num_hits = usize::try_from(
+        search_request
+            .start_offset
+            .saturating_add(search_request.max_hits),
+    )
+    .unwrap_or(usize::MAX);
+    let partial_hits = top_k_partial_hits(
+        original_response
+            .partial_hits
+            .into_iter()
+            .chain(retry_response.partial_hits),
+        sort_order1,
+        sort_order2,
+        num_hits,
+    );
     let intermediate_aggregation_result: Option<Vec<u8>> = match (
         original_response.intermediate_aggregation_result,
         retry_response.intermediate_aggregation_result,
@@ -286,7 +307,7 @@ fn merge_original_with_retry_leaf_search_response(
         num_attempted_splits: original_response.num_attempted_splits
             + retry_response.num_attempted_splits,
         failed_splits,
-        partial_hits: original_response.partial_hits,
+        partial_hits,
         num_successful_splits: original_response.num_successful_splits
             + retry_response.num_successful_splits,
         resource_stats,
@@ -297,11 +318,14 @@ fn merge_original_with_retry_leaf_search_response(
 fn merge_original_with_retry_leaf_search_results(
     left_search_response_result: crate::Result<LeafSearchResponse>,
     right_search_response_result: crate::Result<LeafSearchResponse>,
+    search_request: &SearchRequest,
 ) -> crate::Result<LeafSearchResponse> {
     match (left_search_response_result, right_search_response_result) {
-        (Ok(left_response), Ok(right_response)) => {
-            merge_original_with_retry_leaf_search_response(left_response, right_response)
-        }
+        (Ok(left_response), Ok(right_response)) => merge_original_with_retry_leaf_search_response(
+            left_response,
+            right_response,
+            search_request,
+        ),
         (Ok(single_valid_response), Err(_)) => Ok(single_valid_response),
         (Err(_), Ok(single_valid_response)) => Ok(single_valid_response),
         (Err(error), Err(_)) => Err(error),
@@ -569,8 +593,102 @@ mod tests {
         assert_eq!(call_count.load(Ordering::Relaxed), 2);
     }
 
+    #[tokio::test]
+    async fn test_cluster_client_leaf_search_retry_preserves_top_k_order() {
+        use quickwit_proto::search::{SortField, SortOrder};
+        use tantivy::collector::Collector;
+
+        use crate::collector::make_merge_collector;
+
+        let mut request = mock_leaf_search_request();
+        let search_request = request.search_request.as_mut().unwrap();
+        search_request.max_hits = 2;
+        search_request.sort_fields = vec![SortField {
+            field_name: "timestamp".to_string(),
+            sort_order: SortOrder::Desc as i32,
+            sort_datetime_format: None,
+        }];
+        let search_request_for_merge = search_request.clone();
+
+        let mut mock_search_service = MockSearchService::new();
+        // Attempt 1: split_1 succeeds with hits (10, 5), split_2 fails retryably.
+        mock_search_service
+            .expect_leaf_search()
+            .withf(|req| req.leaf_requests[0].split_offsets.len() == 2)
+            .return_once(|_: LeafSearchRequest| {
+                Ok(LeafSearchResponse {
+                    num_hits: 2,
+                    partial_hits: vec![
+                        mock_partial_hit("split_1", 10, 0),
+                        mock_partial_hit("split_1", 5, 1),
+                    ],
+                    failed_splits: vec![SplitSearchError {
+                        error: "transient".to_string(),
+                        split_id: "split_2".to_string(),
+                        retryable_error: true,
+                    }],
+                    num_attempted_splits: 2,
+                    num_successful_splits: 1,
+                    ..Default::default()
+                })
+            });
+        // Retry: split_2 succeeds with hits (100, 8), which interleave with split_1's hits.
+        mock_search_service
+            .expect_leaf_search()
+            .withf(|req| {
+                req.leaf_requests[0].split_offsets.len() == 1
+                    && req.leaf_requests[0].split_offsets[0].split_id == "split_2"
+            })
+            .return_once(|_: LeafSearchRequest| {
+                Ok(LeafSearchResponse {
+                    num_hits: 2,
+                    partial_hits: vec![
+                        mock_partial_hit("split_2", 100, 0),
+                        mock_partial_hit("split_2", 8, 1),
+                    ],
+                    num_attempted_splits: 1,
+                    num_successful_splits: 1,
+                    ..Default::default()
+                })
+            });
+
+        let searcher_pool = searcher_pool_for_test([("127.0.0.1:1001", mock_search_service)]);
+        let search_job_placer = SearchJobPlacer::new(searcher_pool);
+        let first_client = search_job_placer
+            .assign_job(SearchJob::for_test("split_1", 0), &HashSet::new())
+            .await
+            .unwrap();
+        let call_count: Arc<AtomicU64> = Default::default();
+        let cluster_client = ClusterClient::new(search_job_placer);
+
+        let leaf_response = cluster_client
+            .leaf_search(request, first_client, call_count.clone())
+            .await
+            .unwrap();
+        assert_eq!(call_count.load(Ordering::Relaxed), 2);
+        assert!(leaf_response.failed_splits.is_empty());
+        assert_eq!(leaf_response.partial_hits.len(), 2);
+        assert_eq!(leaf_response.partial_hits[0].split_id, "split_2");
+        assert_eq!(leaf_response.partial_hits[1].split_id, "split_1");
+
+        // Single-searcher root merge (leaf_responses.len() == 1).
+        let merge_collector =
+            make_merge_collector(&search_request_for_merge, Default::default()).unwrap();
+        let merged = merge_collector
+            .merge_fruits(vec![Ok(leaf_response)])
+            .unwrap();
+
+        assert_eq!(merged.partial_hits.len(), 2);
+        assert_eq!(merged.partial_hits[0].split_id, "split_2");
+        assert_eq!(merged.partial_hits[1].split_id, "split_1");
+    }
+
     #[test]
     fn test_merge_leaf_search_retry_on_partial_success() -> anyhow::Result<()> {
+        let search_request = SearchRequest {
+            max_hits: 10,
+            ..Default::default()
+        };
         let split_error = SplitSearchError {
             error: "error".to_string(),
             split_id: "split_2".to_string(),
@@ -593,6 +711,7 @@ mod tests {
         let merged_leaf_search_response = merge_original_with_retry_leaf_search_results(
             Ok(leaf_response),
             Ok(leaf_response_retry),
+            &search_request,
         )
         .unwrap();
         assert_eq!(merged_leaf_search_response.num_attempted_splits, 2);
@@ -604,6 +723,10 @@ mod tests {
 
     #[test]
     fn test_merge_leaf_search_retry_keeps_non_retryable_failed_splits() {
+        let search_request = SearchRequest {
+            max_hits: 10,
+            ..Default::default()
+        };
         let non_retryable_split_error = SplitSearchError {
             error: "out of warmup memory".to_string(),
             split_id: "split_1".to_string(),
@@ -634,6 +757,7 @@ mod tests {
         let merged_leaf_search_response = merge_original_with_retry_leaf_search_results(
             Ok(leaf_response),
             Ok(leaf_response_retry),
+            &search_request,
         )
         .unwrap();
         assert_eq!(
@@ -644,6 +768,10 @@ mod tests {
 
     #[test]
     fn test_merge_leaf_search_retry_on_error() -> anyhow::Result<()> {
+        let search_request = SearchRequest {
+            max_hits: 10,
+            ..Default::default()
+        };
         let split_error = SplitSearchError {
             error: "error".to_string(),
             split_id: "split_2".to_string(),
@@ -659,6 +787,7 @@ mod tests {
         let merged_result = merge_original_with_retry_leaf_search_results(
             Err(SearchError::Internal("error".to_string())),
             Ok(leaf_response),
+            &search_request,
         )
         .unwrap();
         assert_eq!(merged_result.num_attempted_splits, 1);
@@ -670,9 +799,14 @@ mod tests {
 
     #[test]
     fn test_merge_leaf_search_retry_error_on_error() -> anyhow::Result<()> {
+        let search_request = SearchRequest {
+            max_hits: 10,
+            ..Default::default()
+        };
         let merge_error = merge_original_with_retry_leaf_search_results(
             Err(SearchError::Internal("error".to_string())),
             Err(SearchError::Internal("retry error".to_string())),
+            &search_request,
         )
         .unwrap_err();
         assert_eq!(merge_error.to_string(), "internal error: `error`");
