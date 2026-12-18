@@ -334,14 +334,15 @@ azure_core = { version = "1", default-features = false, features = [
 azure_identity = { version = "1", default-features = false }
 azure_storage_blob = { version = "1", default-features = false }
 
-opendal = { version = "0.59", default-features = false, features = [
+opendal = { version = "0.60", default-features = false, features = [
+  "executors-tokio",
   "http-transport-reqwest",
   "layers-retry",
   "layers-concurrent-limit",
   "layers-timeout",
 ] }
-reqsign-core = { version = "3.3", default-features = false }
-reqsign-google = { version = "3.2", default-features = false }
+reqsign-core = { version = "4.0", default-features = false }
+reqsign-google = { version = "4.0", default-features = false }
 
 quickwit-actors = { path = "quickwit-actors" }
 quickwit-aws = { path = "quickwit-aws" }
