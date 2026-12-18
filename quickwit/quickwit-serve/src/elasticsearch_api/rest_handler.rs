@@ -316,15 +316,6 @@ pub fn es_compat_cluster_health_handler(
         .recover(recover_fn)
 }
 
-#[utoipa::path(
-    get,
-    tag = "Node Health",
-    path = "/_elastic/_cluster/health",
-    responses(
-        (status = 200, description = "The cluster is healthy.", body = bool),
-        (status = 503, description = "The cluster is unhealthy.", body = bool),
-    ),
-)]
 pub(crate) async fn es_compat_cluster_health_check(cluster: &Cluster) -> (Value, StatusCode) {
     let is_ready = cluster.is_self_node_ready().await;
     if is_ready {

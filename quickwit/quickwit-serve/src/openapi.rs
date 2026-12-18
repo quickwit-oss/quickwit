@@ -75,6 +75,7 @@ pub fn build_docs() -> utoipa::openapi::OpenApi {
         Tag::new("Splits"),
         Tag::new("Jaeger"),
         Tag::new("Open Telemetry"),
+        Tag::new("Elasticsearch Compatible API"),
         Tag::new("Debug"),
     ];
     docs_base.tags = Some(tags);
@@ -175,6 +176,60 @@ mod openapi_schema_tests {
     fn ensure_schemas_resolve() {
         let docs = build_docs();
         resolve_openapi_schemas(&docs).expect("All schemas should be resolved.");
+    }
+
+    #[test]
+    fn ensure_elasticsearch_compatible_routes_are_documented() {
+        let elastic_paths = ElasticCompatibleApi::openapi().paths.paths;
+        for path in elastic_paths.keys() {
+            assert!(
+                path.starts_with("/_elastic"),
+                "Elasticsearch compatible route {path:?} does not start with `/_elastic`."
+            );
+        }
+
+        let docs = build_docs();
+        let expected_routes = [
+            ("get", "/api/v1/_elastic"),
+            ("get", "/api/v1/_elastic/_cluster/health"),
+            ("get", "/api/v1/_elastic/_nodes/http"),
+            ("get", "/api/v1/_elastic/_stats"),
+            ("get", "/api/v1/_elastic/{index}/_stats"),
+            ("get", "/api/v1/_elastic/_cat/indices"),
+            ("get", "/api/v1/_elastic/_cat/indices/{index}"),
+            ("get", "/api/v1/_elastic/_resolve/index/{index}"),
+            ("get", "/api/v1/_elastic/_aliases"),
+            ("get", "/api/v1/_elastic/{index}/_mapping"),
+            ("get", "/api/v1/_elastic/_field_caps"),
+            ("get", "/api/v1/_elastic/{index}/_field_caps"),
+            ("get", "/api/v1/_elastic/_search"),
+            ("post", "/api/v1/_elastic/{index}/_search"),
+            ("post", "/api/v1/_elastic/{index}/_count"),
+            ("post", "/api/v1/_elastic/_msearch"),
+            ("post", "/api/v1/_elastic/_search/scroll"),
+            ("delete", "/api/v1/_elastic/_search/scroll"),
+            ("get", "/api/v1/_elastic/{index}/_search_shards"),
+            ("post", "/api/v1/_elastic/_bulk"),
+            ("post", "/api/v1/_elastic/{index}/_bulk"),
+            ("delete", "/api/v1/_elastic/{index}"),
+        ];
+        for (method, path) in expected_routes {
+            let path_item = docs
+                .paths
+                .paths
+                .get(path)
+                .unwrap_or_else(|| panic!("{path:?} is missing from the OpenAPI spec."));
+            let documented_methods: Vec<String> = path_item
+                .operations
+                .keys()
+                .map(|documented_method| serde_json::to_string(documented_method).unwrap())
+                .collect();
+            assert!(
+                documented_methods.contains(&format!("{method:?}")),
+                "{method} {path:?} is missing from the OpenAPI spec, which documents \
+                 {documented_methods:?}."
+            );
+        }
     }
 
     fn resolve_openapi_schemas(openapi: &utoipa::openapi::OpenApi) -> anyhow::Result<()> {
