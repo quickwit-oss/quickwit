@@ -26,23 +26,20 @@ networks:
 
 services:
   localstack:
-    image: localstack/localstack:${LOCALSTACK_VERSION:-3.5.0}
+    image: floci/floci:${FLOCI_VERSION:-2.6.0-compat}
     container_name: localstack
     ports:
       - "${MAP_HOST_LOCALSTACK:-127.0.0.1}:4566:4566"
-      - "${MAP_HOST_LOCALSTACK:-127.0.0.1}:4571:4571"
-      - "${MAP_HOST_LOCALSTACK:-127.0.0.1}:8080:8080"
     profiles:
       - all
       - localstack
     environment:
-      SERVICES: kinesis,s3,sqs
       PERSISTENCE: 1
     volumes:
-      - .localstack:/etc/localstack/init/ready.d
-      - localstack_data:/var/lib/localstack
+      - .localstack:/etc/localstack/init/ready.d:ro
+      - localstack_data:/app/data
     healthcheck:
-      test: ["CMD", "curl", "-k", "-f", "https://localhost:4566/quickwit-integration-tests"]
+      test: ["CMD", "curl", "-f", "http://localhost:4566/quickwit-integration-tests"]
       interval: 1s
       timeout: 5s
       retries: 100
