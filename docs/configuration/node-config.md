@@ -242,7 +242,7 @@ This section contains the configuration options for an indexer. The split store 
 | --- | --- | --- |
 | `split_store_max_num_bytes` | Maximum size in bytes allowed in the split store. | `100G` |
 | `split_store_max_num_splits` | Maximum number of files allowed in the split store. | `1000` |
-| `max_concurrent_split_uploads` | Maximum number of concurrent split uploads allowed on the node. | `12` |
+| `max_concurrent_split_uploads` | Maximum number of concurrent split uploads allowed on the node. Each individual split upload is bounded by a 20-minute (`1200s`) timeout; if exceeded, the upload is cancelled, its upload permit is released, and the indexing pipeline fails and restarts. | `12` |
 | `merge_concurrency` | Maximum number of merge operations that can be executed on the node at one point in time. | `(2 x num threads available) / 3` |
 | `enable_otlp_endpoint` | If true, enables the OpenTelemetry exporter endpoint to ingest logs and traces via the OpenTelemetry Protocol (OTLP). | `false` |
 | `cpu_capacity` | Advisory parameter used by the control plane. The value can expressed be in threads (e.g. `2`) or in term of millicpus (`2000m`). The control plane will attempt to schedule indexing pipelines on the different nodes proportionally to the cpu capacity advertised by the indexer. It is NOT used as a limit. All pipelines will be scheduled regardless of whether the cluster has sufficient capacity or not. The control plane does not attempt to spread the work equally when the load is well below the `cpu_capacity`. Users who need a balanced load on all of their indexer nodes can set the `cpu_capacity` to an arbitrarily low value as long as they keep it proportional to the number of threads available. | `num threads available` |
@@ -291,7 +291,7 @@ This section contains the configuration options for a Compactor.
 | --- | --- | --- |
 | `max_concurrent_merge_executions` | Maximum number of concurrent merges, which hold the CPU for a long time. | `num threads available - 1` |
 | `pipeline_slots_per_merge_execution` | Number of pipelines to run per merge execution. Since merges perform a lot of IO, multiple concurrent merges can be interleaved. | `2` |
-| `max_concurrent_split_uploads` | Maximum number of concurrent split uploads across all pipelines. | `12` |
+| `max_concurrent_split_uploads` | Maximum number of concurrent split uploads across all pipelines. Each individual split upload is bounded by a 20-minute (`1200s`) timeout; if exceeded, the upload is cancelled, its upload permit is released, and the merge pipeline fails and restarts. | `12` |
 | `max_merge_write_throughput` | Limits the IO throughput of the split downloader and the merge executor. | `None` |
 | `decommission_timeout` | Maximum amount of time to wait for the compactor to finish decommissioning gracefully on shutdown before giving up. Can be overridden with the `QW_COMPACTOR_DECOMMISSION_TIMEOUT` environment variable. | `300s` |
 
