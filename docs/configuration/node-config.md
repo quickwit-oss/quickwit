@@ -304,6 +304,14 @@ compactor:
   decommission_timeout: 300s
 ```
 
+### Failure backoff and quarantine
+
+The compaction planner tracks per-split execution failures and `1m` heartbeat timeouts in memory:
+
+- **Exponential backoff**: After the first and second failure (or heartbeat timeout), a split is held out of metastore scans for `30s` and `60s` respectively before becoming eligible again.
+- **Quarantine**: After `3` failures or heartbeat timeouts, the split is quarantined in planner memory (bounded to `10,000` FIFO-evicted split IDs) and skipped by compaction scheduling so poison splits cannot starve healthy work.
+- **Recovery**: Once the underlying storage or worker issue is fixed, quarantined splits remain excluded until a successful compaction clears the split, FIFO eviction drops the entry, or the compaction planner restarts (or janitor leadership changes).
+
 ## Searcher configuration
 
 This section contains the configuration options for a Searcher.
