@@ -68,7 +68,7 @@ const TopBar = () => {
         >
           <Logo height="25px"></Logo>
           <Tooltip title="Cluster ID" placement="right">
-            <Typography mx={2}>{clusterId}</Typography>
+            <Typography sx={{ mx: 2 }}>{clusterId}</Typography>
           </Tooltip>
         </Box>
         <Link href="https://quickwit.io/docs" target="_blank" sx={{ px: 2 }}>
