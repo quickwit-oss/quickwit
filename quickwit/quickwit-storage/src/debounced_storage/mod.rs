@@ -28,7 +28,7 @@ use crate::{BulkDeleteError, ListObjectsStream, Storage, StorageResult};
 mod async_debouncer;
 mod stream;
 
-use async_debouncer::AsyncDebouncer;
+pub use async_debouncer::AsyncDebouncer;
 use stream::StreamDebouncer;
 
 const NUM_DEBOUNCER_SHARDS: usize = 64;
