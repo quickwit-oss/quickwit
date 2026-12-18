@@ -173,7 +173,7 @@ fast:
 | ------------- | ------------- |
 | `raw`         | Does not process nor tokenize text. Filters token larger than 255 bytes.  |
 | `lowercase` |  Applies a lowercase transformation on the text. Filters token larger than 255 bytes. |
-| `verbatim`  | Does not process nor tokenize text, and keeps values of any length. Only supported with the `plain` codec. |
+| `verbatim`  | Does not process nor tokenize text, and keeps values of any length. |
 
 **Description of record options**
 

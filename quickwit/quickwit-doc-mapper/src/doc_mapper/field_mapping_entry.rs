@@ -298,18 +298,17 @@ pub enum QuickwitTextNormalizer {
     Raw,
     /// Values are lowercased. Values longer than 255 bytes are dropped.
     Lowercase,
-    /// Values are recorded as is, whatever their length. Only supported with the plain codec.
+    /// Values are recorded as is, whatever their length.
     Verbatim,
 }
 
 impl QuickwitTextNormalizer {
-    /// Returns the name of the fast field tokenizer, or `None` if values are recorded without
-    /// tokenizer.
-    pub fn tokenizer_name(&self) -> Option<&'static str> {
+    /// Returns the name of the tokenizer, registered in the fast field normalizer manager.
+    pub fn get_name(&self) -> &str {
         match self {
-            QuickwitTextNormalizer::Raw => Some("raw"),
-            QuickwitTextNormalizer::Lowercase => Some("lowercase"),
-            QuickwitTextNormalizer::Verbatim => None,
+            QuickwitTextNormalizer::Raw => "raw",
+            QuickwitTextNormalizer::Lowercase => "lowercase",
+            QuickwitTextNormalizer::Verbatim => "verbatim",
         }
     }
 }
@@ -467,12 +466,12 @@ pub struct QuickwitTextOptions {
 /// Wire format:
 /// - `false`: not a fast field.
 /// - `true`: same as `{"normalizer": "raw"}`.
-/// - `{"normalizer": "raw" | "lowercase"}`: dictionary codec.
-/// - `{"normalizer": "raw" | "lowercase" | "verbatim", "codec": "plain"}`: plain codec.
+/// - `{"normalizer": "raw" | "lowercase" | "verbatim"}`: dictionary codec.
+/// - `{"normalizer": .., "codec": "plain"}`: plain codec.
 /// - `{"codec": "plain"}`: same as `{"normalizer": "verbatim", "codec": "plain"}`.
 ///
-/// The dictionary codec requires an explicit normalizer, and does not support `verbatim`. JSON
-/// fields do not support the plain codec.
+/// The dictionary codec requires an explicit normalizer. JSON fields do not support the plain
+/// codec.
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(
     into = "FastFieldOptionsForSerialization",
@@ -483,8 +482,6 @@ pub enum FastFieldOptions {
     Disabled,
     /// Values are stored with the dictionary codec: a sorted dictionary of the values, and a
     /// column of term ordinals.
-    ///
-    /// Invariant: `normalizer` is never `Verbatim` (rejected on deserialization).
     EnabledWithNormalizer { normalizer: QuickwitTextNormalizer },
     /// Values are stored with the plain codec: compressed blocks of values, without dictionary
     /// nor term ordinals. Better suited to long, high cardinality values, such as log messages.
@@ -509,20 +506,6 @@ impl FastFieldOptions {
 
 const MISSING_NORMALIZER_ERROR: &str =
     "fast field options must set a `normalizer`, unless `codec` is `plain`";
-
-const VERBATIM_DICTIONARY_ERROR: &str =
-    "the `verbatim` fast field normalizer is only supported with the `plain` codec";
-
-/// Sets the field as a fast field, with the tokenizer matching `normalizer`.
-fn set_text_fast_normalizer(
-    text_options: TextOptions,
-    normalizer: &QuickwitTextNormalizer,
-) -> TextOptions {
-    match normalizer.tokenizer_name() {
-        Some(tokenizer_name) => text_options.set_fast(tokenizer_name),
-        None => text_options.set_fast_no_tokenizer(),
-    }
-}
 
 fn is_dictionary_codec(codec: &StrColumnCodec) -> bool {
     *codec == StrColumnCodec::Dictionary
@@ -562,9 +545,6 @@ impl TryFrom<FastFieldOptionsForSerialization> for FastFieldOptions {
                 Ok(FastFieldOptions::EnabledWithPlainCodec {
                     normalizer: normalizer_opt.unwrap_or(QuickwitTextNormalizer::Verbatim),
                 })
-            }
-            (StrColumnCodec::Dictionary, Some(QuickwitTextNormalizer::Verbatim)) => {
-                Err(VERBATIM_DICTIONARY_ERROR.to_string())
             }
             (StrColumnCodec::Dictionary, Some(normalizer)) => {
                 Ok(FastFieldOptions::EnabledWithNormalizer { normalizer })
@@ -627,10 +607,11 @@ impl From<QuickwitTextOptions> for TextOptions {
         }
         match &quickwit_text_options.fast {
             FastFieldOptions::EnabledWithNormalizer { normalizer } => {
-                text_options = set_text_fast_normalizer(text_options, normalizer);
+                text_options = text_options.set_fast(normalizer.get_name());
             }
             FastFieldOptions::EnabledWithPlainCodec { normalizer } => {
-                text_options = set_text_fast_normalizer(text_options, normalizer)
+                text_options = text_options
+                    .set_fast(normalizer.get_name())
                     .set_fast_codec(StrColumnCodec::Plain);
             }
             FastFieldOptions::Disabled => {}
@@ -752,11 +733,7 @@ impl From<QuickwitJsonOptions> for JsonObjectOptions {
         }
         match &quickwit_json_options.fast {
             FastFieldOptions::EnabledWithNormalizer { normalizer } => {
-                // `normalizer` is never `Verbatim` (see `FastFieldOptions::EnabledWithNormalizer`).
-                json_options = match normalizer.tokenizer_name() {
-                    Some(tokenizer_name) => json_options.set_fast(tokenizer_name),
-                    None => json_options.set_fast_no_tokenizer(),
-                };
+                json_options = json_options.set_fast(normalizer.get_name());
             }
             FastFieldOptions::EnabledWithPlainCodec { .. } => {
                 // Rejected when deserializing `QuickwitJsonOptions`. Tantivy does not support the
@@ -1832,10 +1809,12 @@ mod tests {
             json!({"normalizer": "verbatim", "codec": "plain"})
         );
 
-        // `verbatim` records values as is: no tokenizer.
         let tantivy_text_options = TextOptions::from(text_options(&entry).clone());
         assert!(tantivy_text_options.is_fast());
-        assert_eq!(tantivy_text_options.get_fast_field_tokenizer_name(), None);
+        assert_eq!(
+            tantivy_text_options.get_fast_field_tokenizer_name(),
+            Some("verbatim")
+        );
         assert_eq!(
             tantivy_text_options.get_fast_field_codec(),
             Some(StrColumnCodec::Plain)
@@ -1906,28 +1885,25 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_text_fast_field_dictionary_codec_rejects_verbatim() {
-        for fast in [
-            json!({"normalizer": "verbatim"}),
-            json!({"normalizer": "verbatim", "codec": "dictionary"}),
-        ] {
-            let error = parse_text_fast_field_options(fast.clone()).unwrap_err();
-            assert!(
-                error.to_string().contains(
-                    "`verbatim` fast field normalizer is only supported with the `plain`"
-                ),
-                "{fast}: {error}"
-            );
-        }
-        let error = serde_json::from_value::<QuickwitJsonOptions>(json!({
-            "fast": {"normalizer": "verbatim"},
-        }))
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("`verbatim` fast field normalizer is only supported with the `plain`"),
-            "{error}"
+    fn test_parse_text_fast_field_dictionary_codec_verbatim() {
+        let entry = parse_text_fast_field_options(json!({"normalizer": "verbatim"})).unwrap();
+        assert_eq!(
+            text_options(&entry).fast,
+            FastFieldOptions::EnabledWithNormalizer {
+                normalizer: QuickwitTextNormalizer::Verbatim
+            }
+        );
+        let serialized_entry = serde_json::to_value(&entry).unwrap();
+        assert_eq!(serialized_entry["fast"], json!({"normalizer": "verbatim"}));
+
+        let tantivy_text_options = TextOptions::from(text_options(&entry).clone());
+        assert_eq!(
+            tantivy_text_options.get_fast_field_tokenizer_name(),
+            Some("verbatim")
+        );
+        assert_eq!(
+            tantivy_text_options.get_fast_field_codec(),
+            Some(StrColumnCodec::Dictionary)
         );
     }
 
