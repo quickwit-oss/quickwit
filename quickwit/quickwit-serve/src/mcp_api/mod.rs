@@ -155,10 +155,10 @@ fn accepts(headers: &HeaderMap, media_type: &str) -> bool {
                     return true;
                 };
                 !name.eq_ignore_ascii_case("q")
-                    || value
-                        .trim()
-                        .parse::<f32>()
-                        .is_ok_and(|quality| quality > 0.0 && quality <= 1.0)
+                    || matches!(
+                        value.trim().parse::<f32>(),
+                        Ok(quality) if quality > 0.0 && quality <= 1.0
+                    )
             })
         })
     })

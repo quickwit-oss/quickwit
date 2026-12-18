@@ -56,7 +56,11 @@ pub(super) async fn append_non_empty_doc_batch(
     arrival_timestamp_millis_opt: Option<i64>,
     force_commit: bool,
 ) -> Result<Position, AppendDocBatchError> {
-    let commit_opt = force_commit.then(|| MRecord::Commit.encode());
+    let commit_opt = if force_commit {
+        Some(MRecord::Commit.encode())
+    } else {
+        None
+    };
     let encoded_mrecords = doc_batch
         .into_docs()
         .map(move |(_doc_uid, doc)| {

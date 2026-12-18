@@ -30,7 +30,7 @@ use crate::test_utils::{ClusterSandbox, ClusterSandboxBuilder};
 async fn wait_for_num_hits_at_least(sandbox: &ClusterSandbox, index_id: &str, num_hits: u64) {
     wait_until_predicate(
         || async {
-            sandbox
+            let search_result = sandbox
                 .rest_client(QuickwitService::Searcher)
                 .search(
                     index_id,
@@ -40,8 +40,8 @@ async fn wait_for_num_hits_at_least(sandbox: &ClusterSandbox, index_id: &str, nu
                         ..Default::default()
                     },
                 )
-                .await
-                .is_ok_and(|search_response| search_response.num_hits >= num_hits)
+                .await;
+            matches!(search_result, Ok(search_response) if search_response.num_hits >= num_hits)
         },
         Duration::from_secs(30),
         Duration::from_millis(200),
