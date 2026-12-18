@@ -80,6 +80,10 @@ impl SplitStoreQuota {
         self.num_splits_in_cache -= 1;
     }
 
+    pub fn max_num_splits(&self) -> usize {
+        self.max_num_splits
+    }
+
     pub fn max_num_bytes(&self) -> ByteSize {
         self.max_num_bytes
     }
