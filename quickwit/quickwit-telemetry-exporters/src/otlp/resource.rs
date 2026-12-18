@@ -19,6 +19,8 @@ use opentelemetry_sdk::resource::{
 };
 use quickwit_common::get_from_env_opt;
 
+use crate::resource::{NodeResourceAttributes, TelemetryResource};
+
 const CLUSTER_ID_ATTRIBUTE_KEY: &str = "quickwit.cluster_id";
 const NODE_ID_ATTRIBUTE_KEY: &str = "service.instance.id";
 const AVAILABILITY_ZONE_ATTRIBUTE_KEY: &str = "cloud.availability_zone";
@@ -30,14 +32,6 @@ const NODE_IDENTITY_ENV_KEYS: [(&str, &str); 3] = [
     ("QW_NODE_ID", NODE_ID_ATTRIBUTE_KEY),
     ("QW_AVAILABILITY_ZONE", AVAILABILITY_ZONE_ATTRIBUTE_KEY),
 ];
-
-/// Node resource attributes, read from the node config.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeResourceAttributes {
-    pub cluster_id: String,
-    pub node_id: String,
-    pub availability_zone: Option<String>,
-}
 
 impl NodeResourceAttributes {
     fn key_values(&self) -> Vec<KeyValue> {
@@ -55,26 +49,28 @@ impl NodeResourceAttributes {
     }
 }
 
-/// Builds the resource attached to all OTLP signals. Without `node_resource_attributes_opt`, the
-/// node identity is read from the environment variables.
-///
-/// Precedence, from lowest to highest: `extra_attributes`, the node identity,
-/// `OTEL_RESOURCE_ATTRIBUTES`.
-pub(crate) fn quickwit_resource(
-    service_version: &str,
-    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
-    extra_attributes: &[KeyValue],
-) -> Resource {
-    let node_identity_attributes = match node_resource_attributes_opt {
-        Some(node_resource_attributes) => node_resource_attributes.key_values(),
-        None => node_identity_attributes(|env_key| get_from_env_opt::<String>(env_key, false)),
-    };
-    build_resource(
-        service_version,
-        extra_attributes,
-        node_identity_attributes,
-        EnvResourceDetector::new(),
-    )
+impl TelemetryResource {
+    /// Builds the resource attached to all OTLP signals.
+    ///
+    /// Precedence, from lowest to highest: `extra_attributes`, the node identity,
+    /// `OTEL_RESOURCE_ATTRIBUTES`.
+    pub(crate) fn to_otlp_resource(&self) -> Resource {
+        let extra_attributes: Vec<KeyValue> = self
+            .extra_attributes
+            .iter()
+            .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
+            .collect();
+        let node_identity_attributes = match &self.node_attributes_opt {
+            Some(node_attributes) => node_attributes.key_values(),
+            None => node_identity_attributes(|env_key| get_from_env_opt::<String>(env_key, false)),
+        };
+        build_resource(
+            &self.service_version,
+            &extra_attributes,
+            node_identity_attributes,
+            EnvResourceDetector::new(),
+        )
+    }
 }
 
 fn build_resource(

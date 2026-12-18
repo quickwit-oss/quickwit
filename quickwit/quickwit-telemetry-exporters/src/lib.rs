@@ -17,7 +17,6 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-pub use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
@@ -35,8 +34,9 @@ mod logs;
 mod metrics;
 mod otlp;
 pub mod prometheus;
+mod resource;
 
-pub use otlp::NodeResourceAttributes;
+pub use resource::{NodeResourceAttributes, TelemetryResource};
 
 pub type EnvFilterReloadFn = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
 
@@ -134,36 +134,25 @@ pub fn default_tracing_registry(
 /// The caller provides the tracing registry so binaries can add process-specific
 /// layers before OpenTelemetry layers are attached.
 ///
-/// `node_resource_attributes_opt` and `extra_resource_attributes` are added to the resource
-/// attached to OTLP signals. Without `node_resource_attributes_opt`, the node identity is read from
-/// the environment variables. `extra_resource_attributes` have lower precedence than the node
-/// identity and `OTEL_RESOURCE_ATTRIBUTES`.
-///
 /// NOTE: this function must be called before any metric is emitted so metric handles
 /// are registered against the production recorder instead of a noop/default
 /// recorder.
 pub fn init_telemetry(
-    service_version: &str,
-    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
-    extra_resource_attributes: &[KeyValue],
+    resource: &TelemetryResource,
     registry: impl Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 ) -> anyhow::Result<TelemetryHandle> {
     let otlp_config = otlp::OtlpExporterConfig::load_from_env();
-    let resource = otlp::quickwit_resource(
-        service_version,
-        node_resource_attributes_opt,
-        extra_resource_attributes,
-    );
-
-    let meter_provider = metrics::init_metrics_provider(resource.clone(), &otlp_config)?;
+    let meter_provider = metrics::init_metrics_provider(resource, &otlp_config)?;
 
     global::set_text_map_propagator(TraceContextPropagator::new());
 
     // Note on disabling ANSI characters: setting the ansi boolean on event format is insufficient.
     // It is thus set on layers, see https://github.com/tokio-rs/tracing/issues/1817
     let telemetry_handle = if otlp_config.is_enabled() {
-        let tracer_provider = otlp::traces::init_tracer_provider(&otlp_config, resource.clone())?;
-        let logger_provider = otlp::logs::init_logger_provider(&otlp_config, resource)?;
+        let otlp_resource = resource.to_otlp_resource();
+        let tracer_provider =
+            otlp::traces::init_tracer_provider(&otlp_config, otlp_resource.clone())?;
+        let logger_provider = otlp::logs::init_logger_provider(&otlp_config, otlp_resource)?;
 
         let tracer = tracer_provider.tracer("quickwit");
         let telemetry_layer = tracing_opentelemetry::layer().with_tracer(tracer);
@@ -200,17 +189,8 @@ pub fn init_telemetry(
 ///
 /// This is useful when another component owns the tracing subscriber setup but
 /// Quickwit still needs to install its metrics recorder.
-pub fn init_meter_provider_only(
-    service_version: &str,
-    node_resource_attributes_opt: Option<&NodeResourceAttributes>,
-    extra_resource_attributes: &[KeyValue],
-) -> anyhow::Result<TelemetryHandle> {
+pub fn init_meter_provider_only(resource: &TelemetryResource) -> anyhow::Result<TelemetryHandle> {
     let otlp_config = otlp::OtlpExporterConfig::load_from_env();
-    let resource = otlp::quickwit_resource(
-        service_version,
-        node_resource_attributes_opt,
-        extra_resource_attributes,
-    );
     let meter_provider = metrics::init_metrics_provider(resource, &otlp_config)?;
     Ok(TelemetryHandle {
         tracer_provider: None,
