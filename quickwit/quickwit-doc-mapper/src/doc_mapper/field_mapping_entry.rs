@@ -22,6 +22,7 @@ use quickwit_common::true_fn;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use tantivy::columnar::StrColumnCodec;
 use tantivy::schema::{
     IndexRecordOption, JsonObjectOptions, OwnedValue as TantivyValue, TextFieldIndexing,
     TextOptions, Type,
@@ -293,15 +294,21 @@ impl QuickwitTextTokenizer {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickwitTextNormalizer {
+    /// Values are recorded as is. Values longer than 255 bytes are dropped.
     Raw,
+    /// Values are lowercased. Values longer than 255 bytes are dropped.
     Lowercase,
+    /// Values are recorded as is, whatever their length.
+    Verbatim,
 }
 
 impl QuickwitTextNormalizer {
+    /// Returns the name of the tokenizer, registered in the fast field normalizer manager.
     pub fn get_name(&self) -> &str {
         match self {
             QuickwitTextNormalizer::Raw => "raw",
             QuickwitTextNormalizer::Lowercase => "lowercase",
+            QuickwitTextNormalizer::Verbatim => quickwit_query::VERBATIM_TOKENIZER_NAME,
         }
     }
 }
@@ -454,6 +461,16 @@ pub struct QuickwitTextOptions {
     pub fast: FastFieldOptions,
 }
 
+/// Fast field options of text fields and JSON fields.
+///
+/// Wire format:
+/// - `false`: not a fast field.
+/// - `true`: same as `{"normalizer": "raw"}`.
+/// - `{"normalizer": "raw" | "lowercase" | "verbatim"}`: dictionary codec.
+/// - `{"normalizer": .., "codec": "plain"}`: plain codec.
+///
+/// The default normalizer is `raw` for the dictionary codec, and `verbatim` for the plain codec.
+/// JSON fields do not support the plain codec.
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(
     into = "FastFieldOptionsForSerialization",
@@ -462,40 +479,79 @@ pub struct QuickwitTextOptions {
 pub enum FastFieldOptions {
     #[default]
     Disabled,
-    EnabledWithNormalizer {
+    /// Values are normalized with `normalizer`, then stored with `codec`:
+    /// - `Dictionary`: a sorted dictionary of the values, and a column of term ordinals.
+    /// - `Plain`: compressed blocks of values, without dictionary nor term ordinals. Better suited
+    ///   to long, high cardinality values, such as log messages. Plain fields cannot be used
+    ///   directly in aggregations or to sort. Calculated fields can read them.
+    Enabled {
         normalizer: QuickwitTextNormalizer,
+        #[schema(value_type = String)]
+        codec: StrColumnCodec,
     },
 }
 
 impl FastFieldOptions {
     pub fn default_enabled() -> Self {
-        FastFieldOptions::EnabledWithNormalizer {
+        FastFieldOptions::Enabled {
             normalizer: QuickwitTextNormalizer::Raw,
+            codec: StrColumnCodec::Dictionary,
         }
     }
+
+    /// Returns true if the values are stored with the plain codec.
+    pub fn is_plain_codec(&self) -> bool {
+        matches!(
+            self,
+            FastFieldOptions::Enabled {
+                codec: StrColumnCodec::Plain,
+                ..
+            }
+        )
+    }
+}
+
+/// Returns the normalizer used when the doc mapping does not set one.
+fn default_normalizer(codec: StrColumnCodec) -> QuickwitTextNormalizer {
+    match codec {
+        StrColumnCodec::Dictionary => QuickwitTextNormalizer::Raw,
+        StrColumnCodec::Plain => QuickwitTextNormalizer::Verbatim,
+    }
+}
+
+fn is_dictionary_codec(codec: &StrColumnCodec) -> bool {
+    *codec == StrColumnCodec::Dictionary
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum FastFieldOptionsForSerialization {
     IsEnabled(bool),
-    EnabledWithNormalizer { normalizer: QuickwitTextNormalizer },
+    EnabledWithOptions {
+        #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        normalizer: Option<QuickwitTextNormalizer>,
+        #[serde(default)]
+        #[serde(skip_serializing_if = "is_dictionary_codec")]
+        codec: StrColumnCodec,
+    },
 }
 
 impl From<FastFieldOptionsForSerialization> for FastFieldOptions {
     fn from(fast_field_options: FastFieldOptionsForSerialization) -> Self {
-        match fast_field_options {
-            FastFieldOptionsForSerialization::IsEnabled(is_enabled) => {
-                if is_enabled {
-                    FastFieldOptions::default_enabled()
-                } else {
-                    FastFieldOptions::Disabled
-                }
+        let (normalizer_opt, codec) = match fast_field_options {
+            FastFieldOptionsForSerialization::IsEnabled(true) => {
+                return FastFieldOptions::default_enabled();
             }
-            FastFieldOptionsForSerialization::EnabledWithNormalizer { normalizer } => {
-                FastFieldOptions::EnabledWithNormalizer { normalizer }
+            FastFieldOptionsForSerialization::IsEnabled(false) => {
+                return FastFieldOptions::Disabled;
             }
-        }
+            FastFieldOptionsForSerialization::EnabledWithOptions { normalizer, codec } => {
+                (normalizer, codec)
+            }
+        };
+        let normalizer = normalizer_opt.unwrap_or_else(|| default_normalizer(codec));
+        FastFieldOptions::Enabled { normalizer, codec }
     }
 }
 
@@ -503,11 +559,28 @@ impl From<FastFieldOptions> for FastFieldOptionsForSerialization {
     fn from(fast_field_options: FastFieldOptions) -> Self {
         match fast_field_options {
             FastFieldOptions::Disabled => FastFieldOptionsForSerialization::IsEnabled(false),
-            FastFieldOptions::EnabledWithNormalizer { normalizer } => {
-                FastFieldOptionsForSerialization::EnabledWithNormalizer { normalizer }
+            FastFieldOptions::Enabled { normalizer, codec } => {
+                FastFieldOptionsForSerialization::EnabledWithOptions {
+                    normalizer: Some(normalizer),
+                    codec,
+                }
             }
         }
     }
+}
+
+/// Deserializes the fast field options of a JSON field, rejecting the plain codec.
+fn deserialize_json_fast_field_options<'de, D>(
+    deserializer: D,
+) -> Result<FastFieldOptions, D::Error>
+where D: serde::Deserializer<'de> {
+    let fast_field_options = FastFieldOptions::deserialize(deserializer)?;
+    if fast_field_options.is_plain_codec() {
+        return Err(serde::de::Error::custom(
+            "the plain fast field codec is not supported for JSON fields",
+        ));
+    }
+    Ok(fast_field_options)
 }
 
 impl Default for QuickwitTextOptions {
@@ -528,8 +601,10 @@ impl From<QuickwitTextOptions> for TextOptions {
             text_options = text_options.set_stored();
         }
         match &quickwit_text_options.fast {
-            FastFieldOptions::EnabledWithNormalizer { normalizer } => {
-                text_options = text_options.set_fast(normalizer.get_name());
+            FastFieldOptions::Enabled { normalizer, codec } => {
+                text_options = text_options
+                    .set_fast(normalizer.get_name())
+                    .set_fast_codec(*codec);
             }
             FastFieldOptions::Disabled => {}
         }
@@ -604,7 +679,10 @@ pub struct QuickwitJsonOptions {
     #[serde(default = "true_fn")]
     pub expand_dots: bool,
     /// If true, the json object will be stored in columnar format.
+    ///
+    /// Never uses the plain codec: it is rejected on deserialization.
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_json_fast_field_options")]
     pub fast: FastFieldOptions,
 }
 
@@ -646,7 +724,14 @@ impl From<QuickwitJsonOptions> for JsonObjectOptions {
             json_options = json_options.set_expand_dots_enabled();
         }
         match &quickwit_json_options.fast {
-            FastFieldOptions::EnabledWithNormalizer { normalizer } => {
+            FastFieldOptions::Enabled { normalizer, codec } => {
+                // Rejected when deserializing `QuickwitJsonOptions`. Tantivy does not support the
+                // plain codec for JSON fields either.
+                assert_eq!(
+                    *codec,
+                    StrColumnCodec::Dictionary,
+                    "the plain fast field codec is not supported for JSON fields"
+                );
                 json_options = json_options.set_fast(normalizer.get_name());
             }
             FastFieldOptions::Disabled => {}
@@ -1677,6 +1762,180 @@ mod tests {
                 "tokenizer": "default",
                 "fieldnorms": false,
             })
+        );
+    }
+
+    fn parse_text_fast_field_options(fast: JsonValue) -> anyhow::Result<FieldMappingEntry> {
+        let entry = serde_json::from_value::<FieldMappingEntry>(json!({
+            "name": "my_field_name",
+            "type": "text",
+            "fast": fast,
+        }))?;
+        Ok(entry)
+    }
+
+    fn text_options(entry: &FieldMappingEntry) -> &QuickwitTextOptions {
+        let FieldMappingType::Text(text_options, _) = &entry.mapping_type else {
+            panic!("expected a text field, got {:?}", entry.mapping_type);
+        };
+        text_options
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_plain_codec() {
+        // Without normalizer, the plain codec defaults to `verbatim`.
+        for fast in [
+            json!({"codec": "plain"}),
+            json!({"normalizer": "verbatim", "codec": "plain"}),
+        ] {
+            let entry = parse_text_fast_field_options(fast).unwrap();
+            assert_eq!(
+                text_options(&entry).fast,
+                FastFieldOptions::Enabled {
+                    normalizer: QuickwitTextNormalizer::Verbatim,
+                    codec: StrColumnCodec::Plain,
+                }
+            );
+        }
+        let entry = parse_text_fast_field_options(json!({"codec": "plain"})).unwrap();
+        let serialized_entry = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            serialized_entry["fast"],
+            json!({"normalizer": "verbatim", "codec": "plain"})
+        );
+
+        let tantivy_text_options = TextOptions::from(text_options(&entry).clone());
+        assert!(tantivy_text_options.is_fast());
+        assert_eq!(
+            tantivy_text_options.get_fast_field_tokenizer_name(),
+            Some("verbatim")
+        );
+        assert_eq!(
+            tantivy_text_options.get_fast_field_codec(),
+            Some(StrColumnCodec::Plain)
+        );
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_plain_codec_with_normalizer() {
+        let entry =
+            parse_text_fast_field_options(json!({"normalizer": "lowercase", "codec": "plain"}))
+                .unwrap();
+        assert_eq!(
+            text_options(&entry).fast,
+            FastFieldOptions::Enabled {
+                normalizer: QuickwitTextNormalizer::Lowercase,
+                codec: StrColumnCodec::Plain,
+            }
+        );
+        let serialized_entry = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            serialized_entry["fast"],
+            json!({"normalizer": "lowercase", "codec": "plain"})
+        );
+
+        let tantivy_text_options = TextOptions::from(text_options(&entry).clone());
+        assert_eq!(
+            tantivy_text_options.get_fast_field_tokenizer_name(),
+            Some("lowercase")
+        );
+        assert_eq!(
+            tantivy_text_options.get_fast_field_codec(),
+            Some(StrColumnCodec::Plain)
+        );
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_dictionary_codec() {
+        // The dictionary codec is the default: it is not serialized.
+        let entry =
+            parse_text_fast_field_options(json!({"normalizer": "raw", "codec": "dictionary"}))
+                .unwrap();
+        assert_eq!(
+            text_options(&entry).fast,
+            FastFieldOptions::Enabled {
+                normalizer: QuickwitTextNormalizer::Raw,
+                codec: StrColumnCodec::Dictionary,
+            }
+        );
+        let serialized_entry = serde_json::to_value(&entry).unwrap();
+        assert_eq!(serialized_entry["fast"], json!({"normalizer": "raw"}));
+
+        let tantivy_text_options = TextOptions::from(text_options(&entry).clone());
+        assert_eq!(
+            tantivy_text_options.get_fast_field_codec(),
+            Some(StrColumnCodec::Dictionary)
+        );
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_dictionary_codec_default_normalizer() {
+        // Without normalizer, the dictionary codec defaults to `raw`, like `fast: true`.
+        for fast in [json!(true), json!({}), json!({"codec": "dictionary"})] {
+            let entry = parse_text_fast_field_options(fast.clone()).unwrap();
+            assert_eq!(
+                text_options(&entry).fast,
+                FastFieldOptions::Enabled {
+                    normalizer: QuickwitTextNormalizer::Raw,
+                    codec: StrColumnCodec::Dictionary,
+                },
+                "{fast}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_dictionary_codec_verbatim() {
+        let entry = parse_text_fast_field_options(json!({"normalizer": "verbatim"})).unwrap();
+        assert_eq!(
+            text_options(&entry).fast,
+            FastFieldOptions::Enabled {
+                normalizer: QuickwitTextNormalizer::Verbatim,
+                codec: StrColumnCodec::Dictionary,
+            }
+        );
+        let serialized_entry = serde_json::to_value(&entry).unwrap();
+        assert_eq!(serialized_entry["fast"], json!({"normalizer": "verbatim"}));
+
+        let tantivy_text_options = TextOptions::from(text_options(&entry).clone());
+        assert_eq!(
+            tantivy_text_options.get_fast_field_tokenizer_name(),
+            Some("verbatim")
+        );
+        assert_eq!(
+            tantivy_text_options.get_fast_field_codec(),
+            Some(StrColumnCodec::Dictionary)
+        );
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_invalid_codec() {
+        parse_text_fast_field_options(json!({"codec": "unknown"})).unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_json_fast_field_plain_codec_is_rejected() {
+        let error = serde_json::from_value::<FieldMappingEntry>(json!({
+            "name": "my_json_field",
+            "type": "json",
+            "fast": {"codec": "plain"},
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the plain fast field codec is not supported for JSON fields"),
+            "{error}"
+        );
+        let error = serde_json::from_value::<QuickwitJsonOptions>(json!({
+            "fast": {"normalizer": "raw", "codec": "plain"},
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the plain fast field codec is not supported for JSON fields"),
+            "{error}"
         );
     }
 

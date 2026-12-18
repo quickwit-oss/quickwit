@@ -26,7 +26,7 @@ use tantivy::tokenizer::{
 
 use self::chinese_compatible::ChineseTokenizer;
 pub use self::code_tokenizer::CodeTokenizer;
-pub use self::tokenizer_manager::{RAW_TOKENIZER_NAME, TokenizerManager};
+pub use self::tokenizer_manager::{RAW_TOKENIZER_NAME, TokenizerManager, VERBATIM_TOKENIZER_NAME};
 pub use self::unicode_segmenter_tokenizer::UnicodeSegmenterTokenizer;
 
 pub const DEFAULT_REMOVE_TOKEN_LENGTH: usize = 255;
@@ -103,9 +103,12 @@ fn create_quickwit_fastfield_normalizer_manager() -> TokenizerManager {
         .filter(LowerCaser)
         .filter(RemoveLongFilter::limit(DEFAULT_REMOVE_TOKEN_LENGTH))
         .build();
+    // Unlike `raw`, keeps values of any length.
+    let verbatim_tokenizer = TextAnalyzer::from(RawTokenizer::default());
     let tokenizer_manager = TokenizerManager::new();
     tokenizer_manager.register("raw", raw_tokenizer, false);
     tokenizer_manager.register("lowercase", lower_case_tokenizer, true);
+    tokenizer_manager.register(VERBATIM_TOKENIZER_NAME, verbatim_tokenizer, false);
     tokenizer_manager
 }
 
@@ -176,6 +179,24 @@ mod tests {
         assert_eq!(stream.token().text.len(), my_long_text.len());
         // there are non letter, so we can't check for all lowercase directly
         assert!(stream.token().text.chars().all(|c| !c.is_uppercase()));
+        assert!(!stream.advance());
+    }
+
+    #[test]
+    fn test_fastfield_verbatim_tokenizer_keeps_long_values() {
+        let tokenizer_manager = super::get_quickwit_fastfield_normalizer_manager();
+        let long_value = "x".repeat(super::DEFAULT_REMOVE_TOKEN_LENGTH + 1);
+
+        let mut raw_tokenizer = tokenizer_manager.get_tokenizer("raw").unwrap();
+        let mut stream = raw_tokenizer.token_stream(&long_value);
+        assert!(!stream.advance());
+
+        let mut verbatim_tokenizer = tokenizer_manager
+            .get_tokenizer(super::VERBATIM_TOKENIZER_NAME)
+            .unwrap();
+        let mut stream = verbatim_tokenizer.token_stream(&long_value);
+        assert!(stream.advance());
+        assert_eq!(stream.token().text, long_value);
         assert!(!stream.advance());
     }
 }
