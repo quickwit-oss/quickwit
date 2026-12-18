@@ -23,6 +23,9 @@ use tantivy::tokenizer::{
 use crate::DEFAULT_REMOVE_TOKEN_LENGTH;
 
 pub const RAW_TOKENIZER_NAME: &str = "raw";
+/// Fast field normalizer keeping values as is, whatever their length. Unlike `raw`, it does not
+/// drop values longer than `DEFAULT_REMOVE_TOKEN_LENGTH`.
+pub const VERBATIM_TOKENIZER_NAME: &str = "verbatim";
 const LOWERCASE_TOKENIZER_NAME: &str = "lowercase";
 const RAW_LOWERCASE_TOKENIZER_NAME: &str = "raw_lowercase";
 

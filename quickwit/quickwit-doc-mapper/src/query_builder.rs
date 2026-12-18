@@ -561,6 +561,43 @@ mod test {
     }
 
     #[test]
+    fn test_calc_field_regex_extract_eq_warmup_on_plain_codec_field() {
+        use tantivy::columnar::StrColumnCodec;
+
+        let mut schema_builder = Schema::builder();
+        let service = schema_builder.add_text_field(
+            "service",
+            STRING
+                .set_fast(quickwit_query::VERBATIM_TOKENIZER_NAME)
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        schema_builder.add_text_field(
+            "tokenized",
+            TEXT.set_fast(quickwit_query::VERBATIM_TOKENIZER_NAME)
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        let schema = schema_builder.build();
+        let context = BuildTantivyAstContext::for_test(&schema);
+
+        // Raw-indexed: the plain scorer reads the postings of the terms accepted by the prefilter.
+        let expression = r#"(EQ (REGEXP_EXTRACT service "^svc-([a-z]+)-prod$" 1u64) "api")"#;
+        let (_, warmup, _) = build_query(calc_field(expression), &context).unwrap();
+        assert_eq!(warmup.fast_fields, expected_fast_fields(&["service"]));
+        let automaton = Automaton::Regex(None, "svc-api-prod".to_string());
+        let expected_automatons: AutomatonWarmupInfo = HashMap::from([(
+            service,
+            HashMap::from([(automaton, AutomatonWarmup::postings_only())]),
+        )]);
+        assert_eq!(warmup.automatons_grouped_by_field, expected_automatons);
+
+        // Not raw-indexed: JIT path, no postings to warm.
+        let expression = r#"(EQ (REGEXP_EXTRACT tokenized "^svc-([a-z]+)-prod$" 1u64) "api")"#;
+        let (_, warmup, _) = build_query(calc_field(expression), &context).unwrap();
+        assert_eq!(warmup.fast_fields, expected_fast_fields(&["tokenized"]));
+        assert!(warmup.automatons_grouped_by_field.is_empty());
+    }
+
+    #[test]
     fn test_automaton_warmup_deduplicates_predicates_and_preserves_cache_keys() {
         let mut schema_builder = Schema::builder();
         let service = schema_builder.add_text_field("service", STRING | FAST);

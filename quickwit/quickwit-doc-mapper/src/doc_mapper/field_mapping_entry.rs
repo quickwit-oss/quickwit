@@ -308,7 +308,7 @@ impl QuickwitTextNormalizer {
         match self {
             QuickwitTextNormalizer::Raw => "raw",
             QuickwitTextNormalizer::Lowercase => "lowercase",
-            QuickwitTextNormalizer::Verbatim => "verbatim",
+            QuickwitTextNormalizer::Verbatim => quickwit_query::VERBATIM_TOKENIZER_NAME,
         }
     }
 }

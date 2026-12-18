@@ -26,7 +26,7 @@ use tantivy::tokenizer::{
 
 use self::chinese_compatible::ChineseTokenizer;
 pub use self::code_tokenizer::CodeTokenizer;
-pub use self::tokenizer_manager::{RAW_TOKENIZER_NAME, TokenizerManager};
+pub use self::tokenizer_manager::{RAW_TOKENIZER_NAME, TokenizerManager, VERBATIM_TOKENIZER_NAME};
 pub use self::unicode_segmenter_tokenizer::UnicodeSegmenterTokenizer;
 
 pub const DEFAULT_REMOVE_TOKEN_LENGTH: usize = 255;
@@ -108,7 +108,7 @@ fn create_quickwit_fastfield_normalizer_manager() -> TokenizerManager {
     let tokenizer_manager = TokenizerManager::new();
     tokenizer_manager.register("raw", raw_tokenizer, false);
     tokenizer_manager.register("lowercase", lower_case_tokenizer, true);
-    tokenizer_manager.register("verbatim", verbatim_tokenizer, false);
+    tokenizer_manager.register(VERBATIM_TOKENIZER_NAME, verbatim_tokenizer, false);
     tokenizer_manager
 }
 
@@ -191,7 +191,9 @@ mod tests {
         let mut stream = raw_tokenizer.token_stream(&long_value);
         assert!(!stream.advance());
 
-        let mut verbatim_tokenizer = tokenizer_manager.get_tokenizer("verbatim").unwrap();
+        let mut verbatim_tokenizer = tokenizer_manager
+            .get_tokenizer(super::VERBATIM_TOKENIZER_NAME)
+            .unwrap();
         let mut stream = verbatim_tokenizer.token_stream(&long_value);
         assert!(stream.advance());
         assert_eq!(stream.token().text, long_value);

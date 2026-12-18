@@ -16,7 +16,9 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use lru::LruCache;
-use tantivy::columnar::{Cardinality, Column, DictionaryEncodedStrColumn};
+use tantivy::columnar::{
+    Cardinality, Column, DictionaryEncodedStrColumn, PlainStrColumn, StrColumnCodec,
+};
 use tantivy::index::InvertedIndexReader;
 use tantivy::postings::TermInfo;
 use tantivy::query::{
@@ -74,6 +76,7 @@ pub(crate) struct RegexExtractEqSpec {
     prefilter_regex: String,
     isolated_pattern: String,
     literal: String,
+    codec: StrColumnCodec,
     postings_target: Option<PostingsTarget>,
 }
 
@@ -81,15 +84,17 @@ pub(crate) struct RegexExtractEqSpec {
 ///
 /// Hidden contract: once `term_prefix` is removed, every term of `field` starting with it is
 /// verbatim one of the fast-field values. The field is indexed with the raw tokenizer and has a
-/// raw fast field: the raw tokenizer may drop a value (such as a long one) but never alters it,
+/// `raw` or `verbatim` fast field: the raw tokenizer may drop a value (such as a long one) but
+/// never alters it,
 /// and it drops or keeps a value the same way in every document. The converse does not hold: a
 /// fast-field value may have no term. Merges drop the values without alive documents from both
 /// dictionaries.
 #[derive(Debug, Clone)]
 pub(crate) struct PostingsTarget {
     field: Field,
-    /// Empty for a plain field. For a JSON subfield, the encoded path and string type starting its
-    /// string terms in the JSON field's term dictionary, which it shares with every other path.
+    /// Empty for a non-JSON field. For a JSON subfield, the encoded path and string type starting
+    /// its string terms in the JSON field's term dictionary, which it shares with every other
+    /// path.
     term_prefix: Vec<u8>,
 }
 
@@ -112,8 +117,15 @@ impl RegexExtractEqSpec {
             prefilter_regex,
             isolated_pattern,
             literal: literal.to_string(),
+            codec: StrColumnCodec::Dictionary,
             postings_target,
         }
+    }
+
+    /// Sets the codec of the string column. Defaults to [`StrColumnCodec::Dictionary`].
+    pub(crate) fn with_codec(mut self, codec: StrColumnCodec) -> Self {
+        self.codec = codec;
+        self
     }
 
     /// Compiles the execution plan, or returns `None` when the predicate must stay on the JIT path.
@@ -128,6 +140,7 @@ impl RegexExtractEqSpec {
             prefilter_automaton,
             extract_regex,
             literal: self.literal,
+            codec: self.codec,
             postings_target: self.postings_target,
         }))
     }
@@ -154,20 +167,24 @@ impl RegexExtractEqSpec {
 /// Hidden contracts:
 /// - `prefilter_automaton` accepts a superset of the values satisfying the predicate.
 /// - `fast_field_name` names a string fast field or a fast JSON subfield, exactly as the JIT
-///   predicate's variable, so both open the same string column. That column uses the dictionary
-///   codec: a plain-encoded column has no dictionary to walk. `load_str_input` reads its first
-///   value only; this query applies the same rule, so a matching later value of a multivalued field
-///   does not match.
+///   predicate's variable, so both open the same string column, encoded with `codec`.
+///   `load_str_input` reads its first value only; this query applies the same rule, so a matching
+///   later value of a multivalued field does not match.
+/// - With the plain codec, `postings_target` is set, for a non-JSON field. There is no fast-field
+///   dictionary, so the scorer cannot check that every matching value is indexed: it trusts the
+///   postings. With a `raw` fast field, the indexed and fast-field values are the same. With a
+///   `verbatim` fast field, a document whose matching first value is not indexed (too long) is
+///   missed, unlike on the JIT path.
 /// - `value_matches` must keep the semantics of the jitexpr `REGEXP_EXTRACT` function
 ///   (`Regex::new(pattern)`, leftmost-first `captures`). `pattern` has a single capturing group,
 ///   group 1, standing for the requested capture of the original pattern.
 /// - `postings_target`, when set, satisfies the contract of [`PostingsTarget`]. Callers then warm
 ///   its term dictionary and postings with the prefilter pattern from [`RegexExtractEqSpec`] before
-///   searching. The scorer uses postings when every matching fast-field value is indexed: for a
-///   plain field whose term and fast-field dictionaries have the same size, term ordinals are
-///   fast-field ordinals and one term-dictionary walk is enough; otherwise it compares the number
-///   of matching terms to the number of matching fast-field values (required for JSON subfields,
-///   whose terms share the field's dictionary with every other path).
+///   searching. With the dictionary codec, the scorer uses postings when every matching fast-field
+///   value is indexed: for a non-JSON field whose term and fast-field dictionaries have the same
+///   size, term ordinals are fast-field ordinals and one term-dictionary walk is enough; otherwise
+///   it compares the number of matching terms to the number of matching fast-field values (required
+///   for JSON subfields, whose terms share the field's dictionary with every other path).
 /// - Unlike the JIT predicate, which treats a column it fails to open as absent, the scorer returns
 ///   errors from opening the column or reading its dictionary, so a corrupt split fails the search
 ///   instead of silently matching nothing.
@@ -177,6 +194,7 @@ pub(crate) struct RegexExtractEqPlan {
     prefilter_automaton: Arc<tantivy_fst::Regex>,
     extract_regex: Arc<regex::Regex>,
     literal: String,
+    codec: StrColumnCodec,
     postings_target: Option<PostingsTarget>,
 }
 
@@ -228,8 +246,30 @@ struct RegexExtractEqWeight {
 
 impl Weight for RegexExtractEqWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        // `dictionary_encoded_str` returns an error for a plain-encoded column. Query construction
-        // only builds this query for dictionary-encoded fields (see `CalcFieldQuery`).
+        match self.plan.codec {
+            StrColumnCodec::Dictionary => self.dictionary_scorer(reader, boost),
+            StrColumnCodec::Plain => self.plain_scorer(reader, boost),
+        }
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let mut scorer = self.scorer(reader, 1.0)?;
+        if scorer.seek(doc) != doc {
+            return Err(TantivyError::InvalidArgument(format!(
+                "document #({doc}) does not match"
+            )));
+        }
+        Ok(Explanation::new("RegexExtractEqQuery", 1.0))
+    }
+}
+
+impl RegexExtractEqWeight {
+    fn dictionary_scorer(
+        &self,
+        reader: &SegmentReader,
+        boost: Score,
+    ) -> tantivy::Result<Box<dyn Scorer>> {
+        // `dictionary_encoded_str` returns an error for a plain-encoded column.
         let Some(str_column) = reader
             .fast_fields()
             .dictionary_encoded_str(&self.plan.fast_field_name)?
@@ -245,7 +285,7 @@ impl Weight for RegexExtractEqWeight {
         // Two ways to prove those postings are complete (every matching fast-field value is
         // indexed), depending on whether term ordinals equal fast-field ordinals.
         //
-        // 1. Plain field, dictionaries the same size: terms == values, so ordinals coincide. One
+        // 1. Non-JSON field, dictionaries the same size: terms == values, so ordinals coincide. One
         //    term-dictionary walk yields both matching ords and term infos.
         if let Some((matching_ords, matching_postings)) =
             self.plain_complete_matching_postings(reader, &str_column)?
@@ -255,10 +295,10 @@ impl Weight for RegexExtractEqWeight {
             }
             collect_from_postings(&matching_postings, ords, &matching_ords, &mut doc_bitset)?;
         } else {
-            // 2. Otherwise (JSON subfield, or plain field with some values dropped from the index):
-            //    walk the fast-field dictionary for matching ords, then the term dictionary behind
-            //    the path prefix. Equal matching counts mean every matching value is indexed;
-            //    otherwise fall back to a first-value scan of every doc.
+            // 2. Otherwise (JSON subfield, or non-JSON field with some values dropped from the
+            //    index): walk the fast-field dictionary for matching ords, then the term dictionary
+            //    behind the path prefix. Equal matching counts mean every matching value is
+            //    indexed; otherwise fall back to a first-value scan of every doc.
             let matching_ords = self.matching_value_ords(&str_column)?;
             if matching_ords.len() == 0 {
                 return Ok(Box::new(EmptyScorer));
@@ -275,18 +315,77 @@ impl Weight for RegexExtractEqWeight {
         Ok(Box::new(ConstScorer::new(doc_set, boost)))
     }
 
-    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "document #({doc}) does not match"
+    /// Scorer for a plain-encoded column: visits the postings of the matching terms, without
+    /// checking that every matching value is indexed (see `RegexExtractEqPlan`).
+    fn plain_scorer(
+        &self,
+        reader: &SegmentReader,
+        boost: Score,
+    ) -> tantivy::Result<Box<dyn Scorer>> {
+        let Some(str_column) = reader
+            .fast_fields()
+            .str_column(&self.plan.fast_field_name)?
+        else {
+            // Without the column every value is `None`, which `EQ` never matches.
+            return Ok(Box::new(EmptyScorer));
+        };
+        let Some(plain_column) = str_column.as_plain() else {
+            return Err(TantivyError::InternalError(format!(
+                "expected a plain-encoded column for fast field `{}`",
+                self.plan.fast_field_name
             )));
+        };
+        let Some(matching_postings) = self.matching_postings(reader)? else {
+            return Err(TantivyError::InternalError(format!(
+                "plain-encoded fast field `{}` must have a postings target",
+                self.plan.fast_field_name
+            )));
+        };
+        if matching_postings.term_infos.is_empty() {
+            return Ok(Box::new(EmptyScorer));
         }
-        Ok(Explanation::new("RegexExtractEqQuery", 1.0))
+        let mut doc_bitset = BitSet::with_max_value(reader.max_doc());
+        self.collect_from_plain_postings(&matching_postings, plain_column, &mut doc_bitset)?;
+        let doc_set = BitSetDocSet::from(doc_bitset);
+        Ok(Box::new(ConstScorer::new(doc_set, boost)))
     }
-}
 
-impl RegexExtractEqWeight {
+    /// Inserts documents that hold a matching term, keeping JIT first-value semantics by decoding
+    /// the first value of each candidate document of a multivalued column.
+    fn collect_from_plain_postings(
+        &self,
+        matching_postings: &MatchingPostings,
+        plain_column: &PlainStrColumn,
+        doc_bitset: &mut BitSet,
+    ) -> tantivy::Result<()> {
+        let check_first_value = plain_column.get_cardinality() == Cardinality::Multivalued;
+        let mut value_reader = plain_column.reader();
+        for term_info in &matching_postings.term_infos {
+            let mut postings = matching_postings
+                .inverted_index
+                .read_postings_from_terminfo(term_info, IndexRecordOption::Basic)?;
+            let mut doc = postings.doc();
+            while doc != TERMINATED {
+                let should_insert = if !check_first_value {
+                    true
+                } else if doc_bitset.contains(doc) {
+                    // Already inserted through another matching term: no need to decode again.
+                    false
+                } else {
+                    match value_reader.read_first_str_value_from_doc(doc)? {
+                        Some(first_value) => self.plan.value_matches(first_value.as_bytes()),
+                        None => false,
+                    }
+                };
+                if should_insert {
+                    doc_bitset.insert(doc);
+                }
+                doc = postings.advance();
+            }
+        }
+        Ok(())
+    }
+
     /// Walks the fast-field dictionary and returns the ordinals of the values satisfying the
     /// predicate.
     fn matching_value_ords(
@@ -308,7 +407,7 @@ impl RegexExtractEqWeight {
         Ok(matching_ords)
     }
 
-    /// Cheap postings path for a plain field whose inverted and fast-field dictionaries hold the
+    /// Cheap postings path for a non-JSON field whose inverted and fast-field dictionaries hold the
     /// same keys. Returns `None` when postings are unavailable, the field is a JSON subfield
     /// (shared term dictionary, ordinals diverge), or any value was dropped from the index.
     fn plain_complete_matching_postings(
@@ -354,15 +453,30 @@ impl RegexExtractEqWeight {
         )))
     }
 
-    /// Postings path when the plain identical-dictionary path does not apply: collect matching
-    /// terms under the path prefix and accept them only if their count equals
-    /// `num_matching_values`. Every term is verbatim one of the fast-field values (raw indexing),
-    /// so equal counts mean every matching value is indexed. Used for JSON subfields and for plain
-    /// fields with dropped values.
+    /// Postings path when the identical-dictionary path does not apply: collect matching terms
+    /// under the path prefix and accept them only if their count equals `num_matching_values`.
+    /// Every term is verbatim one of the fast-field values (raw indexing), so equal counts mean
+    /// every matching value is indexed. Used for JSON subfields and for non-JSON fields with
+    /// dropped values.
     fn complete_matching_postings(
         &self,
         reader: &SegmentReader,
         num_matching_values: usize,
+    ) -> tantivy::Result<Option<MatchingPostings>> {
+        let Some(matching_postings) = self.matching_postings(reader)? else {
+            return Ok(None);
+        };
+        if matching_postings.term_infos.len() != num_matching_values {
+            return Ok(None);
+        }
+        Ok(Some(matching_postings))
+    }
+
+    /// Collects the terms under the path prefix whose values satisfy the predicate. Returns `None`
+    /// without postings target.
+    fn matching_postings(
+        &self,
+        reader: &SegmentReader,
     ) -> tantivy::Result<Option<MatchingPostings>> {
         let Some(postings_target) = &self.plan.postings_target else {
             return Ok(None);
@@ -381,9 +495,6 @@ impl RegexExtractEqWeight {
             if self.plan.value_matches(value) {
                 term_infos.push(term_stream.value().clone());
             }
-        }
-        if term_infos.len() != num_matching_values {
-            return Ok(None);
         }
         Ok(Some(MatchingPostings {
             inverted_index,
@@ -908,40 +1019,127 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_regex_extract_eq_on_plain_field_uses_jit_predicate() {
-        use tantivy::columnar::StrColumnCodec;
-
-        // Raw-indexed with a raw fast field: eligible for postings with the dictionary codec.
+    /// Creates an index with Quickwit's tokenizers and fast field normalizers, holding one document
+    /// per entry of `documents` in the field `service`.
+    fn create_service_index(field_options: TextOptions, documents: &[&[&str]]) -> Index {
         let mut schema_builder = Schema::builder();
-        let service =
-            schema_builder.add_text_field("service", STRING.set_fast_codec(StrColumnCodec::Plain));
-        let index = Index::create_in_ram(schema_builder.build());
+        let service = schema_builder.add_text_field("service", field_options);
+        let mut index = Index::create_in_ram(schema_builder.build());
+        index.set_tokenizers(
+            crate::create_default_quickwit_tokenizer_manager()
+                .tantivy_manager()
+                .clone(),
+        );
+        index.set_fast_field_tokenizers(
+            crate::get_quickwit_fastfield_normalizer_manager()
+                .tantivy_manager()
+                .clone(),
+        );
         let mut writer = index
             .writer_with_num_threads::<TantivyDocument>(1, 50_000_000)
             .unwrap();
-        // Without normalizer, a plain fast field records long values as is.
-        let long_value = format!("svc-api-prod{}", "x".repeat(MAX_TOKEN_LEN));
-        let documents: [&[&str]; 6] = [
-            &["svc-api-prod"],
-            &["svc-web-prod"],
-            &[],
-            &["aaa", "svc-api-prod"],
-            &["svc-api-prod", "zzz"],
-            &[long_value.as_str()],
-        ];
         for values in documents {
             let mut document = TantivyDocument::default();
-            for value in values {
+            for value in *values {
                 document.add_text(service, value);
             }
             writer.add_document(document).unwrap();
         }
         writer.commit().unwrap();
+        index
+    }
 
+    #[test]
+    fn test_regex_extract_eq_on_plain_verbatim_field() {
+        use tantivy::columnar::StrColumnCodec;
+
+        let expression = r#"(EQ (REGEXP_EXTRACT service "^svc-([a-z]+)-prod" 1u64) "api")"#;
+        // Kept by the `verbatim` fast field, dropped by the raw tokenizer.
+        let long_value = format!("svc-api-prod{}", "x".repeat(DEFAULT_REMOVE_TOKEN_LENGTH));
+        let field_options = STRING
+            .set_fast(crate::VERBATIM_TOKENIZER_NAME)
+            .set_fast_codec(StrColumnCodec::Plain);
+        let index = create_service_index(
+            field_options,
+            &[
+                &["svc-api-prod"],
+                &["svc-web-prod"],
+                &[],
+                &["aaa", "svc-api-prod"],
+                &["svc-api-prod", "zzz"],
+                &[long_value.as_str()],
+                &[long_value.as_str(), "svc-api-prod"],
+            ],
+        );
+        let schema = index.schema();
+        assert!(make_prefilter(expression, &schema).is_some());
+        let context = BuildTantivyAstContext::for_test(&schema);
+        let query = calc_field(expression)
+            .build_tantivy_query(&context)
+            .unwrap();
+        assert!(query.downcast_ref::<DocPredicateQuery>().is_none());
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(jit_count(&searcher, expression), 4);
+        // Known deviation from the JIT path: the document whose only value is the unindexed long
+        // value is missed. The last document is found through its second value, and kept because
+        // its decoded first value matches.
+        assert_eq!(searcher.search(&*query, &Count).unwrap(), 3);
+    }
+
+    #[test]
+    fn test_regex_extract_eq_on_plain_raw_field_matches_jit() {
+        use tantivy::columnar::StrColumnCodec;
+
+        // The `raw` fast field drops the same long values as the raw tokenizer.
+        let long_value = format!("svc-api-prod{}", "x".repeat(DEFAULT_REMOVE_TOKEN_LENGTH));
+        let field_options = STRING
+            .set_fast(crate::tokenizers::RAW_TOKENIZER_NAME)
+            .set_fast_codec(StrColumnCodec::Plain);
+        assert_regex_extract_eq_matches_jit(
+            field_options,
+            &[
+                &["svc-api-prod"],
+                &["svc-web-prod"],
+                &[],
+                &["aaa", "svc-api-prod"],
+                &["svc-api-prod", "zzz"],
+                &[long_value.as_str()],
+                &[long_value.as_str(), "svc-api-prod"],
+            ],
+            r#"(EQ (REGEXP_EXTRACT service "^svc-([a-z]+)-prod" 1u64) "api")"#,
+            3,
+        );
+    }
+
+    #[test]
+    fn test_regex_extract_eq_on_dictionary_verbatim_field_matches_jit() {
+        // The long matching value has no term: the count check falls back to the first values.
+        let long_value = format!("svc-api-prod{}", "x".repeat(DEFAULT_REMOVE_TOKEN_LENGTH));
+        assert_regex_extract_eq_matches_jit(
+            STRING.set_fast(crate::VERBATIM_TOKENIZER_NAME),
+            &[
+                &["svc-api-prod"],
+                &["svc-web-prod"],
+                &[long_value.as_str()],
+                &["aaa", "svc-api-prod"],
+            ],
+            r#"(EQ (REGEXP_EXTRACT service "^svc-([a-z]+)-prod" 1u64) "api")"#,
+            2,
+        );
+    }
+
+    #[test]
+    fn test_regex_extract_eq_on_plain_lowercase_field_uses_jit_predicate() {
+        use tantivy::columnar::StrColumnCodec;
+
+        // Lowercased fast-field values are not the indexed raw values: no postings target, and no
+        // fast-field dictionary with the plain codec.
+        let field_options = STRING
+            .set_fast("lowercase")
+            .set_fast_codec(StrColumnCodec::Plain);
+        let index = create_service_index(field_options, &[&["svc-api-prod"], &["svc-web-prod"]]);
         let schema = index.schema();
         let expression = r#"(EQ (REGEXP_EXTRACT service "^svc-([a-z]+)-prod" 1u64) "api")"#;
-        // A plain column has no dictionary: no prefilter to warm up, and the JIT path.
         assert!(make_prefilter(expression, &schema).is_none());
         let context = BuildTantivyAstContext::for_test(&schema);
         let query = calc_field(expression)
@@ -949,8 +1147,7 @@ mod tests {
             .unwrap();
         assert!(query.downcast_ref::<DocPredicateQuery>().is_some());
         let searcher = index.reader().unwrap().searcher();
-        // Only the first value of each document is checked.
-        assert_eq!(searcher.search(&*query, &Count).unwrap(), 3);
+        assert_eq!(searcher.search(&*query, &Count).unwrap(), 1);
     }
 
     /// Returns whether `query`, an optimized calculated-field query, reads the postings of the
