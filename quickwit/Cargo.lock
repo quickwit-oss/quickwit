@@ -7509,6 +7509,7 @@ dependencies = [
  "quickwit-metrics",
  "quickwit-proto",
  "quickwit-storage",
+ "rand 0.10.3",
  "serde_json",
  "time",
  "tokio",
