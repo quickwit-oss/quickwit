@@ -474,11 +474,15 @@ impl Ingester {
                 let batch_num_docs = subrequest.doc_batch.num_docs() as u64;
                 // Requests sent to the router directly over gRPC or by older routers carry no
                 // arrival timestamp: use the ingester's clock.
-                let arrival_timestamp_millis_opt = self.arrival_timestamps_enabled.then(|| {
-                    subrequest
-                        .arrival_timestamp_millis_opt
-                        .unwrap_or_else(now_unix_timestamp_millis)
-                });
+                let arrival_timestamp_millis_opt = if self.arrival_timestamps_enabled {
+                    Some(
+                        subrequest
+                            .arrival_timestamp_millis_opt
+                            .unwrap_or_else(now_unix_timestamp_millis),
+                    )
+                } else {
+                    None
+                };
                 let append_result = append_non_empty_doc_batch(
                     &mut state_guard.mrecordlog,
                     &queue_id,

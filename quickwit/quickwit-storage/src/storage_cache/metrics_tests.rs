@@ -365,7 +365,11 @@ fn test_native_memory_registration_and_values_without_runtime() {
         "quickwit_feuer_admission_filter_total",
     ]
     .into_iter()
-    .chain(cfg!(target_os = "linux").then_some("quickwit_feuer_disk_write_queue_total"))
+    .chain(if cfg!(target_os = "linux") {
+        Some("quickwit_feuer_disk_write_queue_total")
+    } else {
+        None
+    })
     .collect();
     assert_eq!(names, expected);
     let hit = ::metrics::Key::from_parts(

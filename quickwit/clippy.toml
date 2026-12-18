@@ -2,8 +2,18 @@ disallowed-methods = [
     # This function is not sound because it does not return a Result
     "std::path::Path::exists",
     # These functions hurt readability (according to Paul)
-    "std::option::Option::is_some_and",
+    # Prefer explicit pattern matching for conditional Option/Result predicates.
     "std::option::Option::is_none_or",
+    "std::option::Option::is_some_and",
+    "std::result::Result::is_err_and",
+    "std::result::Result::is_ok_and",
+    # Prefer explicit if/else expressions when constructing an Option from a bool.
+    "bool::then",
+    "bool::then_some",
+    # Keep fallback values explicit, especially when discarding a Result's error.
+    "std::option::Option::map_or_default",
+    "std::result::Result::map_or_default",
+    # Prefer explicit pattern matching when combining two Options.
     "std::option::Option::xor",
     # "std::option::Option::and_then",
     # .map(..).unwrap_or(..) or let Some(..) else {..}

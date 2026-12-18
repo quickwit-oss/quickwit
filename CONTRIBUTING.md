@@ -27,6 +27,12 @@ In that case, simply mark the PR with the tag [WIP] (standing for work in progre
 4. Install protoc https://grpc.io/docs/protoc-installation/ (you may need to install the latest binaries rather than your distro's flavor)
 5. Install nextest https://nexte.st/docs/installation/pre-built-binaries/
 
+Clippy enforces the method restrictions in `quickwit/clippy.toml`. Prefer explicit
+pattern matching to `Option::is_none_or`, `Option::is_some_and`,
+`Result::is_err_and`, and `Result::is_ok_and`. Use explicit `if`/`else` expressions
+instead of `bool::then` and `bool::then_some`. Use an explicit fallback rather than
+`Option::map_or_default` or `Result::map_or_default`.
+
 ### GitHub Codespaces
 
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/quickwit-oss/quickwit?devcontainer_path=.devcontainer/devcontainer.json)
