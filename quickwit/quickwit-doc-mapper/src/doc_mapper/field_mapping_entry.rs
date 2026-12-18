@@ -468,14 +468,13 @@ pub struct QuickwitTextOptions {
 /// - `true`: same as `{"normalizer": "raw"}`.
 /// - `{"normalizer": "raw" | "lowercase" | "verbatim"}`: dictionary codec.
 /// - `{"normalizer": .., "codec": "plain"}`: plain codec.
-/// - `{"codec": "plain"}`: same as `{"normalizer": "verbatim", "codec": "plain"}`.
 ///
-/// The dictionary codec requires an explicit normalizer. JSON fields do not support the plain
-/// codec.
+/// The default normalizer is `raw` for the dictionary codec, and `verbatim` for the plain codec.
+/// JSON fields do not support the plain codec.
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(
     into = "FastFieldOptionsForSerialization",
-    try_from = "FastFieldOptionsForSerialization"
+    from = "FastFieldOptionsForSerialization"
 )]
 pub enum FastFieldOptions {
     #[default]
@@ -504,9 +503,6 @@ impl FastFieldOptions {
     }
 }
 
-const MISSING_NORMALIZER_ERROR: &str =
-    "fast field options must set a `normalizer`, unless `codec` is `plain`";
-
 fn is_dictionary_codec(codec: &StrColumnCodec) -> bool {
     *codec == StrColumnCodec::Dictionary
 }
@@ -525,31 +521,26 @@ enum FastFieldOptionsForSerialization {
     },
 }
 
-impl TryFrom<FastFieldOptionsForSerialization> for FastFieldOptions {
-    type Error = String;
-
-    fn try_from(fast_field_options: FastFieldOptionsForSerialization) -> Result<Self, String> {
+impl From<FastFieldOptionsForSerialization> for FastFieldOptions {
+    fn from(fast_field_options: FastFieldOptionsForSerialization) -> Self {
         let (normalizer_opt, codec) = match fast_field_options {
             FastFieldOptionsForSerialization::IsEnabled(true) => {
-                return Ok(FastFieldOptions::default_enabled());
+                return FastFieldOptions::default_enabled();
             }
             FastFieldOptionsForSerialization::IsEnabled(false) => {
-                return Ok(FastFieldOptions::Disabled);
+                return FastFieldOptions::Disabled;
             }
             FastFieldOptionsForSerialization::EnabledWithOptions { normalizer, codec } => {
                 (normalizer, codec)
             }
         };
-        match (codec, normalizer_opt) {
-            (StrColumnCodec::Plain, normalizer_opt) => {
-                Ok(FastFieldOptions::EnabledWithPlainCodec {
-                    normalizer: normalizer_opt.unwrap_or(QuickwitTextNormalizer::Verbatim),
-                })
-            }
-            (StrColumnCodec::Dictionary, Some(normalizer)) => {
-                Ok(FastFieldOptions::EnabledWithNormalizer { normalizer })
-            }
-            (StrColumnCodec::Dictionary, None) => Err(MISSING_NORMALIZER_ERROR.to_string()),
+        match codec {
+            StrColumnCodec::Dictionary => FastFieldOptions::EnabledWithNormalizer {
+                normalizer: normalizer_opt.unwrap_or(QuickwitTextNormalizer::Raw),
+            },
+            StrColumnCodec::Plain => FastFieldOptions::EnabledWithPlainCodec {
+                normalizer: normalizer_opt.unwrap_or(QuickwitTextNormalizer::Verbatim),
+            },
         }
     }
 }
@@ -1872,14 +1863,16 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_text_fast_field_dictionary_codec_requires_normalizer() {
-        for fast in [json!({}), json!({"codec": "dictionary"})] {
-            let error = parse_text_fast_field_options(fast.clone()).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("must set a `normalizer`, unless `codec` is `plain`"),
-                "{fast}: {error}"
+    fn test_parse_text_fast_field_dictionary_codec_default_normalizer() {
+        // Without normalizer, the dictionary codec defaults to `raw`, like `fast: true`.
+        for fast in [json!(true), json!({}), json!({"codec": "dictionary"})] {
+            let entry = parse_text_fast_field_options(fast.clone()).unwrap();
+            assert_eq!(
+                text_options(&entry).fast,
+                FastFieldOptions::EnabledWithNormalizer {
+                    normalizer: QuickwitTextNormalizer::Raw
+                },
+                "{fast}"
             );
         }
     }

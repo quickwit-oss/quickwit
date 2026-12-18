@@ -141,7 +141,7 @@ fast:
 
 | Codec        | Description   |
 | ------------ | ------------- |
-| `dictionary` | Default. Stores a sorted dictionary of the values, and the term id of each value. Requires a `normalizer`. |
+| `dictionary` | Default. Stores a sorted dictionary of the values, and the term id of each value. The `normalizer` defaults to `raw`. |
 | `plain`      | Stores compressed blocks of values, without dictionary nor term ids. Better suited to long, high cardinality values, such as log messages. The `normalizer` defaults to `verbatim`: values are stored as is, whatever their length. A plain fast field cannot be used directly in aggregations or to sort, but calculated fields can read it. Not supported for JSON fields. |
 
 Example of a text field using the plain codec:
