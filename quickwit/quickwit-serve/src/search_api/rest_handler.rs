@@ -154,7 +154,14 @@ pub struct SearchRequestQueryString {
     /// Query text. The query language is that of tantivy.
     pub query: String,
     #[param(value_type = Object)]
-    #[schema(value_type = Object)]
+    #[schema(
+        value_type = Object,
+        example = json!({
+            "resolution": {
+                "terms": { "field": "ResolutionWidth" }
+            }
+        })
+    )]
     /// The aggregation JSON string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggs: Option<JsonValue>,
