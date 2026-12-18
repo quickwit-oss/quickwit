@@ -111,7 +111,6 @@ http-body-util = "0.1"
 http-serde = "2.1"
 humantime = "2.4"
 hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
-hyper-rustls = "0.27"
 hyper-util = { version = "0.1", default-features = false, features = [
   "client-legacy",
   "server-auto",
@@ -198,7 +197,6 @@ rdkafka = { version = "0.40", default-features = false, features = [
   "zstd",
 ] }
 regex = "1.13"
-regex-automata = "0.4"
 regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
@@ -290,10 +288,8 @@ tracing-subscriber = { version = "0.3", features = [
   "time",
 ] }
 ttl_cache = "0.5"
-typetag = "0.2"
 ulid = "3.0"
 ureq = "3"
-username = "0.2"
 # We cannot upgrade to utoipa 5.0+ due to significant breaking changes:
 # 1. The `OpenApi` struct structure changed (fields are private), breaking our manual merging logic in openapi.rs
 # in `quickwit-serve`. This code is fundamentally incompatible with version 5.x.
@@ -328,7 +324,6 @@ aws-smithy-types = { version = "1.9", features = [
   "byte-stream-poll-next",
   "http-body-1-x",
 ] }
-aws-types = "1.7"
 
 azure_core = { version = "1", default-features = false, features = [
   "hmac_rust",
@@ -353,7 +348,6 @@ quickwit-aws = { path = "quickwit-aws" }
 quickwit-cli = { path = "quickwit-cli" }
 quickwit-cluster = { path = "quickwit-cluster" }
 quickwit-codegen = { path = "quickwit-codegen" }
-quickwit-codegen-example = { path = "quickwit-codegen/example" }
 quickwit-common = { path = "quickwit-common" }
 quickwit-compaction = { path = "quickwit-compaction" }
 quickwit-config = { path = "quickwit-config" }
@@ -364,7 +358,6 @@ quickwit-doc-mapper = { path = "quickwit-doc-mapper" }
 quickwit-index-management = { path = "quickwit-index-management" }
 quickwit-indexing = { path = "quickwit-indexing" }
 quickwit-ingest = { path = "quickwit-ingest" }
-quickwit-integration-tests = { path = "quickwit-integration-tests" }
 quickwit-jaeger = { path = "quickwit-jaeger" }
 quickwit-janitor = { path = "quickwit-janitor" }
 quickwit-lambda-client = { path = "quickwit-lambda-client" }
@@ -372,7 +365,6 @@ quickwit-lambda-server = { path = "quickwit-lambda-server" }
 quickwit-macros = { path = "quickwit-macros" }
 quickwit-metastore = { path = "quickwit-metastore" }
 quickwit-metrics = { path = "quickwit-metrics" }
-quickwit-metrics-inventory = { path = "quickwit-metrics-inventory" }
 quickwit-opentelemetry = { path = "quickwit-opentelemetry" }
 quickwit-proto = { path = "quickwit-proto" }
 quickwit-query = { path = "quickwit-query" }
@@ -395,10 +387,6 @@ tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "ce201d5ed09
 # Must stay on the same rev as `tantivy`.
 tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "ce201d5ed094d9fc220d872f3ee48f28a77839e3" }
 tantivy-fst = "0.5"
-
-# This is actually not used directly the goal is to fix the version
-# used by reqwest.
-encoding_rs = "=0.8.35"
 
 [patch.crates-io]
 sasl2-sys = { git = "https://github.com/quickwit-oss/rust-sasl/", rev = "085a4c7" }
