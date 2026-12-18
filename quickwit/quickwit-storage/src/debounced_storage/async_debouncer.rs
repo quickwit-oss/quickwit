@@ -61,7 +61,7 @@ impl<K: Hash + Eq, V> Drop for RemoveOnDrop<K, V> {
 ///
 /// Since most Futures return an Result<V, Error>, this also encompasses the error.
 #[derive(Clone)]
-pub(super) struct AsyncDebouncer<K = DebouncerKey, V: Clone = StorageResult<OwnedBytes>> {
+pub struct AsyncDebouncer<K = DebouncerKey, V: Clone = StorageResult<OwnedBytes>> {
     inner: Arc<AsyncDebouncerInner<K, V>>,
 }
 
@@ -135,7 +135,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
     /// Holding the shard lock across both the lookup and the insert is deliberate: it makes the
     /// lookup-then-insert atomic, so two concurrent callers for the same key cannot both build
     /// and race to insert. The lock is always released before the future is awaited.
-    pub(super) fn get_or_create<T, F>(
+    pub fn get_or_create<T, F>(
         &self,
         key: K,
         build_a_future_fast: T,
