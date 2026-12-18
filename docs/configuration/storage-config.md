@@ -158,6 +158,22 @@ storage:
     access_key: your-azure-access-key
 ```
 
+#### Sovereign clouds
+
+Set `endpoint_suffix` as shown below, or set `endpoint` to the account's full Blob Storage URL.
+Quickwit requests the `https://storage.azure.com/.default` scope in public Azure, Azure US
+Government, and Azure China.
+
+For workload identity or a service principal with a client secret, set `AZURE_AUTHORITY_HOST`
+in the Quickwit process environment to the matching Microsoft Entra authority host.
+
+| Cloud | `AZURE_AUTHORITY_HOST` |
+| --- | --- |
+| Azure US Government | `https://login.microsoftonline.us/` |
+| Azure China | `https://login.chinacloudapi.cn/` |
+
+Managed identity uses the token endpoint provided by the Azure hosting environment.
+
 Example for Azure US Government:
 
 ```yaml
