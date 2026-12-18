@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -27,7 +28,7 @@ use quickwit_common::new_coolid;
 use quickwit_common::uri::Uri;
 use quickwit_proto::types::{AvailabilityZone, NodeId};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::{GrpcConfig, HealthConfig, MAX_GOSSIP_PROTOCOL_VERSION, RestConfig};
 use crate::config_value::ConfigValue;
@@ -64,12 +65,15 @@ fn default_extra_cluster_ids() -> ConfigValue<List, QW_EXTRA_CLUSTER_IDS> {
 }
 
 fn default_node_id() -> ConfigValue<String, QW_NODE_ID> {
+    // The node config is loaded more than once per process, so the fallback must be stable.
+    static FALLBACK_NODE_ID: OnceLock<String> = OnceLock::new();
+
     let node_id = match get_short_hostname() {
         Ok(short_hostname) => short_hostname,
         Err(error) => {
-            let node_id = new_coolid("node");
-            warn!(error=?error, "failed to determine hostname or hostname was invalid, falling back to random node ID `{}`", node_id);
-            node_id
+            let node_id = FALLBACK_NODE_ID.get_or_init(|| new_coolid("node"));
+            error!(%error, "failed to resolve a valid hostname: using random node ID `{node_id}`");
+            node_id.clone()
         }
     };
     ConfigValue::with_default(node_id)

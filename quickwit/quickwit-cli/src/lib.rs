@@ -35,6 +35,7 @@ use quickwit_proto::metastore::{IndexMetadataRequest, MetastoreService, Metastor
 use quickwit_rest_client::models::Timeout;
 use quickwit_rest_client::rest_client::{DEFAULT_BASE_URL, QuickwitClient, QuickwitClientBuilder};
 use quickwit_storage::{StorageResolver, load_file};
+use quickwit_telemetry_exporters::NodeResourceAttributes;
 use reqwest::Url;
 use tabled::settings::object::Rows;
 use tabled::settings::panel::Header;
@@ -43,6 +44,7 @@ use tabled::{Table, Tabled};
 use tracing::info;
 
 use crate::checklist::run_checklist;
+use crate::cli::CliCommand;
 
 pub mod checklist;
 pub mod cli;
@@ -249,6 +251,41 @@ async fn load_node_config(
     Ok(config)
 }
 
+/// Loads the node config before telemetry is initialized to attach the node identity to the
+/// telemetry resource. Returns `None` on failure: the command loads the config again afterwards
+/// and reports errors then.
+///
+/// Only local files are read, bypassing the storage layer, because metric handles created before
+/// the metrics recorder is installed would not be recorded.
+pub async fn load_node_resource_attributes(command: &CliCommand) -> Option<NodeResourceAttributes> {
+    let CliCommand::Run(run_command) = command else {
+        return None;
+    };
+    let config_uri = &run_command.config_uri;
+
+    if !config_uri.protocol().is_file() {
+        return None;
+    }
+    let config_filepath = config_uri.filepath()?;
+    let config_content = tokio::fs::read(config_filepath).await.ok()?;
+    let config_format = ConfigFormat::sniff_from_uri(config_uri).ok()?;
+    let node_config = NodeConfig::load_with_enabled_services(
+        config_format,
+        config_content.as_slice(),
+        run_command.services.as_ref(),
+    )
+    .await
+    .ok()?;
+    let node_resource_attributes = NodeResourceAttributes {
+        cluster_id: node_config.cluster_id,
+        node_id: node_config.node_id.to_string(),
+        availability_zone: node_config
+            .availability_zone
+            .map(|availability_zone| availability_zone.to_string()),
+    };
+    Some(node_resource_attributes)
+}
+
 fn get_resolvers(
     storage_configs: &StorageConfigs,
     metastore_configs: &MetastoreConfigs,
@@ -428,6 +465,7 @@ mod tests {
 
     use super::*;
     use crate::parse_duration_or_none;
+    use crate::service::RunCliCommand;
 
     #[test]
     fn test_parse_duration_or_none() -> anyhow::Result<()> {
@@ -450,5 +488,58 @@ mod tests {
         let metastore_configs = MetastoreConfigs::default();
         let (_storage_resolver, _metastore_resolver) =
             get_resolvers(&storage_configs, &metastore_configs);
+    }
+
+    #[tokio::test]
+    async fn test_load_node_resource_attributes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("quickwit.yaml");
+        let config_yaml = format!(
+            r#"
+            version: 0.8
+            cluster_id: my-cluster
+            node_id: my-node
+            availability_zone: us-east-1a
+            data_dir: {}
+            "#,
+            temp_dir.path().display()
+        );
+        std::fs::write(&config_path, config_yaml).unwrap();
+        let config_uri = Uri::from_str(config_path.to_str().unwrap()).unwrap();
+        let run_command = CliCommand::Run(RunCliCommand {
+            config_uri,
+            services: None,
+        });
+        let node_resource_attributes = load_node_resource_attributes(&run_command)
+            .await
+            .expect("node identity should load");
+        assert_eq!(
+            node_resource_attributes,
+            NodeResourceAttributes {
+                cluster_id: "my-cluster".to_string(),
+                node_id: "my-node".to_string(),
+                availability_zone: Some("us-east-1a".to_string()),
+            }
+        );
+
+        let missing_config_command = CliCommand::Run(RunCliCommand {
+            config_uri: Uri::from_str("file:///does/not/exist.yaml").unwrap(),
+            services: None,
+        });
+        assert!(
+            load_node_resource_attributes(&missing_config_command)
+                .await
+                .is_none()
+        );
+
+        let remote_config_command = CliCommand::Run(RunCliCommand {
+            config_uri: Uri::from_str("s3://bucket/quickwit.yaml").unwrap(),
+            services: None,
+        });
+        assert!(
+            load_node_resource_attributes(&remote_config_command)
+                .await
+                .is_none()
+        );
     }
 }
