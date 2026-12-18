@@ -196,7 +196,7 @@ mod tests {
     use std::sync::Arc;
 
     use base64::Engine;
-    use opendal::HttpTransporter;
+    use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
     use opendal_http_transport_reqwest::ReqwestTransport;
     use quickwit_common::uri::Uri;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivateSec1KeyDer};
@@ -204,7 +204,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
-    use super::{OpendalStorage, parse_google_uri};
+    use super::{GCS_SCOPE, OpendalStorage, ServiceAccountTokenExchanger, parse_google_uri};
     use crate::Storage;
 
     // Test-only CA and server certificate for 127.0.0.1/localhost, valid from
@@ -292,6 +292,80 @@ mod tests {
         assert_eq!(bytes.as_slice(), b"ok");
         server_task.await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_gcs_storage_exchanges_service_account_key_for_token() -> anyhow::Result<()> {
+        // Generated with `openssl genpkey -algorithm RSA -outform DER | openssl base64`.
+        let private_key_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\n",
+            include_str!("../../tests/test_data/gcs-service-account-key.der.b64")
+        );
+        let credential_json = serde_json::json!({
+            "type": "service_account",
+            "client_email": "quickwit-test@quickwit-test.iam.gserviceaccount.com",
+            "private_key": private_key_pem,
+        });
+        let credential_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(credential_file.path(), credential_json.to_string())?;
+
+        let cfg = opendal::services::Gcs::default()
+            .bucket("quickwit-test-bucket")
+            .disable_config_load()
+            .disable_vm_metadata()
+            .credential_provider(ServiceAccountTokenExchanger::new(
+                Some(credential_file.path().display().to_string()),
+                GCS_SCOPE.to_string(),
+            ));
+        let storage = OpendalStorage::new_google_cloud_storage_with_http_transport_for_test(
+            Uri::for_test("gs://quickwit-test-bucket"),
+            cfg,
+            HttpTransporter::new(FakeGoogleTransport),
+        )?;
+
+        let bytes = storage.get_slice(Path::new("hello.txt"), 0..2).await?;
+        assert_eq!(bytes.as_slice(), b"ok");
+        Ok(())
+    }
+
+    /// Serves Google's OAuth token endpoint and GCS reads without network access.
+    struct FakeGoogleTransport;
+
+    impl HttpTransport for FakeGoogleTransport {
+        async fn fetch(
+            &self,
+            request: http::Request<Buffer>,
+        ) -> opendal::Result<http::Response<HttpBody>> {
+            let response_builder = http::Response::builder();
+            let response = match request.uri().host() {
+                Some("oauth2.googleapis.com") => response_builder.status(200).body(
+                    r#"{"access_token":"test-access-token","expires_in":3600,"token_type":"Bearer"}"#,
+                ),
+                Some("storage.googleapis.com") => {
+                    let authorization = request
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|header_value| header_value.to_str().ok());
+                    assert_eq!(authorization, Some("Bearer test-access-token"));
+                    response_builder
+                        .status(206)
+                        .header(http::header::CONTENT_RANGE, "bytes 0-1/2")
+                        .body("ok")
+                }
+                host => panic!("request host should be Google's, got {host:?}"),
+            }
+            .expect("response should build");
+            let (mut parts, body) = response.into_parts();
+            parts
+                .headers
+                .insert(http::header::CONTENT_LENGTH, body.len().into());
+            let body_size = body.len() as u64;
+            let body_stream = futures::stream::iter([Ok(Buffer::from(body.as_bytes().to_vec()))]);
+            Ok(http::Response::from_parts(
+                parts,
+                HttpBody::new(body_stream, Some(body_size)),
+            ))
+        }
     }
 
     async fn start_local_https_gcs_server() -> anyhow::Result<LocalHttpsGcsServer> {

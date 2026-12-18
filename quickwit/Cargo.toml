@@ -340,6 +340,7 @@ opendal = { version = "0.60", default-features = false, features = [
   "layers-retry",
   "layers-concurrent-limit",
   "layers-timeout",
+  "reqsign-rustcrypto",
 ] }
 reqsign-core = { version = "4.0", default-features = false }
 reqsign-google = { version = "4.0", default-features = false }
