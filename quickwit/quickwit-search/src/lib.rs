@@ -445,6 +445,8 @@ pub(crate) fn min_opt(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 pub(crate) fn add_leaf_stats(acc: &mut LeafResourceStats, other: &LeafResourceStats) {
     acc.partial_result_cache_num_splits += other.partial_result_cache_num_splits;
     acc.partial_result_cache_num_docs += other.partial_result_cache_num_docs;
+    acc.predicate_cache_num_hits += other.predicate_cache_num_hits;
+    acc.predicate_cache_num_misses += other.predicate_cache_num_misses;
     acc.lambda_num_splits += other.lambda_num_splits;
     acc.lambda_num_docs += other.lambda_num_docs;
     acc.lambda_success_num_splits += other.lambda_success_num_splits;
@@ -619,6 +621,8 @@ mod stats_merge_tests {
             min_wait_for_cpu_pool_microsecs: Some(2_000),
             wall_time_microsecs: 100_000_000,
             search_pool_cpu_threads: 8,
+            predicate_cache_num_hits: 1,
+            predicate_cache_num_misses: 2,
         };
         let other = LeafResourceStats {
             partial_result_cache_num_splits: 2,
@@ -636,6 +640,8 @@ mod stats_merge_tests {
             min_wait_for_cpu_pool_microsecs: Some(1_000),
             wall_time_microsecs: 200_000_000,
             search_pool_cpu_threads: 16,
+            predicate_cache_num_hits: 3,
+            predicate_cache_num_misses: 4,
         };
 
         add_leaf_stats(&mut acc, &other);
@@ -654,6 +660,8 @@ mod stats_merge_tests {
         // `wall_time_microsecs` is summed post-refactor, not maxed.
         assert_eq!(acc.wall_time_microsecs, 300_000_000);
         assert_eq!(acc.search_pool_cpu_threads, 24);
+        assert_eq!(acc.predicate_cache_num_hits, 4);
+        assert_eq!(acc.predicate_cache_num_misses, 6);
 
         // `min_wait_for_*_microsecs` is MIN, not sum — the exception to the
         // extensive-sum rule.
