@@ -735,14 +735,29 @@ impl S3CompatibleObjectStorage {
         path: &Path,
         range_opt: Option<Range<usize>>,
     ) -> StorageResult<Bytes> {
-        let get_object_output = aws_retry(&self.retry_params, || {
-            self.get_object(path, range_opt.clone())
+        aws_retry(&self.retry_params, || async {
+            let get_object_output =
+                self.get_object(path, range_opt.clone())
+                    .await
+                    .map_err(|sdk_error| {
+                        if sdk_error.is_retryable() {
+                            Retry::Transient(StorageError::from(sdk_error))
+                        } else {
+                            Retry::Permanent(StorageError::from(sdk_error))
+                        }
+                    })?;
+            // only record ranged get request as being in flight
+            let _in_flight_guards = range_opt
+                .as_ref()
+                .map(|range| object_storage_get_slice_in_flight_guards(range.len()));
+            // Body errors are transport-level failures, they are always transient.
+            // TODO: we could recover the bytes we got and query for a shorter range
+            download_all(get_object_output.body)
+                .await
+                .map_err(Retry::Transient)
         })
-        .await?;
-        // only record ranged get request as being in flight
-        let _in_flight_guards =
-            range_opt.map(|range| object_storage_get_slice_in_flight_guards(range.len()));
-        download_all(get_object_output.body).await
+        .await
+        .map_err(Retry::into_inner)
     }
 
     /// Bulk delete implementation based on the DeleteObject API:
