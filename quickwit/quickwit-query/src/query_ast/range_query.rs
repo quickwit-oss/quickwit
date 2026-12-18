@@ -24,7 +24,7 @@ use super::QueryAst;
 use super::tantivy_query_ast::TantivyBoolQuery;
 use crate::json_literal::InterpretUserInput;
 use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, TantivyQueryAst};
-use crate::{InvalidQuery, JsonLiteral};
+use crate::{DEFAULT_REMOVE_TOKEN_LENGTH, InvalidQuery, JsonLiteral};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RangeQuery {
@@ -91,17 +91,46 @@ fn query_from_fast_val_range<T: FastValue>(
     )
 }
 
-fn get_normalized_text(normalizer: &mut Option<TextAnalyzer>, text: &str) -> String {
-    if let Some(normalizer) = normalizer {
-        let mut token_stream = normalizer.token_stream(text);
-        let mut tokens = Vec::new();
-        token_stream.process(&mut |token| {
-            tokens.push(token.text.clone());
-        });
-        tokens[0].to_string()
-    } else {
-        text.to_string()
-    }
+/// Normalizes a string range bound with the fast field normalizer, if any.
+///
+/// Fast field normalizers emit a single token, except for texts that are
+/// `DEFAULT_REMOVE_TOKEN_LENGTH` bytes or longer: their `RemoveLongFilter` drops those. Such a
+/// bound cannot be normalized, so the query is rejected.
+fn get_normalized_text(
+    normalizer: &mut Option<TextAnalyzer>,
+    text: &str,
+    field_name: &str,
+) -> Result<String, InvalidQuery> {
+    let Some(normalizer) = normalizer else {
+        return Ok(text.to_string());
+    };
+    let mut token_stream = normalizer.token_stream(text);
+    let mut tokens = Vec::new();
+    token_stream.process(&mut |token| {
+        tokens.push(token.text.clone());
+    });
+    tokens.into_iter().next().ok_or_else(|| {
+        InvalidQuery::Other(anyhow::anyhow!(
+            "range query bound on field `{field_name}` could not be normalized: string bounds on \
+             fast fields must be shorter than {DEFAULT_REMOVE_TOKEN_LENGTH} bytes"
+        ))
+    })
+}
+
+fn normalize_bound(
+    normalizer: &mut Option<TextAnalyzer>,
+    bound: Bound<&str>,
+    field_name: &str,
+) -> Result<Bound<String>, InvalidQuery> {
+    Ok(match bound {
+        Bound::Included(text) => {
+            Bound::Included(get_normalized_text(normalizer, text, field_name)?)
+        }
+        Bound::Excluded(text) => {
+            Bound::Excluded(get_normalized_text(normalizer, text, field_name)?)
+        }
+        Bound::Unbounded => Bound::Unbounded,
+    })
 }
 
 impl BuildTantivyAst for RangeQuery {
@@ -132,14 +161,12 @@ impl BuildTantivyAst for RangeQuery {
 
                 let (lower_bound, upper_bound) =
                     convert_bounds(&self.lower_bound, &self.upper_bound, field_entry.name())?;
+                let lower_bound = normalize_bound(&mut normalizer, lower_bound, &self.field)?;
+                let upper_bound = normalize_bound(&mut normalizer, upper_bound, &self.field)?;
 
                 FastFieldRangeQuery::new(
-                    lower_bound.map(|text| {
-                        Term::from_field_text(field, &get_normalized_text(&mut normalizer, text))
-                    }),
-                    upper_bound.map(|text| {
-                        Term::from_field_text(field, &get_normalized_text(&mut normalizer, text))
-                    }),
+                    lower_bound.map(|text| Term::from_field_text(field, &text)),
+                    upper_bound.map(|text| Term::from_field_text(field, &text)),
                 )
                 .into()
             }
@@ -236,16 +263,16 @@ impl BuildTantivyAst for RangeQuery {
 
                 let bounds_range_str: Option<(Bound<&str>, Bound<&str>)> =
                     convert_bound(&self.lower_bound).zip(convert_bound(&self.upper_bound));
-                if let Some(range) = bounds_range_str {
+                if let Some((lower_bound, upper_bound)) = bounds_range_str {
+                    let lower_bound = normalize_bound(&mut normalizer, lower_bound, &self.field)?;
+                    let upper_bound = normalize_bound(&mut normalizer, upper_bound, &self.field)?;
                     let str_query = FastFieldRangeQuery::new(
-                        range.0.map(|val| {
-                            let val = get_normalized_text(&mut normalizer, val);
+                        lower_bound.map(|val| {
                             let mut term = empty_term.clone();
                             term.append_type_and_str(&val);
                             term
                         }),
-                        range.1.map(|val| {
-                            let val = get_normalized_text(&mut normalizer, val);
+                        upper_bound.map(|val| {
                             let mut term = empty_term.clone();
                             term.append_type_and_str(&val);
                             term
@@ -287,11 +314,11 @@ impl BuildTantivyAst for RangeQuery {
 mod tests {
     use std::ops::Bound;
 
-    use tantivy::schema::{DateOptions, DateTimePrecision, FAST, STORED, Schema, TEXT};
+    use tantivy::schema::{DateOptions, DateTimePrecision, FAST, STORED, STRING, Schema, TEXT};
 
     use super::RangeQuery;
-    use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext};
-    use crate::{InvalidQuery, JsonLiteral, MatchAllOrNone};
+    use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, TantivyQueryAst};
+    use crate::{DEFAULT_REMOVE_TOKEN_LENGTH, InvalidQuery, JsonLiteral, MatchAllOrNone};
 
     fn make_schema(dynamic_mode: bool) -> Schema {
         let mut schema_builder = Schema::builder();
@@ -468,5 +495,77 @@ mod tests {
             .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
             .unwrap_err();
         assert!(matches!(err, InvalidQuery::SchemaError { .. }));
+    }
+
+    fn build_str_range_query(
+        schema: &Schema,
+        field: &str,
+        lower_bound: Bound<String>,
+        upper_bound: Bound<String>,
+    ) -> Result<TantivyQueryAst, InvalidQuery> {
+        let range_query = RangeQuery {
+            field: field.to_string(),
+            lower_bound: lower_bound.map(JsonLiteral::String),
+            upper_bound: upper_bound.map(JsonLiteral::String),
+        };
+        range_query.build_tantivy_ast_call(&BuildTantivyAstContext::for_test(schema))
+    }
+
+    #[test]
+    fn test_range_query_fast_str_field_bound_too_long() {
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field("raw_field", STRING.set_fast("raw"));
+        schema_builder.add_text_field("lowercase_field", STRING.set_fast("lowercase"));
+        let schema = schema_builder.build();
+
+        // The fast field normalizers drop tokens of `DEFAULT_REMOVE_TOKEN_LENGTH` bytes or more.
+        let longest_valid_bound = "A".repeat(DEFAULT_REMOVE_TOKEN_LENGTH - 1);
+        let too_long_bound = "A".repeat(DEFAULT_REMOVE_TOKEN_LENGTH);
+
+        let tantivy_ast = build_str_range_query(
+            &schema,
+            "lowercase_field",
+            Bound::Included(longest_valid_bound.clone()),
+            Bound::Unbounded,
+        )
+        .unwrap();
+        let leaf_str = format!("{:?}", tantivy_ast.as_leaf().unwrap());
+        assert!(leaf_str.contains(&longest_valid_bound.to_lowercase()));
+
+        for field in ["raw_field", "lowercase_field"] {
+            let err = build_str_range_query(
+                &schema,
+                field,
+                Bound::Included(too_long_bound.clone()),
+                Bound::Unbounded,
+            )
+            .unwrap_err();
+            assert!(matches!(err, InvalidQuery::Other(_)), "{err:?}");
+            let err = build_str_range_query(
+                &schema,
+                field,
+                Bound::Unbounded,
+                Bound::Excluded(too_long_bound.clone()),
+            )
+            .unwrap_err();
+            assert!(matches!(err, InvalidQuery::Other(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn test_range_query_fast_json_field_bound_too_long() {
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_json_field("json_field", STRING.set_fast("raw"));
+        let schema = schema_builder.build();
+        let too_long_bound = "a".repeat(300);
+
+        let err = build_str_range_query(
+            &schema,
+            "json_field.hello",
+            Bound::Included("a".to_string()),
+            Bound::Included(too_long_bound),
+        )
+        .unwrap_err();
+        assert!(matches!(err, InvalidQuery::Other(_)), "{err:?}");
     }
 }
