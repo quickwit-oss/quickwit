@@ -679,10 +679,7 @@ impl HealthConfigBuilder {
 }
 
 #[cfg(any(test, feature = "testsuite"))]
-pub fn node_config_for_tests_from_ports(
-    rest_listen_port: u16,
-    grpc_listen_port: u16,
-) -> NodeConfig {
+pub fn node_config_for_test_from_ports(rest_listen_port: u16, grpc_listen_port: u16) -> NodeConfig {
     let node_id = NodeId::from_str(&default_node_id().unwrap());
     let enabled_services = QuickwitService::default_services();
     let availability_zone = Some(AvailabilityZone::from("az-1"));

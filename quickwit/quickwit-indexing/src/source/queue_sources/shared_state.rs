@@ -213,7 +213,7 @@ pub async fn checkpoint_messages(
 }
 
 #[cfg(test)]
-pub mod shared_state_for_tests {
+pub mod shared_state_for_test {
     use std::sync::{Arc, Mutex};
 
     use itertools::Itertools;
@@ -365,7 +365,7 @@ mod tests {
     use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_common::uri::Uri;
     use quickwit_proto::types::IndexUid;
-    use shared_state_for_tests::mock_metastore;
+    use shared_state_for_test::mock_metastore;
 
     use super::*;
     use crate::source::queue_sources::message::{MessageMetadata, PreProcessedPayload};

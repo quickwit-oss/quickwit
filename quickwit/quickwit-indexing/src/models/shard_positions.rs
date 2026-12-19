@@ -343,7 +343,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shard_positions_from_cluster() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
 
         let transport = ChitchatTransport::default();
 
@@ -485,7 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shard_positions_local_updates_publish_to_cluster() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let transport = ChitchatTransport::default();
 

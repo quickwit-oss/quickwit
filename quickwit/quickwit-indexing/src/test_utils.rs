@@ -303,7 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_test_sandbox() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let doc_mapping_yaml = r#"
             field_mappings:
               - name: title

@@ -760,7 +760,7 @@ mod tests {
         delete_query: &str,
         result_docs: Vec<JsonValue>,
     ) -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let doc_mapping_yaml = r#"
             field_mappings:
               - name: body

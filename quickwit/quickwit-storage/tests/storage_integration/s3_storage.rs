@@ -23,7 +23,7 @@ pub mod s3_storage_test_suite {
     use std::sync::LazyLock;
 
     use anyhow::Context;
-    use quickwit_common::setup_logging_for_tests;
+    use quickwit_common::setup_logging_for_test;
     use quickwit_common::uri::Uri;
     use quickwit_config::S3StorageConfig;
     use quickwit_storage::{MultiPartPolicy, S3CompatibleObjectStorage};
@@ -47,7 +47,7 @@ pub mod s3_storage_test_suite {
     }
 
     async fn run_s3_storage_test_suite(s3_storage_config: S3StorageConfig, bucket_uri: &str) {
-        setup_logging_for_tests();
+        setup_logging_for_test();
 
         let storage_uri = Uri::from_str(bucket_uri).unwrap();
         let mut object_storage =

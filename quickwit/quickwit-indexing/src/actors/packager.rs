@@ -566,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_packager_simple() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let (mailbox, inbox) = universe.create_test_mailbox();
         let indexed_split = make_indexed_split_for_test(&[

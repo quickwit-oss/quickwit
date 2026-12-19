@@ -87,7 +87,7 @@ fn test_cmd_help() {
 
 #[tokio::test]
 async fn test_cmd_create() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-create-cmd");
     let test_env = create_test_env(index_id, TestStorageType::LocalFileSystem)
         .await
@@ -105,7 +105,7 @@ async fn test_cmd_create() {
 
 #[tokio::test]
 async fn test_cmd_create_no_index_uri() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-create-cmd-no-index-uri");
     let test_env = create_test_env(index_id, TestStorageType::LocalFileSystem)
         .await
@@ -191,7 +191,7 @@ async fn test_cmd_ingest_on_non_existing_index() {
 
 #[tokio::test]
 async fn test_ingest_docs_cli_keep_cache() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-index-keep-cache");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -217,7 +217,7 @@ async fn test_ingest_docs_cli_keep_cache() {
 
 #[tokio::test]
 async fn test_ingest_docs_cli() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-index-simple");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -282,7 +282,7 @@ async fn test_ingest_docs_cli() {
 
 #[tokio::test]
 async fn test_reingest_same_file_cli() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-index-simple");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -367,7 +367,7 @@ fn assert_flexible_json_eq(value_json: &serde_json::Value, expected_json: &serde
 
 #[tokio::test]
 async fn test_cmd_search_aggregation() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-search-cmd");
     let test_env = create_test_env(index_id, TestStorageType::LocalFileSystem)
         .await
@@ -465,7 +465,7 @@ async fn test_cmd_search_aggregation() {
 
 #[tokio::test]
 async fn test_cmd_search_with_snippets() -> Result<()> {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-search-cmd");
     let test_env = create_test_env(index_id, TestStorageType::LocalFileSystem)
         .await
@@ -504,7 +504,7 @@ async fn test_cmd_search_with_snippets() -> Result<()> {
 
 #[tokio::test]
 async fn test_search_index_cli() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-search-cmd");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -551,7 +551,7 @@ async fn test_search_index_cli() {
 
 #[tokio::test]
 async fn test_cmd_update_index() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-update-cmd");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -595,7 +595,7 @@ async fn test_cmd_update_index() {
 
 #[tokio::test]
 async fn test_delete_index_cli_dry_run() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-delete-cmd--dry-run");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -680,7 +680,7 @@ async fn test_delete_index_cli() {
 
 #[tokio::test]
 async fn test_garbage_collect_cli_no_grace() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-gc-cmd--no-grace-period");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -931,7 +931,7 @@ async fn test_garbage_collect_index_cli() {
 /// testing the api via cli commands
 #[tokio::test]
 async fn test_all_local_index() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-all");
     let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
         .await
@@ -981,7 +981,7 @@ async fn test_all_local_index() {
 #[tokio::test]
 #[cfg_attr(not(feature = "ci-test"), ignore)]
 async fn test_all_with_s3_localstack_cli() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = append_random_suffix("test-all--cli-s3-localstack");
     let test_env = create_test_env(index_id.clone(), TestStorageType::S3)
         .await

@@ -628,7 +628,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_uploader_with_sequencer() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
 
         let node_id = NodeId::from_str("test-node");
         let index_uid = IndexUid::new_with_random_ulid("test-index");
@@ -1071,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_uploader_notifies_event_broker() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         const SPLIT_ULID_STR: &str = "01HAV29D4XY3D462FS3D8K5Q2H";
         let event_broker = EventBroker::default();
         let (report_splits_tx, report_splits_rx) = flume::unbounded();

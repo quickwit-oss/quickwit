@@ -28,7 +28,7 @@ use crate::test_utils::ClusterSandboxBuilder;
 #[tokio::test]
 async fn test_update_doc_mapping_restart_indexing_pipeline() {
     let index_id = "update-restart-ingest";
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([
             QuickwitService::Searcher,
