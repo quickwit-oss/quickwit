@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -190,6 +190,10 @@ impl std::fmt::Debug for CacheEntry {
 }
 
 impl CacheEntry {
+    pub fn has_hits(&self) -> bool {
+        !self.hits.is_empty()
+    }
+
     fn for_segment(&self, segment_id: SegmentId) -> Option<HitSet> {
         if segment_id == self.segment_id {
             Some(self.hits.clone())
@@ -204,6 +208,7 @@ pub struct CacheFiller {
     cache: Arc<dyn PredicateCache>,
     split_id: String,
     query: String,
+    local_hits: Arc<Mutex<HashMap<SegmentId, HitSet>>>,
 }
 
 impl std::fmt::Debug for CacheFiller {
@@ -215,7 +220,24 @@ impl std::fmt::Debug for CacheFiller {
 }
 
 impl CacheFiller {
+    fn new(cache: Arc<dyn PredicateCache>, split_id: String, query: String) -> Self {
+        Self {
+            cache,
+            split_id,
+            query,
+            local_hits: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn get_local(&self, segment_id: SegmentId) -> Option<HitSet> {
+        self.local_hits.lock().unwrap().get(&segment_id).cloned()
+    }
+
     fn fill_segment(&self, segment_id: SegmentId, value: HitSet, cpu_time: Duration) {
+        self.local_hits
+            .lock()
+            .unwrap()
+            .insert(segment_id, value.clone());
         self.cache.put(
             self.split_id.clone(),
             self.query.clone(),
@@ -275,6 +297,11 @@ pub struct CacheFillerWeight {
 
 impl Weight for CacheFillerWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let segment_id = reader.segment_id();
+        if let Some(mut hit_set) = self.cache_filler.get_local(segment_id) {
+            hit_set.boost = boost;
+            return Ok(Box::new(hit_set));
+        }
         // Nested cache fills are intentionally included in this predicate's CPU time.
         let start = ThreadTime::now();
         let mut hit_set_builder = HitSetBuilder::new();
@@ -288,7 +315,7 @@ impl Weight for CacheFillerWeight {
         // Preserve a positive cost even below the timer's resolution.
         let cpu_time = start.elapsed().max(Duration::from_nanos(1));
         self.cache_filler
-            .fill_segment(reader.segment_id(), hit_set.clone(), cpu_time);
+            .fill_segment(segment_id, hit_set.clone(), cpu_time);
         hit_set.boost = boost;
         Ok(Box::new(hit_set))
     }
@@ -390,11 +417,11 @@ impl PredicateCacheInjector {
             cache_node.state = CacheState::CacheHit(Box::new(CacheEntry { segment_id, hits }));
             return CacheLookupResult::Hit;
         }
-        cache_node.state = CacheState::CacheMiss(CacheFiller {
-            cache: self.cache.clone(),
-            split_id: self.split_id.clone(),
-            query: query_ast_json,
-        });
+        cache_node.state = CacheState::CacheMiss(CacheFiller::new(
+            self.cache.clone(),
+            self.split_id.clone(),
+            query_ast_json,
+        ));
         CacheLookupResult::Miss(cache_node.inner.as_mut())
     }
 }
@@ -418,11 +445,11 @@ impl<'a> QueryAstVisitorMut<'a> for MarkAutomatonCacheMisses<'_> {
         if is_automaton_predicate(&cache_node.inner) {
             let query_ast_json = serde_json::to_string(&cache_node.inner)
                 .expect("QueryAst should be JSON serializable");
-            cache_node.state = CacheState::CacheMiss(CacheFiller {
-                cache: self.cache.clone(),
-                split_id: self.split_id.to_string(),
-                query: query_ast_json,
-            });
+            cache_node.state = CacheState::CacheMiss(CacheFiller::new(
+                self.cache.clone(),
+                self.split_id.to_string(),
+                query_ast_json,
+            ));
             return Ok(());
         }
         self.visit(&mut cache_node.inner)
@@ -591,11 +618,11 @@ mod tests {
             assert!(!debug_query.contains("TermQuery"));
         }
         {
-            let cache_filler = CacheFiller {
-                cache: Arc::new(Mutex::new(HashMap::new())),
-                split_id: "split_id".to_string(),
-                query: "{}".to_string(),
-            };
+            let cache_filler = CacheFiller::new(
+                Arc::new(Mutex::new(HashMap::new())),
+                "split_id".to_string(),
+                "{}".to_string(),
+            );
             let ast = CacheNode {
                 inner: Box::new(term_query.clone()),
                 state: CacheState::CacheMiss(cache_filler),
@@ -669,11 +696,11 @@ mod tests {
             assert!(!visitor.0);
         }
         {
-            let cache_filler = CacheFiller {
-                cache: Arc::new(Mutex::new(HashMap::new())),
-                split_id: "split_id".to_string(),
-                query: "{}".to_string(),
-            };
+            let cache_filler = CacheFiller::new(
+                Arc::new(Mutex::new(HashMap::new())),
+                "split_id".to_string(),
+                "{}".to_string(),
+            );
             let ast = CacheNode {
                 inner: Box::new(term_query.clone()),
                 state: CacheState::CacheMiss(cache_filler),
@@ -1058,11 +1085,11 @@ mod tests {
         }
         .into();
         let cache = Arc::new(Mutex::new(HashMap::new()));
-        let cache_filler = CacheFiller {
-            cache: cache.clone(),
-            split_id: "split_id".to_string(),
-            query: "{some_query}".to_string(),
-        };
+        let cache_filler = CacheFiller::new(
+            cache.clone(),
+            "split_id".to_string(),
+            "{some_query}".to_string(),
+        );
         let ast = CacheNode {
             inner: Box::new(term_query.clone()),
             state: CacheState::CacheMiss(cache_filler),
@@ -1073,6 +1100,8 @@ mod tests {
             .into();
 
         assert_eq!(cache_hit_query.count(&searcher).unwrap(), 11);
+        assert_eq!(cache_hit_query.count(&searcher).unwrap(), 11);
+        assert_eq!(cache.lock().unwrap().len(), 1);
         let mut cache_entry = cache
             .get("split_id".to_string(), "{some_query}".to_string())
             .await
@@ -1108,11 +1137,11 @@ mod tests {
         ] {
             let weight = CacheFillerWeight {
                 inner_weight: Box::new(CpuWeight(cpu_time)),
-                cache_filler: CacheFiller {
-                    cache: cache.clone(),
-                    split_id: "split".to_string(),
-                    query: query.to_string(),
-                },
+                cache_filler: CacheFiller::new(
+                    cache.clone(),
+                    "split".to_string(),
+                    query.to_string(),
+                ),
             };
             let start = ThreadTime::now();
             assert_eq!(weight.scorer(reader, 1.0).unwrap().doc(), 0);

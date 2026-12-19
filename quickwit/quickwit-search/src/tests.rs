@@ -3085,6 +3085,239 @@ async fn test_negative_cache_short_circuits_across_time_windows() {
     test_sandbox.assert_quit().await;
 }
 
+#[tokio::test]
+async fn test_deferred_collector_fast_field_warmup() {
+    let (test_sandbox, _, storage, splits, doc_mapper, start_timestamp) =
+        negative_cache_ts_test_setup().await;
+    let histogram_agg = serde_json::json!({
+        "ts_hist": {
+            "date_histogram": {
+                "field": "ts",
+                "fixed_interval": "1s"
+            }
+        }
+    })
+    .to_string();
+    let sort_by_ts = vec![SortField {
+        field_name: "ts".to_string(),
+        sort_order: SortOrder::Desc as i32,
+        sort_datetime_format: None,
+    }];
+
+    let time_bounds = [
+        (Some(start_timestamp - 10), Some(start_timestamp + 20)),
+        (None, None),
+    ];
+
+    for (start_ts, end_ts) in time_bounds {
+        let mut baselines = std::collections::HashMap::new();
+        for query_str in ["0 AND 1", "info AND 0"] {
+            let baseline_req = SearchRequest {
+                index_id_patterns: vec!["negative-cache-ts-index".to_string()],
+                query_ast: qast_json_helper(query_str, &["body"]),
+                start_timestamp: start_ts,
+                end_timestamp: end_ts,
+                max_hits: 0,
+                ..Default::default()
+            };
+            let baseline_resp = single_doc_mapping_leaf_search(
+                std::sync::Arc::new(SearcherContext::for_test()),
+                std::sync::Arc::new(baseline_req),
+                storage.clone(),
+                splits.clone(),
+                doc_mapper.clone(),
+            )
+            .await
+            .unwrap();
+            let baseline_mem = baseline_resp
+                .resource_stats
+                .as_ref()
+                .and_then(|stats| stats.split_resources_sum)
+                .unwrap()
+                .input_memory_bytes;
+            baselines.insert(query_str, baseline_mem);
+        }
+
+        let cases = [
+            (
+                "0 AND 1",
+                0u64,
+                Some(histogram_agg.clone()),
+                vec![],
+                0u64,
+                false,
+            ),
+            (
+                "info AND 0",
+                0u64,
+                Some(histogram_agg.clone()),
+                vec![],
+                1u64,
+                true,
+            ),
+            ("0 AND 1", 5u64, None, sort_by_ts.clone(), 0u64, false),
+            ("info AND 0", 5u64, None, sort_by_ts.clone(), 1u64, true),
+        ];
+
+        for (
+            query_str,
+            max_hits,
+            aggregation_request,
+            sort_fields,
+            expected_hits,
+            expect_more_mem,
+        ) in cases
+        {
+            let has_agg = aggregation_request.is_some();
+            let req = SearchRequest {
+                index_id_patterns: vec!["negative-cache-ts-index".to_string()],
+                query_ast: qast_json_helper(query_str, &["body"]),
+                start_timestamp: start_ts,
+                end_timestamp: end_ts,
+                max_hits,
+                aggregation_request,
+                sort_fields,
+                ..Default::default()
+            };
+            let resp = single_doc_mapping_leaf_search(
+                std::sync::Arc::new(SearcherContext::for_test()),
+                std::sync::Arc::new(req),
+                storage.clone(),
+                splits.clone(),
+                doc_mapper.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.num_hits, expected_hits, "query={query_str}");
+            assert_eq!(
+                resp.partial_hits.len() as u64,
+                if max_hits > 0 { expected_hits } else { 0 },
+                "query={query_str}"
+            );
+            if has_agg {
+                let agg_bytes = resp
+                    .intermediate_aggregation_result
+                    .as_ref()
+                    .expect("aggregation response should be present");
+                let empty_agg_bytes = postcard::to_stdvec(
+                    &tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    agg_bytes == &empty_agg_bytes,
+                    expected_hits == 0,
+                    "query={query_str}"
+                );
+            }
+            let baseline_mem = baselines[query_str];
+            let mem = resp
+                .resource_stats
+                .as_ref()
+                .and_then(|stats| stats.split_resources_sum)
+                .unwrap()
+                .input_memory_bytes;
+            if expect_more_mem {
+                assert!(
+                    mem > baseline_mem,
+                    "query={query_str} mem={mem} baseline={baseline_mem}"
+                );
+            } else {
+                assert_eq!(mem, baseline_mem, "query={query_str}");
+            }
+        }
+    }
+
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
+async fn test_deferred_warmup_preserves_terms_min_doc_count_zero() {
+    let doc_mapping_yaml = r#"
+        field_mappings:
+          - name: body
+            type: text
+          - name: color
+            type: text
+            tokenizer: raw
+            fast: true
+    "#;
+    let test_sandbox = TestSandbox::create(
+        "terms-zero-min-doc-count",
+        doc_mapping_yaml,
+        "{}",
+        &["body"],
+    )
+    .await
+    .unwrap();
+    test_sandbox
+        .add_documents(vec![
+            json!({"body": "alpha x", "color": "blue"}),
+            json!({"body": "beta y", "color": "green"}),
+        ])
+        .await
+        .unwrap();
+    let metastore = test_sandbox.metastore();
+    let splits: Vec<SplitIdAndFooterOffsets> =
+        list_all_splits(vec![test_sandbox.index_uid()], &metastore)
+            .await
+            .unwrap()
+            .iter()
+            .map(extract_split_and_footer_offsets)
+            .collect();
+    let terms_agg = serde_json::json!({
+        "colors": {
+            "terms": {
+                "field": "color",
+                "min_doc_count": 0
+            }
+        }
+    })
+    .to_string();
+    let req = SearchRequest {
+        index_id_patterns: vec!["terms-zero-min-doc-count".to_string()],
+        query_ast: qast_json_helper("alpha AND beta", &["body"]),
+        max_hits: 0,
+        aggregation_request: Some(terms_agg.clone()),
+        ..Default::default()
+    };
+    let resp = single_doc_mapping_leaf_search(
+        std::sync::Arc::new(SearcherContext::for_test()),
+        std::sync::Arc::new(req),
+        test_sandbox.storage(),
+        splits,
+        test_sandbox.doc_mapper(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.num_hits, 0);
+    let agg_bytes = resp
+        .intermediate_aggregation_result
+        .as_ref()
+        .expect("aggregation response should be present");
+    let intermediate: tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults =
+        postcard::from_bytes(agg_bytes).unwrap();
+    let agg_req: tantivy::aggregation::agg_req::Aggregations =
+        serde_json::from_str(&terms_agg).unwrap();
+    let final_res = intermediate
+        .into_final_result(agg_req, Default::default())
+        .unwrap();
+    let final_json = serde_json::to_value(final_res).unwrap();
+    let buckets = final_json["colors"]["buckets"].as_array().unwrap();
+    let mut keys: Vec<(&str, u64)> = buckets
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["key"].as_str().unwrap(),
+                bucket["doc_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec![("blue", 0), ("green", 0)]);
+
+    test_sandbox.assert_quit().await;
+}
+
 #[test]
 fn test_global_doc_address_ser_deser() {
     let doc_address = GlobalDocAddress {

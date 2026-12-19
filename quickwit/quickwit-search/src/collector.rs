@@ -26,7 +26,7 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use serde::Deserialize;
-use tantivy::aggregation::agg_req::{Aggregations, get_fast_field_names};
+use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations, get_fast_field_names};
 use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
 use tantivy::aggregation::{
     AggContextParams, AggregationLimitsGuard, AggregationSegmentCollector, ValueSourceRegistry,
@@ -731,6 +731,14 @@ impl QuickwitCollector {
     pub fn is_count_only(&self) -> bool {
         self.max_hits == 0 && self.aggregation.is_none()
     }
+    pub fn has_zero_min_doc_count_terms_agg(&self) -> bool {
+        match &self.aggregation {
+            Some(QuickwitAggregations::TantivyAggregations(aggs)) => {
+                aggs_has_zero_min_doc_count_terms(aggs)
+            }
+            _ => false,
+        }
+    }
     /// Updates search parameters affecting the returned documents.
     /// Does not update aggregations.
     pub fn update_search_param(&mut self, search_request: &SearchRequest) {
@@ -767,6 +775,15 @@ impl QuickwitCollector {
             ..WarmupInfo::default()
         }
     }
+}
+
+fn aggs_has_zero_min_doc_count_terms(aggs: &Aggregations) -> bool {
+    aggs.values().any(|agg| {
+        matches!(
+            &agg.agg,
+            AggregationVariants::Terms(terms) if terms.min_doc_count == Some(0)
+        ) || aggs_has_zero_min_doc_count_terms(&agg.sub_aggregation)
+    })
 }
 
 impl Collector for QuickwitCollector {
