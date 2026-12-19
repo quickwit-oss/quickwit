@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -47,14 +47,14 @@ pub trait Job {
     /// A list of jobs will be assigned to leaf nodes in a way that spread
     /// the sum of cost evenly.
     fn cost(&self) -> usize;
+}
 
-    /// Compares the cost of two jobs in reverse order, breaking ties by split ID.
-    fn compare_cost(&self, other: &Self) -> Ordering {
-        self.cost()
-            .cmp(&other.cost())
-            .reverse()
-            .then_with(|| self.split_id().cmp(other.split_id()))
-    }
+/// Deterministic hash used to interleave splits across sizes during placement
+/// without depending on metastore ordering or ULID creation timestamps.
+fn split_placement_hash(split_id: &str) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    split_id.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Search job placer.
@@ -270,8 +270,6 @@ impl SearchJobPlacer {
             }
         }
 
-        jobs.sort_unstable_by(Job::compare_cost);
-
         let num_nodes = candidate_nodes.len();
 
         let mut job_assignments: HashMap<SocketAddr, (SearchServiceClient, Vec<J>)> =
@@ -321,6 +319,23 @@ impl SearchJobPlacer {
                 }
             }
         };
+        // Interleave normal splits by a deterministic hash of `split_id` instead
+        // of sorting everything by descending cost. Sorting all splits by cost
+        // fills nodes up to `target_load` with large splits first and dumps
+        // small splits onto the remaining nodes, causing split-count skew and
+        // affinity spillover. Splits whose cost is at least half of
+        // `target_load` still go first in descending cost order so outlier
+        // splits on small queries spread evenly across nodes.
+        let large_split_threshold = target_load / 2;
+        jobs.sort_unstable_by_key(|job| {
+            let cost = job.cost();
+            if cost >= large_split_threshold {
+                (0u8, Reverse(cost), split_placement_hash(job.split_id()))
+            } else {
+                (1u8, Reverse(0), split_placement_hash(job.split_id()))
+            }
+        });
+
         for job in jobs {
             sort_by_rendez_vous_hash(&mut candidate_nodes, job.split_id());
 
@@ -547,22 +562,26 @@ mod tests {
                 SearchJob::for_test("split3", 3),
                 SearchJob::for_test("split4", 4),
             ];
-            let assigned_jobs: Vec<(SocketAddr, Vec<SearchJob>)> = search_job_placer
+            let mut assigned_jobs: Vec<(SocketAddr, Vec<SearchJob>)> = search_job_placer
                 .assign_jobs(jobs, &HashSet::default())
                 .await
                 .unwrap()
-                .map(|(client, jobs)| (client.grpc_addr(), jobs))
+                .map(|(client, mut jobs)| {
+                    jobs.sort_unstable_by(|left, right| left.split_id().cmp(right.split_id()));
+                    (client.grpc_addr(), jobs)
+                })
                 .collect();
             let expected_searcher_addr: SocketAddr = ([127, 0, 0, 1], 1001).into();
             let expected_assigned_jobs = vec![(
                 expected_searcher_addr,
                 vec![
-                    SearchJob::for_test("split4", 4),
-                    SearchJob::for_test("split3", 3),
-                    SearchJob::for_test("split2", 2),
                     SearchJob::for_test("split1", 1),
+                    SearchJob::for_test("split2", 2),
+                    SearchJob::for_test("split3", 3),
+                    SearchJob::for_test("split4", 4),
                 ],
             )];
+            assigned_jobs.sort_unstable_by_key(|(node_uid, _)| *node_uid);
             assert_eq!(assigned_jobs, expected_assigned_jobs);
         }
         {
@@ -583,32 +602,24 @@ mod tests {
                 .assign_jobs(jobs, &HashSet::default())
                 .await
                 .unwrap()
-                .map(|(client, jobs)| (client.grpc_addr(), jobs))
+                .map(|(client, mut jobs)| {
+                    jobs.sort_unstable_by(|left, right| left.split_id().cmp(right.split_id()));
+                    (client.grpc_addr(), jobs)
+                })
                 .collect();
             assigned_jobs.sort_unstable_by_key(|(node_uid, _)| *node_uid);
 
-            let expected_searcher_addr_1: SocketAddr = ([127, 0, 0, 1], 1001).into();
-            let expected_searcher_addr_2: SocketAddr = ([127, 0, 0, 1], 1002).into();
-            // on a small number of splits, we may be unbalanced
-            let expected_assigned_jobs = vec![
-                (
-                    expected_searcher_addr_1,
-                    vec![
-                        SearchJob::for_test("split4", 4),
-                        SearchJob::for_test("split3", 3),
-                        SearchJob::for_test("split2", 2),
-                        SearchJob::for_test("split1", 1),
-                    ],
-                ),
-                (
-                    expected_searcher_addr_2,
-                    vec![
-                        SearchJob::for_test("split6", 6),
-                        SearchJob::for_test("split5", 5),
-                    ],
-                ),
-            ];
-            assert_eq!(assigned_jobs, expected_assigned_jobs);
+            assert_eq!(assigned_jobs.len(), 2);
+            let total_assigned_splits: usize =
+                assigned_jobs.iter().map(|(_, jobs)| jobs.len()).sum();
+            assert_eq!(total_assigned_splits, 6);
+            for (_, node_jobs) in &assigned_jobs {
+                let node_cost: usize = node_jobs.iter().map(Job::cost).sum();
+                assert!(
+                    node_cost <= 16,
+                    "node received unexpectedly high cost {node_cost}"
+                );
+            }
         }
         {
             let searcher_pool = searcher_pool_for_test([
@@ -841,5 +852,146 @@ mod tests {
             .unwrap();
         assert_eq!(selected.grpc_addr(), idle_addr);
         assert_ne!(selected.grpc_addr(), overloaded_addr);
+    }
+
+    #[tokio::test]
+    async fn test_mixed_split_sizes_avoid_split_count_skew_and_preserve_affinity() {
+        let num_nodes = 29;
+        let nodes: Vec<(String, String, usize)> = (0..num_nodes)
+            .map(|idx| {
+                (
+                    format!("searcher-{idx}"),
+                    format!("127.0.0.1:{}", 2000 + idx),
+                    0,
+                )
+            })
+            .collect();
+        let searcher_pool =
+            SearcherPool::from_iter(nodes.iter().map(|(node_id, addr_str, load)| {
+                let grpc_addr: SocketAddr = addr_str.parse().unwrap();
+                let client = SearchServiceClient::from_service(
+                    Arc::new(MockSearchService::new()),
+                    grpc_addr,
+                )
+                .with_test_load(*load);
+                (
+                    grpc_addr,
+                    SearcherNode {
+                        node_id: NodeId::from_str(node_id),
+                        client,
+                    },
+                )
+            }));
+        let addr_to_node_id: HashMap<SocketAddr, NodeId> = nodes
+            .iter()
+            .map(|(node_id, addr_str, _)| (addr_str.parse().unwrap(), NodeId::from_str(node_id)))
+            .collect();
+        let placer = SearchJobPlacer::new(searcher_pool);
+
+        let mut jobs = Vec::with_capacity(2187);
+        for idx in 0..1000 {
+            jobs.push(SearchJob::for_test(&format!("01JLARGE{idx:018}"), 105));
+        }
+        for idx in 0..1187 {
+            jobs.push(SearchJob::for_test(&format!("01JSMALL{idx:018}"), 6));
+        }
+        let total_jobs = jobs.len();
+        let total_cost: usize = jobs.iter().map(Job::cost).sum();
+
+        let assigned: Vec<(SocketAddr, Vec<SearchJob>)> = placer
+            .assign_jobs(jobs, &HashSet::default())
+            .await
+            .unwrap()
+            .map(|(client, node_jobs)| (client.grpc_addr(), node_jobs))
+            .collect();
+
+        assert_eq!(assigned.len(), num_nodes);
+        let min_splits = assigned.iter().map(|(_, jobs)| jobs.len()).min().unwrap();
+        let max_splits = assigned.iter().map(|(_, jobs)| jobs.len()).max().unwrap();
+        assert!(
+            (max_splits as f64) / (min_splits as f64) < 1.8,
+            "split count skew too high: min={min_splits}, max={max_splits}"
+        );
+
+        let max_load = assigned
+            .iter()
+            .map(|(_, jobs)| jobs.iter().map(Job::cost).sum::<usize>())
+            .max()
+            .unwrap();
+        let mean_load = total_cost as f64 / num_nodes as f64;
+        assert!(
+            (max_load as f64) / mean_load < 1.15,
+            "max node load too high: max_load={max_load}, mean_load={mean_load:.1}"
+        );
+
+        let all_node_ids: Vec<NodeId> = nodes
+            .iter()
+            .map(|(node_id, _, _)| NodeId::from_str(node_id))
+            .collect();
+        let mut primary_affinity_hits = 0usize;
+        for (addr, node_jobs) in &assigned {
+            let assigned_node_id = &addr_to_node_id[addr];
+            for job in node_jobs {
+                let preferred_node_id = all_node_ids
+                    .iter()
+                    .max_by_key(|node_id| node_affinity(node_id, &job.split_id()))
+                    .unwrap();
+                if preferred_node_id == assigned_node_id {
+                    primary_affinity_hits += 1;
+                }
+            }
+        }
+        let primary_affinity_ratio = primary_affinity_hits as f64 / total_jobs as f64;
+        assert!(
+            primary_affinity_ratio > 0.90,
+            "expected >90% primary affinity, got {:.1}%",
+            primary_affinity_ratio * 100.0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_small_query_outlier_splits_placed_first() {
+        let num_nodes = 29;
+        let searcher_pool = SearcherPool::from_iter((0..num_nodes).map(|idx| {
+            let grpc_addr: SocketAddr = format!("127.0.0.1:{}", 3000 + idx).parse().unwrap();
+            let client =
+                SearchServiceClient::from_service(Arc::new(MockSearchService::new()), grpc_addr)
+                    .with_test_load(0);
+            (
+                grpc_addr,
+                SearcherNode {
+                    node_id: NodeId::from_str(&format!("searcher-{idx}")),
+                    client,
+                },
+            )
+        }));
+        let placer = SearchJobPlacer::new(searcher_pool);
+
+        // 10 large (10M-doc) splits + 200 small splits -> target_load is 82 (< 105).
+        // Placing outlier splits (>= target_load / 2) first prevents a 105-cost split
+        // from stacking onto a node that already accumulated small splits.
+        let mut jobs = Vec::with_capacity(210);
+        for idx in 0..10 {
+            jobs.push(SearchJob::for_test(&format!("01JOUTLIER{idx:016}"), 105));
+        }
+        for idx in 0..200 {
+            jobs.push(SearchJob::for_test(&format!("01JTINY{idx:019}"), 6));
+        }
+
+        let assigned: Vec<Vec<SearchJob>> = placer
+            .assign_jobs(jobs, &HashSet::default())
+            .await
+            .unwrap()
+            .map(|(_, node_jobs)| node_jobs)
+            .collect();
+        let max_load = assigned
+            .iter()
+            .map(|node_jobs| node_jobs.iter().map(Job::cost).sum::<usize>())
+            .max()
+            .unwrap();
+        assert_eq!(
+            max_load, 105,
+            "outlier split should not stack on top of small splits"
+        );
     }
 }
