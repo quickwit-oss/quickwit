@@ -32,12 +32,16 @@ version: 0.7
 index_id: stackoverflow-schemaless
 doc_mapping:
   mode: dynamic
+  dynamic_mapping:
+    tokenizer: default
 indexing_settings:
   commit_timeout_secs: 30
 EOF
 
 ./quickwit index create --index-config stackoverflow-schemaless-config.yaml
 ```
+
+Note that for this example, we configure the dynamic mapping to use the [default tokenizer](../configuration/index-config.md#description-of-available-tokenizers). This is necessary to enable full-text search on all text fields.
 
 You can now shutdown the server by pressing `Ctrl+C` in the first terminal.
 
