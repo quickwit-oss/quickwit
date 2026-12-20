@@ -48,6 +48,7 @@ use crate::cli::CliCommand;
 
 pub mod checklist;
 pub mod cli;
+pub mod cloud_metadata;
 pub mod index;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
