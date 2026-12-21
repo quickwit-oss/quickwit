@@ -524,7 +524,7 @@ fn is_dictionary_codec(codec: &StrColumnCodec) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum FastFieldOptionsForSerialization {
     IsEnabled(bool),
     EnabledWithOptions {
@@ -1911,6 +1911,12 @@ mod tests {
     #[test]
     fn test_parse_text_fast_field_invalid_codec() {
         parse_text_fast_field_options(json!({"codec": "unknown"})).unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_text_fast_field_unknown_option_key_is_rejected() {
+        parse_text_fast_field_options(json!({"codex": "plain"})).unwrap_err();
+        parse_text_fast_field_options(json!({"normaliser": "lowercase"})).unwrap_err();
     }
 
     #[test]
