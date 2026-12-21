@@ -1413,10 +1413,10 @@ fn build_mapping_from_field_type<'a>(
 mod tests {
     use std::net::IpAddr;
 
+    use quickwit_common::time::now_unix_timestamp_secs;
     use serde_json::{Value as JsonValue, json};
     use tantivy::schema::{Field, IntoIpv6Addr, OwnedValue as TantivyValue, Value};
     use tantivy::{DateTime, TantivyDocument as Document};
-    use time::OffsetDateTime;
     use time::macros::datetime;
 
     use super::{
@@ -1815,7 +1815,7 @@ mod tests {
     #[test]
     fn test_parse_timestamp_float() {
         let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let unix_ts_secs = OffsetDateTime::now_utc().unix_timestamp();
+        let unix_ts_secs = now_unix_timestamp_secs();
         let value = typ
             .value_from_json(json!(unix_ts_secs as f64 + 0.1))
             .unwrap();
@@ -1829,7 +1829,7 @@ mod tests {
     #[test]
     fn test_parse_timestamp_int() {
         let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let unix_ts_secs = OffsetDateTime::now_utc().unix_timestamp();
+        let unix_ts_secs = now_unix_timestamp_secs();
         let value = typ.value_from_json(json!(unix_ts_secs)).unwrap();
         assert_eq!(
             value,

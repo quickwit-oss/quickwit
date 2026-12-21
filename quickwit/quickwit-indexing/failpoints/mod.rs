@@ -227,7 +227,7 @@ async fn test_merge_executor_controlled_directory_kill_switch() -> anyhow::Resul
     // time to time a kill switch activation because the ControlledDirectory did not
     // do any write during a HEARTBEAT... Before removing the protect zone, we need
     // to investigate this instability. Then this test will finally be really helpful.
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let doc_mapper_yaml = r#"
         field_mappings:
           - name: body

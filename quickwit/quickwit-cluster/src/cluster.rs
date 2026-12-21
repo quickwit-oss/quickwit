@@ -1337,7 +1337,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cluster_id_isolation() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
 
         let cluster1a = create_cluster_for_test_with_id(

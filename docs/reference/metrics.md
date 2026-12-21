@@ -84,6 +84,7 @@ Concurrent lookups for the same exact key can share one fetch, so `quickwit_feue
 | `quickwit_indexing` | `processed_bytes`| Number of processed bytes by index, source and processed status in [`valid`, `schema_error`, `parse_error`, `transform_error`] | [`index`, `source`, `docs_processed_status`] | `counter` |
 | `quickwit_indexing` | `available_concurrent_upload_permits`| Number of available concurrent upload permits by component in [`merger`, `indexer`] | [`component`] | `gauge` |
 | `quickwit_indexing` | `ongoing_merge_operations`| Number of available concurrent upload permits by component in [`merger`, `indexer`]. | [`index`, `source`] | `gauge` |
+| `quickwit_indexing` | `time_to_search_seconds`| Time elapsed between the reception of documents by the ingest API and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 only, and only when ingesters run with `QW_ENABLE_ARRIVAL_TIMESTAMPS=true`. Enable it only once no node runs, or may be rolled back to, a version older than Quickwit 0.9.0, which drops stamped docs. | [`index`, `source`] | `histogram` |
 
 ## Ingest Metrics
 

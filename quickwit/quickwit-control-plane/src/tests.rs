@@ -154,7 +154,7 @@ async fn start_control_plane(
 
 #[tokio::test]
 async fn test_scheduler_scheduling_and_control_loop_apply_plan_again() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let transport = ChitchatTransport::default();
     let cluster =
         create_cluster_for_test(Vec::new(), &["indexer", "control_plane"], &transport, true)

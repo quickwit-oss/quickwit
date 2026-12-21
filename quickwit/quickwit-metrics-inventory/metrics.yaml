@@ -90,6 +90,10 @@ quickwit_cluster_gossip_sent_messages_total:
   module: quickwit_cluster::metrics
   kind: counter
   description: Total number of gossip messages sent.
+quickwit_cluster_grpc_address_reuse_total:
+  module: quickwit_cluster::metrics
+  kind: counter
+  description: Total number of times a node became ready while another ready node advertised the same gRPC address.
 quickwit_cluster_grpc_gossip_rounds_total:
   module: quickwit_cluster::metrics
   kind: counter
@@ -414,6 +418,10 @@ quickwit_indexing_split_builders:
   module: quickwit_indexing::metrics
   kind: gauge
   description: Number of existing index writer instances.
+quickwit_indexing_time_to_search_seconds:
+  module: quickwit_indexing::metrics
+  kind: histogram
+  description: Time elapsed between the reception of documents by the ingest API and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 only.
 quickwit_ingest_decommission_result_total:
   module: quickwit_ingest::ingest_v2::metrics
   kind: counter
@@ -785,7 +793,7 @@ quickwit_storage_object_storage_download_num_bytes:
 quickwit_storage_object_storage_get_attempt_errors_total:
   module: quickwit_storage::metrics
   kind: counter
-  description: Number of failed GetObject attempts, counted per attempt (retried attempts included), labeled by error class (throttled, transient, timeout, other). Use class="throttled" to measure S3 rate limiting.
+  description: Number of failed GetObject attempts, counted per attempt (retried attempts included), labeled by error class (throttling, transient, timeout, io, response, other). Use class="throttling" to measure S3 rate limiting.
 quickwit_storage_object_storage_get_errors_total:
   module: quickwit_storage::metrics
   kind: counter

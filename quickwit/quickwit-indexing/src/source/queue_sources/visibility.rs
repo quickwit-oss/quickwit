@@ -236,7 +236,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::source::queue_sources::memory_queue::MemoryQueueForTests;
+    use crate::source::queue_sources::memory_queue::MemoryQueueForTest;
 
     #[tokio::test]
     async fn test_visibility_task_request_last_extension() {
@@ -248,7 +248,7 @@ mod tests {
             ActorContext::for_test(&universe, source_mailbox, observable_state_tx);
         // queue with test message
         let ack_id = "ack_id".to_string();
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         queue.send_message("test message".to_string(), &ack_id);
         let initial_deadline = queue
             .clone()
@@ -296,7 +296,7 @@ mod tests {
             ActorContext::for_test(&universe, source_mailbox, observable_state_tx);
         // queue with test message
         let ack_id = "ack_id".to_string();
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         queue.send_message("test message".to_string(), &ack_id);
         let initial_deadline = queue
             .clone()

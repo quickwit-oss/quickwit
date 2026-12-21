@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
-
 use quickwit_config::TransformConfig;
 use tracing::warn;
 use vrl::compiler::runtime::Runtime;
 pub use vrl::compiler::runtime::Terminate as VrlTerminate;
 use vrl::compiler::state::RuntimeState;
 use vrl::compiler::{Program, TargetValueRef, TimeZone};
+use vrl::value::ObjectMap;
 pub use vrl::value::{Secrets as VrlSecrets, Value as VrlValue};
 
 use super::doc_processor::DocProcessorError;
@@ -83,7 +82,7 @@ impl VrlProgram {
             program,
             runtime,
             timezone,
-            metadata: VrlValue::Object(BTreeMap::new()),
+            metadata: VrlValue::Object(ObjectMap::new()),
             secrets: VrlSecrets::default(),
         })
     }

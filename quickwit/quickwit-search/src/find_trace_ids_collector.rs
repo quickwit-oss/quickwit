@@ -20,7 +20,7 @@ use itertools::Itertools;
 use quickwit_proto::search::TraceId;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::{Collector, SegmentCollector};
-use tantivy::columnar::BytesColumn;
+use tantivy::columnar::DictionaryEncodedBytesColumn;
 use tantivy::fastfield::Column;
 use tantivy::{DateTime, DocId, Score, SegmentReader};
 
@@ -156,7 +156,7 @@ impl Collector for FindTraceIdsCollector {
     ) -> tantivy::Result<Self::Child> {
         let trace_id_column = segment_reader
             .fast_fields()
-            .bytes(&self.trace_id_field_name)?
+            .dictionary_encoded_bytes(&self.trace_id_field_name)?
             .ok_or_else(|| {
                 let err_msg = format!(
                     "failed to find column for trace_id field `{}`",
@@ -211,7 +211,7 @@ fn merge_segment_fruits(mut segment_fruits: Vec<Vec<Span>>, num_traces: usize) -
 }
 
 pub struct FindTraceIdsSegmentCollector {
-    trace_id_column: BytesColumn,
+    trace_id_column: DictionaryEncodedBytesColumn,
     span_timestamp_column: Column<DateTime>,
     select_trace_ids: SelectTraceIds,
 }
@@ -376,8 +376,8 @@ mod serde_datetime {
 
 #[cfg(test)]
 mod tests {
+    use quickwit_common::time::now_unix_timestamp_nanos;
     use tantivy::DateTime;
-    use tantivy::time::OffsetDateTime;
 
     use super::*;
     use crate::collector::QuickwitAggregations;
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_span_serde() {
-        let span_timestamp_nanos = OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+        let span_timestamp_nanos = now_unix_timestamp_nanos();
         let expected_span = Span::for_test(b"trace_id", span_timestamp_nanos);
         let span_json = serde_json::to_string(&expected_span).unwrap();
         let span = serde_json::from_str::<Span>(&span_json).unwrap();

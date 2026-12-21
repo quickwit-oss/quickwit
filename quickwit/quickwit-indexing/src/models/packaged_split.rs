@@ -18,12 +18,9 @@ use std::path::PathBuf;
 
 use itertools::Itertools;
 use quickwit_common::temp_dir::TempDirectory;
-use quickwit_metastore::checkpoint::IndexCheckpointDelta;
 use quickwit_proto::types::{IndexUid, SplitId};
-use tracing::Span;
 
-use crate::merge_policy::MergeTask;
-use crate::models::{PublishLock, SplitAttrs, SplitStats};
+use crate::models::{SplitAttrs, SplitBatchContext, SplitStats};
 
 pub struct PackagedSplit {
     pub serialized_split_fields: Vec<u8>,
@@ -59,14 +56,7 @@ impl fmt::Debug for PackagedSplit {
 #[derive(Debug)]
 pub struct PackagedSplitBatch {
     pub splits: Vec<PackagedSplit>,
-    pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-    pub publish_lock: PublishLock,
-    /// A [`MergeTask`] tracked by either the `MergePlanner` or the `DeleteTaskPlanner`
-    /// in the `MergePipeline` or `DeleteTaskPipeline`.
-    /// See planners docs to understand the usage.
-    /// If `None`, the split batch was built in the `IndexingPipeline`.
-    pub merge_task_opt: Option<MergeTask>,
-    pub batch_parent_span: Span,
+    pub context: SplitBatchContext,
 }
 
 impl PackagedSplitBatch {
@@ -74,13 +64,7 @@ impl PackagedSplitBatch {
     /// satisfies two constraints:
     /// - a batch must have at least one split
     /// - all splits must belong to the same `index_uid`.
-    pub fn new(
-        splits: Vec<PackagedSplit>,
-        checkpoint_delta_opt: Option<IndexCheckpointDelta>,
-        publish_lock: PublishLock,
-        merge_task_opt: Option<MergeTask>,
-        batch_parent_span: Span,
-    ) -> Self {
+    pub fn new(splits: Vec<PackagedSplit>, context: SplitBatchContext) -> Self {
         assert!(!splits.is_empty());
         assert!(
             splits
@@ -89,13 +73,7 @@ impl PackagedSplitBatch {
                 .all(|(left_split, right_split)| left_split.index_uid() == right_split.index_uid()),
             "All splits must belong to the same `index_uid`."
         );
-        Self {
-            splits,
-            checkpoint_delta_opt,
-            publish_lock,
-            merge_task_opt,
-            batch_parent_span,
-        }
+        Self { splits, context }
     }
 
     pub fn index_uid(&self) -> IndexUid {

@@ -24,7 +24,7 @@ use crate::test_utils::{ClusterSandboxBuilder, ingest};
 
 #[tokio::test]
 async fn test_update_search_settings_on_multi_nodes_cluster() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])

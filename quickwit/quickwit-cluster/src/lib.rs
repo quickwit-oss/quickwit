@@ -31,12 +31,12 @@ pub use chitchat::transport::ChannelTransport as ChitchatTransport;
 use chitchat::transport::{RecvOutcome, SendOutcome, Socket, Transport, UdpSocket};
 pub use chitchat::{FailureDetectorConfig, KeyChangeEvent, ListenerHandle};
 pub use grpc_service::cluster_grpc_server;
+use quickwit_common::time::now_unix_timestamp_nanos;
 use quickwit_config::NodeConfig;
 use quickwit_config::service::QuickwitService;
 use quickwit_proto::indexing::CpuCapacity;
 use quickwit_proto::ingest::ingester::IngesterStatus;
 use quickwit_transport::ChannelFactory;
-use time::OffsetDateTime;
 
 #[cfg(any(test, feature = "testsuite"))]
 pub use crate::change::for_test::*;
@@ -63,7 +63,7 @@ impl GenerationId {
     }
 
     pub fn now() -> Self {
-        Self(OffsetDateTime::now_utc().unix_timestamp_nanos() as u64)
+        Self(now_unix_timestamp_nanos() as u64)
     }
 }
 

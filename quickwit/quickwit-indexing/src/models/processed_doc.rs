@@ -27,6 +27,8 @@ pub struct ProcessedDoc {
     pub fingerprint_opt: Option<Fingerprint>,
     pub partition: u64,
     pub num_bytes: usize,
+    /// Time at which the ingest API received the raw doc, in milliseconds since the Unix epoch.
+    pub arrival_timestamp_millis_opt: Option<i64>,
 }
 
 impl fmt::Debug for ProcessedDoc {
@@ -36,6 +38,10 @@ impl fmt::Debug for ProcessedDoc {
             .field("fingerprint_opt", &self.fingerprint_opt)
             .field("partition", &self.partition)
             .field("num_bytes", &self.num_bytes)
+            .field(
+                "arrival_timestamp_millis_opt",
+                &self.arrival_timestamp_millis_opt,
+            )
             .finish()
     }
 }

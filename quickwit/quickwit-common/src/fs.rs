@@ -36,9 +36,17 @@ pub fn get_cache_directory_path(data_dir_path: &Path) -> PathBuf {
     data_dir_path.join("indexer-split-cache").join("splits")
 }
 
-/// Get the total size of the disk containing the given directory, or `None` if
-/// it couldn't be determined.
-pub fn get_disk_size(dir_path: &Path) -> Option<ByteSize> {
+/// Disk (volume) containing a given directory.
+#[derive(Debug, Clone)]
+pub struct DiskInfo {
+    pub name: String,
+    pub mount_point: PathBuf,
+    pub total_space: ByteSize,
+}
+
+/// Gets the disk containing the given directory, or `None` if it couldn't be
+/// determined.
+pub fn get_disk_info(dir_path: &Path) -> Option<DiskInfo> {
     let disks = sysinfo::Disks::new_with_refreshed_list_specifics(
         DiskRefreshKind::nothing().with_storage(),
     )
@@ -66,7 +74,11 @@ pub fn get_disk_size(dir_path: &Path) -> Option<ByteSize> {
             return None;
         }
     }
-    best_match.map(|(disk, _)| ByteSize::b(disk.total_space()))
+    best_match.map(|(disk, mount_point)| DiskInfo {
+        name: disk.name().to_string_lossy().to_string(),
+        mount_point,
+        total_space: ByteSize::b(disk.total_space()),
+    })
 }
 
 #[cfg(test)]
