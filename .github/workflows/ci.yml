@@ -260,17 +260,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo deny
         if: steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.19.4
       - name: Install cargo machete
         if: steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-machete
       - name: Install diesel-guard
         if: steps.modified.outputs.migrations == 'true'
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: diesel-guard@0.10.0
       - name: cargo clippy
@@ -337,16 +337,13 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Cache cargo tools
-        if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin
-          key: ${{ runner.os }}-dd-rust-license-tool-v1.0.7
-
       - name: Install dd-rust-license-tool
         if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
-        run: dd-rust-license-tool --help || cargo install --git https://github.com/DataDog/rust-license-tool.git --tag v1.0.7 --locked --force
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        with:
+          tool: dd-rust-license-tool
+          git: https://github.com/DataDog/rust-license-tool
+          tag: v1.0.7
 
       - name: Check Datadog third-party license file
         if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
