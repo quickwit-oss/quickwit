@@ -252,8 +252,7 @@ impl CompactionPlanner {
         let node_tasks = task_counts.get(node_id).copied().unwrap_or(0);
 
         // Assign up to the lightest live peer's task count (+1) so scan bursts spread evenly across
-        // compactors while lightly loaded or newly scaled-up compactors can still take multiple
-        // tasks in a single RPC.
+        // compactors.
         let max_tasks = match min_other_tasks {
             Some(min_other) if node_tasks > min_other => 0,
             Some(min_other) => (min_other - node_tasks + 1).min(available_slots as usize),

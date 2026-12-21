@@ -185,7 +185,7 @@ impl CompactionState {
         }
     }
 
-    /// Records a compactor peer with free slots && refreshing its liveness timestamp, or
+    /// Records a compactor peer with free slots && refreshes its liveness timestamp, or
     /// removes it immediately when it reports or reaches zero available slots.
     pub fn update_compactor_availability(&mut self, node_id: &NodeId, available_slots: u32) {
         if available_slots > 0 {
