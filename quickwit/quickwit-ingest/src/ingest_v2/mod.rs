@@ -58,7 +58,6 @@ use workbench::pending_subrequests;
 
 pub use self::fetch::{FetchStreamError, MultiFetchStream};
 pub use self::ingester::Ingester;
-use self::mrecord::MRECORD_HEADER_LEN;
 pub use self::mrecord::{MRecord, decoded_mrecords};
 pub use self::router::IngestRouter;
 
@@ -260,7 +259,12 @@ impl IngestRequestV2Builder {
     }
 
     /// Builds the [`IngestRequestV2`], returning `None` if the request is empty.
-    pub fn build(self, source_id: &str, commit_type: CommitTypeV2) -> Option<IngestRequestV2> {
+    pub fn build(
+        self,
+        source_id: &str,
+        commit_type: CommitTypeV2,
+        arrival_timestamp_millis: i64,
+    ) -> Option<IngestRequestV2> {
         let subrequests: Vec<IngestSubrequest> = self
             .per_index_id_doc_batch_builders
             .into_iter()
@@ -282,14 +286,10 @@ impl IngestRequestV2Builder {
         let ingest_request = IngestRequestV2 {
             subrequests,
             commit_type: commit_type as i32,
+            arrival_timestamp_millis: Some(arrival_timestamp_millis),
         };
         Some(ingest_request)
     }
-}
-
-pub(super) fn estimate_size(doc_batch: &DocBatchV2) -> ByteSize {
-    let estimate = doc_batch.num_bytes() + doc_batch.num_docs() * MRECORD_HEADER_LEN;
-    ByteSize(estimate as u64)
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -350,7 +350,8 @@ mod tests {
     #[test]
     fn test_ingest_request_builder() {
         let ingest_request_builder = IngestRequestV2Builder::default();
-        let ingest_request_opt = ingest_request_builder.build("test-source", CommitTypeV2::Auto);
+        let ingest_request_opt =
+            ingest_request_builder.build("test-source", CommitTypeV2::Auto, 1_000);
         assert!(ingest_request_opt.is_none());
 
         let mut ingest_request_builder = IngestRequestV2Builder::default();
@@ -375,8 +376,9 @@ mod tests {
         assert!(hola_doc_uid < mundo_doc_uid);
 
         let mut ingest_request = ingest_request_builder
-            .build("test-source", CommitTypeV2::Auto)
+            .build("test-source", CommitTypeV2::Auto, 1_000)
             .unwrap();
+        assert_eq!(ingest_request.arrival_timestamp_millis, Some(1_000));
 
         ingest_request
             .subrequests
@@ -468,22 +470,5 @@ mod tests {
                 .doc_uids,
             [hola_doc_uid, mundo_doc_uid]
         );
-    }
-
-    #[test]
-    fn test_estimate_size() {
-        let doc_batch = DocBatchV2 {
-            doc_buffer: Vec::new().into(),
-            doc_lengths: Vec::new(),
-            doc_uids: Vec::new(),
-        };
-        assert_eq!(estimate_size(&doc_batch), ByteSize(0));
-
-        let doc_batch = DocBatchV2 {
-            doc_buffer: vec![0u8; 100].into(),
-            doc_lengths: vec![10, 20, 30],
-            doc_uids: Vec::new(),
-        };
-        assert_eq!(estimate_size(&doc_batch), ByteSize(118));
     }
 }

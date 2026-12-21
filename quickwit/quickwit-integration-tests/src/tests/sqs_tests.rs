@@ -63,7 +63,7 @@ fn create_mock_data_file(num_lines: usize) -> (NamedTempFile, Uri) {
 
 #[tokio::test]
 async fn test_sqs_with_duplicates() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::build_and_start_standalone().await;
     let index_id = "test-sqs-source-duplicates";
     let index_config = format!(
@@ -162,7 +162,7 @@ async fn test_sqs_with_duplicates() {
 
 #[tokio::test]
 async fn test_sqs_garbage_collect() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::build_and_start_standalone().await;
     let index_id = "test-sqs-source-garbage-collect";
     let index_config = format!(
@@ -256,7 +256,7 @@ async fn test_sqs_garbage_collect() {
 // configurable source for which we have integration tests set up.
 #[tokio::test]
 async fn test_update_source_multi_node_cluster() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = "test-update-source-cluster";
     let sqs_client = sqs_test_helpers::get_localstack_sqs_client().await.unwrap();
     let queue_url = sqs_test_helpers::create_queue(&sqs_client, "test-update-source-cluster").await;

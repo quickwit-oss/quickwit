@@ -80,7 +80,7 @@ jobs:
           sudo apt-get -y --no-install-recommends install libsasl2-dev libcurl4-openssl-dev mold
 
       - name: Install protoc
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
         with:
           tool: protoc
 
@@ -96,7 +96,7 @@ jobs:
           shared-key: "full-tests"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
         with:
           tool: cargo-nextest
 
@@ -252,7 +252,7 @@ jobs:
     steps:
       - name: Send message
         if: env.DISCORD_WEBHOOK != ''
-        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        uses: sarisia/actions-status-discord@74e2ad0c4e57ca8b9ba6aee75d5a7841497bbb87 # v1.16.1
         with:
           webhook: ${{ env.DISCORD_WEBHOOK }}
           nodetail: true

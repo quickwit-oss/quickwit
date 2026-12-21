@@ -29,6 +29,10 @@ message IngestRequestV2 {
   // There should be at most one subrequest per index per request.
   repeated IngestSubrequest subrequests = 1;
   quickwit.ingest.CommitTypeV2 commit_type = 2;
+  // Time at which the ingest API handler (REST, Elasticsearch bulk, OTLP)
+  // received the request, in milliseconds since the Unix epoch. Ingesters use
+  // their own clock when absent.
+  optional int64 arrival_timestamp_millis = 3;
 }
 
 message IngestSubrequest {

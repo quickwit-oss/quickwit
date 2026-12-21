@@ -81,7 +81,7 @@ async fn fetch_served_leaf_cert(addr: SocketAddr, ca_path: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_tls_rest() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let mut sandbox_config = ClusterSandboxBuilder::default()
         .add_node(QuickwitService::default_services())
         .build_config()
@@ -117,7 +117,7 @@ async fn test_tls_rest() {
 
 #[tokio::test]
 async fn test_tls_grpc() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let mut sandbox_config = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])
@@ -193,7 +193,7 @@ async fn test_tls_grpc() {
 
 #[tokio::test]
 async fn test_mtls_rest() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let mut sandbox_config = ClusterSandboxBuilder::default()
         .add_node(QuickwitService::default_services())
         .build_config()
@@ -245,7 +245,7 @@ async fn test_mtls_rest() {
 
 #[tokio::test]
 async fn test_health_check_server_plaintext_with_mtls_rest() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let mut sandbox_config = ClusterSandboxBuilder::default()
         .add_node(QuickwitService::default_services())
         .enable_health_check()
@@ -334,7 +334,7 @@ async fn open_http2_connection(
 
 #[tokio::test]
 async fn test_tls_rest_max_connection_age() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     // The node reads its certificate from a temp directory we can mutate to simulate a rotation.
     let temp_dir = tempfile::tempdir().unwrap();
     let cert_path = temp_dir.path().join("server.crt");
@@ -406,7 +406,7 @@ async fn test_tls_rest_max_connection_age() {
 
 #[tokio::test]
 async fn test_tls_grpc_max_connection_age() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let ca_path = format!("{TLS_FIXTURES_DIR}/ca.crt");
 
     let mut sandbox_config = ClusterSandboxBuilder::default()
@@ -449,7 +449,7 @@ async fn test_tls_grpc_max_connection_age() {
 
 #[tokio::test]
 async fn test_tls_rest_cert_hot_reload() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     // The node reads its certificate from a temp directory we can mutate to simulate a rotation.
     let temp_dir = tempfile::tempdir().unwrap();
     let cert_path = temp_dir.path().join("server.crt");

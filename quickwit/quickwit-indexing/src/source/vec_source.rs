@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(last_observation, json!({"next_item_idx": 10}));
         let messages = doc_processor_inbox.drain_for_test();
         let batch = messages[0].downcast_ref::<RawDocBatch>().unwrap();
-        assert_eq!(&batch.docs[0], "2");
+        assert_eq!(batch.docs[0].doc, "2");
         Ok(())
     }
 }

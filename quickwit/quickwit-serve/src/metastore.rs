@@ -163,9 +163,8 @@ impl LocalMetastoreServer {
 
         ensure!(
             balance_channel
-                .wait_for(Duration::from_mins(5), |connections| {
-                    !connections.is_empty()
-                })
+                .wait_for(Duration::from_mins(5), |num_connections| num_connections
+                    > 0)
                 .await,
             "could not find any `{service}` node in the cluster"
         );

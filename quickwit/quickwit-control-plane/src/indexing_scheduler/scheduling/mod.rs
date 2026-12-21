@@ -232,22 +232,20 @@ pub(super) fn compute_max_num_shards_per_pipeline(
 pub(super) fn compute_max_num_shards_per_pipeline_for_load(
     load_per_shard: NonZeroU32,
 ) -> NonZeroU32 {
-    NonZeroU32::new(MAX_LOAD_PER_PIPELINE.cpu_millis() / load_per_shard.get()).unwrap_or_else(
-        || {
-            // We throttle shard at ingestion to ensure that a shard does not
-            // exceed 5MB/s.
-            //
-            // This value has been chosen to make sure that one full pipeline
-            // should always be able to handle the load of one shard.
-            //
-            // However it is possible for the system to take more than this
-            // when it is playing catch up.
-            //
-            // This is a transitory state, and not a problem per se.
-            warn!("load per shard is higher than `MAX_LOAD_PER_PIPELINE`");
-            NonZeroU32::MIN // also colloquially known as `1`
-        },
-    )
+    NonZeroU32::new(MAX_LOAD_PER_PIPELINE.cpu_millis() / load_per_shard).unwrap_or_else(|| {
+        // We throttle shard at ingestion to ensure that a shard does not
+        // exceed 5MB/s.
+        //
+        // This value has been chosen to make sure that one full pipeline
+        // should always be able to handle the load of one shard.
+        //
+        // However it is possible for the system to take more than this
+        // when it is playing catch up.
+        //
+        // This is a transitory state, and not a problem per se.
+        warn!("load per shard is higher than `MAX_LOAD_PER_PIPELINE`");
+        NonZeroU32::MIN // also colloquially known as `1`
+    })
 }
 
 // This converts a scheduling solution for a given node and a given source.

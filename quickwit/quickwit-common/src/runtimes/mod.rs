@@ -54,7 +54,7 @@ pub struct RuntimesConfig {
 
 impl RuntimesConfig {
     #[cfg(any(test, feature = "testsuite"))]
-    pub fn light_for_tests() -> RuntimesConfig {
+    pub fn light_for_test() -> RuntimesConfig {
         RuntimesConfig {
             num_threads_blocking: 1,
             num_threads_non_blocking: 1,
@@ -204,7 +204,7 @@ impl RuntimeType {
                 #[cfg(any(test, feature = "testsuite"))]
                 {
                     warn!("starting Tokio actor runtimes for tests");
-                    start_runtimes(RuntimesConfig::light_for_tests())
+                    start_runtimes(RuntimesConfig::light_for_test())
                 }
                 #[cfg(not(any(test, feature = "testsuite")))]
                 {

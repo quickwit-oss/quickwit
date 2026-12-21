@@ -13,20 +13,22 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use bytesize::ByteSize;
 use http::HeaderMap;
-use quickwit_common::fs::get_disk_size;
+use quickwit_common::fs::get_disk_info;
 use quickwit_common::net::{Host, find_private_ip, get_short_hostname};
 use quickwit_common::new_coolid;
 use quickwit_common::uri::Uri;
 use quickwit_proto::types::{AvailabilityZone, NodeId};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::{GrpcConfig, HealthConfig, MAX_GOSSIP_PROTOCOL_VERSION, RestConfig};
 use crate::config_value::ConfigValue;
@@ -63,12 +65,15 @@ fn default_extra_cluster_ids() -> ConfigValue<List, QW_EXTRA_CLUSTER_IDS> {
 }
 
 fn default_node_id() -> ConfigValue<String, QW_NODE_ID> {
+    // The node config is loaded more than once per process, so the fallback must be stable.
+    static FALLBACK_NODE_ID: OnceLock<String> = OnceLock::new();
+
     let node_id = match get_short_hostname() {
         Ok(short_hostname) => short_hostname,
         Err(error) => {
-            let node_id = new_coolid("node");
-            warn!(error=?error, "failed to determine hostname or hostname was invalid, falling back to random node ID `{}`", node_id);
-            node_id
+            let node_id = FALLBACK_NODE_ID.get_or_init(|| new_coolid("node"));
+            error!(%error, "failed to resolve a valid hostname: using random node ID `{node_id}`");
+            node_id.clone()
         }
     };
     ConfigValue::with_default(node_id)
@@ -511,16 +516,45 @@ impl ExpectedDiskUsage {
     }
 }
 
-fn validate_disk_usage(node_config: &NodeConfig) {
-    if let Some(volume_size) = get_disk_size(&node_config.data_dir_path) {
-        let expected_disk_usage = ExpectedDiskUsage::from_config(node_config);
-        if expected_disk_usage.total() > volume_size {
-            warn!(
-                ?volume_size,
-                ?expected_disk_usage,
-                "data dir volume too small"
-            );
+/// Lists the budgets by their config key, e.g. `indexer.split_store_max_num_bytes: 100.0 GiB`.
+impl fmt::Display for ExpectedDiskUsage {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        let budgets = [
+            (
+                "indexer.split_store_max_num_bytes",
+                self.split_store_max_num_bytes,
+            ),
+            ("ingest_api.max_queue_disk_usage", self.max_queue_disk_usage),
+            ("searcher.split_cache.max_num_bytes", self.split_cache),
+        ];
+        let mut separator = "";
+        for (config_key, budget_opt) in budgets {
+            if let Some(budget) = budget_opt {
+                write!(formatter, "{separator}{config_key}: {budget}")?;
+                separator = ", ";
+            }
         }
+        Ok(())
+    }
+}
+
+fn validate_disk_usage(node_config: &NodeConfig) {
+    let Some(disk_info) = get_disk_info(&node_config.data_dir_path) else {
+        return;
+    };
+    let expected_disk_usage = ExpectedDiskUsage::from_config(node_config);
+    let required_space = expected_disk_usage.total();
+
+    if required_space > disk_info.total_space {
+        warn!(
+            "data dir volume `{}` mounted at `{}` is too small for data dir `{}`: volume size {}, \
+             required {} ({expected_disk_usage})",
+            disk_info.name,
+            disk_info.mount_point.display(),
+            node_config.data_dir_path.display(),
+            disk_info.total_space,
+            required_space,
+        );
     }
 }
 
@@ -645,10 +679,7 @@ impl HealthConfigBuilder {
 }
 
 #[cfg(any(test, feature = "testsuite"))]
-pub fn node_config_for_tests_from_ports(
-    rest_listen_port: u16,
-    grpc_listen_port: u16,
-) -> NodeConfig {
+pub fn node_config_for_test_from_ports(rest_listen_port: u16, grpc_listen_port: u16) -> NodeConfig {
     let node_id = NodeId::from_str(&default_node_id().unwrap());
     let enabled_services = QuickwitService::default_services();
     let availability_zone = Some(AvailabilityZone::from("az-1"));
@@ -1991,6 +2022,34 @@ mod tests {
             !config
                 .enabled_services
                 .contains(&QuickwitService::Compactor)
+        );
+    }
+
+    #[test]
+    fn test_expected_disk_usage_display() {
+        let expected_disk_usage = ExpectedDiskUsage::default();
+        assert_eq!(expected_disk_usage.to_string(), "");
+
+        let expected_disk_usage = ExpectedDiskUsage {
+            split_store_max_num_bytes: Some(ByteSize::gib(100)),
+            max_queue_disk_usage: None,
+            split_cache: Some(ByteSize::gib(20)),
+        };
+        assert_eq!(
+            expected_disk_usage.to_string(),
+            "indexer.split_store_max_num_bytes: 100.0 GiB, searcher.split_cache.max_num_bytes: \
+             20.0 GiB"
+        );
+        assert_eq!(expected_disk_usage.total(), ByteSize::gib(120));
+
+        let expected_disk_usage = ExpectedDiskUsage {
+            split_store_max_num_bytes: None,
+            max_queue_disk_usage: Some(ByteSize::gib(4)),
+            split_cache: None,
+        };
+        assert_eq!(
+            expected_disk_usage.to_string(),
+            "ingest_api.max_queue_disk_usage: 4.0 GiB"
         );
     }
 }

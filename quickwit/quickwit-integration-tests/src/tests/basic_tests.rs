@@ -26,7 +26,7 @@ use crate::test_utils::{ClusterSandboxBuilder, ingest};
 
 #[tokio::test]
 async fn test_ui_redirect_on_get() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::build_and_start_standalone().await;
     let node_config = sandbox.node_configs.first().unwrap();
     let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
@@ -50,7 +50,7 @@ async fn test_ui_redirect_on_get() {
 
 #[tokio::test]
 async fn test_standalone_server() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::build_and_start_standalone().await;
     {
         // The indexing service should be running.
@@ -107,7 +107,7 @@ async fn test_standalone_server() {
 
 #[tokio::test]
 async fn test_multi_nodes_cluster_during_cluster_id_migration() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let mut cluster_config = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])
@@ -166,7 +166,7 @@ async fn test_multi_nodes_cluster_during_cluster_id_migration() {
 
 #[tokio::test]
 async fn test_multi_nodes_cluster() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])
