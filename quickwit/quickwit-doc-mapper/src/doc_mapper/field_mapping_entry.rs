@@ -271,7 +271,7 @@ pub struct QuickwitTextTokenizer(Cow<'static, str>);
 
 pub(crate) const DEFAULT_TOKENIZER_NAME: &str = "default";
 
-pub(crate) const RAW_TOKENIZER_NAME: &str = "raw";
+pub(crate) use quickwit_query::RAW_TOKENIZER_NAME;
 
 impl Default for QuickwitTextTokenizer {
     fn default() -> Self {
@@ -306,8 +306,8 @@ impl QuickwitTextNormalizer {
     /// Returns the name of the tokenizer, registered in the fast field normalizer manager.
     pub fn get_name(&self) -> &str {
         match self {
-            QuickwitTextNormalizer::Raw => "raw",
-            QuickwitTextNormalizer::Lowercase => "lowercase",
+            QuickwitTextNormalizer::Raw => quickwit_query::RAW_TOKENIZER_NAME,
+            QuickwitTextNormalizer::Lowercase => quickwit_query::LOWERCASE_TOKENIZER_NAME,
             QuickwitTextNormalizer::Verbatim => quickwit_query::VERBATIM_TOKENIZER_NAME,
         }
     }
@@ -680,7 +680,7 @@ pub struct QuickwitJsonOptions {
     pub expand_dots: bool,
     /// If true, the json object will be stored in columnar format.
     ///
-    /// Never uses the plain codec: it is rejected on deserialization.
+    /// WARNING: never use the plain codec, it is rejected on deserialization.
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_json_fast_field_options")]
     pub fast: FastFieldOptions,
