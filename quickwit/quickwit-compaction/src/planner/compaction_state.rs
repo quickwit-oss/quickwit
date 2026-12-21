@@ -29,6 +29,9 @@ use crate::planner::{PendingMerge, PendingOperations};
 use crate::{TaskId, source_uid_metrics_label};
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_mins(1);
+/// Compactors poll every `1s ± 250ms`. A peer that has not reported within this window is treated
+/// as stale so it cannot block assignment to live compactors.
+const COMPACTOR_PEER_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompactionPartitionKey {
@@ -66,6 +69,7 @@ pub struct CompactionState {
     in_flight: HashMap<TaskId, InFlightCompaction>,
     in_flight_split_ids: HashSet<SplitId>,
     pending_operations: PendingOperations,
+    compactors_with_free_slots: HashMap<NodeId, Instant>,
 }
 
 impl CompactionState {
@@ -181,8 +185,55 @@ impl CompactionState {
         }
     }
 
+    /// Records a compactor peer as having free slots (refreshing its liveness timestamp), or
+    /// removes it immediately when it reports or reaches zero available slots.
+    pub fn update_compactor_availability(&mut self, node_id: &NodeId, available_slots: u32) {
+        if available_slots > 0 {
+            self.compactors_with_free_slots
+                .insert(node_id.clone(), Instant::now());
+        } else {
+            self.compactors_with_free_slots.remove(node_id);
+        }
+    }
+
+    /// Counts currently tracked in-flight compaction tasks per compactor node.
+    pub fn in_flight_task_counts(&self) -> HashMap<&NodeId, usize> {
+        let mut counts: HashMap<&NodeId, usize> = HashMap::new();
+        for inflight in self.in_flight.values() {
+            *counts.entry(&inflight.node_id).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Returns the minimum in-flight task count among other live compactors that currently have
+    /// free slots.
+    pub fn min_other_eligible_peer_tasks(
+        &self,
+        node_id: &NodeId,
+        task_counts: &HashMap<&NodeId, usize>,
+    ) -> Option<usize> {
+        let now = Instant::now();
+        self.compactors_with_free_slots
+            .iter()
+            .filter(|(peer_id, last_seen)| {
+                *peer_id != node_id && now.duration_since(**last_seen) <= COMPACTOR_PEER_TTL
+            })
+            .map(|(peer_id, _)| task_counts.get(peer_id).copied().unwrap_or(0))
+            .min()
+    }
+
+    #[cfg(test)]
+    pub fn expire_compactor_peer(&mut self, node_id: &NodeId) {
+        if let Some(last_seen) = self.compactors_with_free_slots.get_mut(node_id) {
+            *last_seen = Instant::now() - COMPACTOR_PEER_TTL - Duration::from_secs(1);
+        }
+    }
+
     pub fn check_heartbeat_timeouts(&mut self) {
         let now = Instant::now();
+        self.compactors_with_free_slots
+            .retain(|_, last_seen| now.duration_since(*last_seen) <= COMPACTOR_PEER_TTL);
+
         let timed_out_task_ids: Vec<TaskId> = self
             .in_flight
             .iter()
@@ -200,6 +251,10 @@ impl CompactionState {
                 }
             }
         }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending_operations.is_empty()
     }
 
     /// Pops up to `count` pending merges for assignment, highest-priority first.
@@ -464,5 +519,21 @@ mod tests {
         let rest = state.pop_pending(100);
         assert_eq!(rest.len(), total_pending - 1);
         assert!(state.pending_operations.is_empty());
+    }
+
+    #[test]
+    fn test_check_heartbeat_timeouts_prunes_stale_compactor_peers() {
+        let mut state = CompactionState::default();
+        let live_peer = NodeId::from_str("worker-live");
+        let stale_peer = NodeId::from_str("worker-stale");
+
+        state.update_compactor_availability(&live_peer, 2);
+        state.update_compactor_availability(&stale_peer, 2);
+        state.expire_compactor_peer(&stale_peer);
+
+        state.check_heartbeat_timeouts();
+
+        assert!(state.compactors_with_free_slots.contains_key(&live_peer));
+        assert!(!state.compactors_with_free_slots.contains_key(&stale_peer));
     }
 }
