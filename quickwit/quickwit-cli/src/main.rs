@@ -21,7 +21,8 @@ use colored::Colorize;
 use quickwit_cli::checklist::RED_COLOR;
 use quickwit_cli::cli::{CliCommand, build_cli};
 use quickwit_cli::cloud_metadata::{
-    CloudMetadata, detect_cloud_metadata, is_cloud_metadata_detection_enabled,
+    CloudMetadata, detect_cloud_metadata, detect_cloud_metadata_from_dmi,
+    is_cloud_metadata_detection_enabled,
 };
 #[cfg(feature = "jemalloc")]
 use quickwit_cli::jemalloc::start_jemalloc_metrics_loop;
@@ -135,9 +136,18 @@ async fn main_impl() -> anyhow::Result<()> {
         } else {
             Ok(None)
         };
+    let dmi_fallback_opt: Option<CloudMetadata> =
+        if detect_cloud_metadata_enabled && !matches!(cloud_metadata_result, Ok(Some(_))) {
+            detect_cloud_metadata_from_dmi()
+        } else {
+            None
+        };
     let extra_attributes: Vec<(String, String)> = match &cloud_metadata_result {
         Ok(Some(cloud_metadata)) => cloud_metadata.resource_attributes(),
-        Ok(None) | Err(_) => Vec::new(),
+        Ok(None) | Err(_) => dmi_fallback_opt
+            .as_ref()
+            .map(CloudMetadata::resource_attributes)
+            .unwrap_or_default(),
     };
 
     let build_info = BuildInfo::get();
@@ -161,6 +171,9 @@ async fn main_impl() -> anyhow::Result<()> {
         Err(error) => {
             warn!(%error, "failed to detect cloud metadata");
         }
+    }
+    if let Some(cloud_metadata) = &dmi_fallback_opt {
+        info!(attributes=?cloud_metadata.resource_attributes(), "detected cloud metadata from DMI fallback");
     }
 
     let runtime_handle = tokio::runtime::Handle::current();

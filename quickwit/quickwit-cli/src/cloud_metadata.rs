@@ -253,6 +253,25 @@ fn last_path_segment(path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Fallback for AWS Nitro instances when IMDS is unreachable.
+pub fn detect_cloud_metadata_from_dmi() -> Option<CloudMetadata> {
+    let sys_vendor = std::fs::read_to_string("/sys/devices/virtual/dmi/id/sys_vendor").ok()?;
+    if sys_vendor.trim() != "Amazon EC2" {
+        return None;
+    }
+    let instance_type_opt = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
+        .ok()
+        .map(|product_name| product_name.trim().to_string())
+        .filter(|product_name| !product_name.is_empty());
+    Some(CloudMetadata {
+        provider: "aws",
+        region_opt: None,
+        availability_zone_opt: None,
+        instance_type_opt,
+        capacity_type_opt: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use wiremock::matchers::{header, method, path};
