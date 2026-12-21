@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use quickwit_actors::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, HEARTBEAT, Handler, Health, Inbox, Mailbox,
-    SpawnContext, Supervisable,
+    SpawnContext, Supervisable, TrySendError,
 };
 use quickwit_common::KillSwitch;
 use quickwit_common::io::{IoControls, Limiter};
@@ -37,7 +37,7 @@ use quickwit_proto::metastore::{
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
-use tracing::{debug, error, info, instrument};
+use tracing::{debug, error, info, instrument, warn};
 
 use super::merge_planner::RunFinalizeMergePolicyAndQuit;
 use super::{MergeExecutor, MergePlanner, MergeSplitDownloader, Packager};
@@ -114,6 +114,9 @@ pub struct MergePipeline {
     initial_immature_splits_opt: Option<Vec<SplitMetadata>>,
     // After it is set to true, we don't respawn pipeline actors if they fail.
     shutdown_initiated: bool,
+    // Set when `RunFinalizeMergePolicyAndQuit` could not fit into `MergePlanner`'s bounded inbox
+    // during shutdown and must be retried on subsequent `SuperviseLoop` ticks.
+    pending_finalize_merge_planner: bool,
 }
 
 #[async_trait]
@@ -160,6 +163,7 @@ impl MergePipeline {
             merge_planner_mailbox,
             initial_immature_splits_opt,
             shutdown_initiated: false,
+            pending_finalize_merge_planner: false,
         }
     }
 
@@ -368,6 +372,7 @@ impl MergePipeline {
     }
 
     async fn terminate(&mut self) {
+        self.pending_finalize_merge_planner = false;
         self.kill_switch.kill();
         if let Some(handles) = self.handles_opt.take() {
             tokio::join!(
@@ -378,6 +383,32 @@ impl MergePipeline {
                 handles.merge_uploader.kill(),
                 handles.merge_publisher.kill(),
             );
+        }
+    }
+
+    /// Attempts to enqueue `RunFinalizeMergePolicyAndQuit` without awaiting on `MergePlanner`'s
+    /// bounded, recycled mailbox.
+    ///
+    /// Because `MergePipeline` retains `merge_planner_inbox` across generations, the channel never
+    /// disconnects when `MergePlanner` exits. Awaiting `send_message` would therefore deadlock if
+    /// `MergePlanner` died or stalled with a full queue, preventing `SuperviseLoop` from running
+    /// `perform_health_check` and `terminate`.
+    fn try_send_finalize_merge_planner(&mut self) {
+        let Some(handles) = &self.handles_opt else {
+            self.pending_finalize_merge_planner = false;
+            return;
+        };
+        match handles
+            .merge_planner
+            .mailbox()
+            .try_send_message(RunFinalizeMergePolicyAndQuit)
+        {
+            Ok(_) | Err(TrySendError::Disconnected) => {
+                self.pending_finalize_merge_planner = false;
+            }
+            Err(TrySendError::Full(_)) => {
+                self.pending_finalize_merge_planner = true;
+            }
         }
     }
 
@@ -406,6 +437,13 @@ impl MergePipeline {
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
         let Some(handles) = self.handles_opt.as_mut() else {
+            if self.shutdown_initiated {
+                info!(
+                    index_uid=%self.params.pipeline_id.index_uid,
+                    "merge pipeline has no active actors after shutdown initiated, exiting"
+                );
+                return Err(ActorExitStatus::Success);
+            }
             return Ok(());
         };
         // While we check if the actor has terminated or not, we do not check for progress
@@ -417,6 +455,13 @@ impl MergePipeline {
             Health::Healthy => {}
             Health::FailureOrUnhealthy => {
                 self.terminate().await;
+                if self.shutdown_initiated {
+                    warn!(
+                        index_uid=%self.params.pipeline_id.index_uid,
+                        "merge pipeline failed after shutdown initiated, exiting without respawning"
+                    );
+                    return Err(ActorExitStatus::Success);
+                }
                 ctx.schedule_self_msg(*quickwit_actors::HEARTBEAT, Spawn { retry_count: 0 });
             }
             Health::Success => {
@@ -471,6 +516,9 @@ impl Handler<SuperviseLoop> for MergePipeline {
     ) -> Result<(), ActorExitStatus> {
         self.perform_observe().await;
         self.perform_health_check(ctx).await?;
+        if self.pending_finalize_merge_planner {
+            self.try_send_finalize_merge_planner();
+        }
         ctx.schedule_self_msg(SUPERVISE_LOOP_INTERVAL, supervise_loop_token);
         Ok(())
     }
@@ -484,6 +532,9 @@ impl Handler<FinishPendingMergesAndShutdownPipeline> for MergePipeline {
         _: FinishPendingMergesAndShutdownPipeline,
         _ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
+        if self.shutdown_initiated {
+            return Ok(());
+        }
         info!(index_uid=%self.params.pipeline_id.index_uid, "shutdown merge pipeline initiated");
         // From now on, we will not respawn the pipeline if it fails.
         self.shutdown_initiated = true;
@@ -493,23 +544,21 @@ impl Handler<FinishPendingMergesAndShutdownPipeline> for MergePipeline {
             //
             // As a result, the pipeline will naturally terminate
             // once all of the pending / ongoing merge operations are completed.
+            // `MergePublisher` uses an unbounded mailbox, so this cannot block.
             let _ = handles
                 .merge_publisher
                 .mailbox()
                 .send_message(DisconnectMergePlanner)
                 .await;
 
-            // We also initiate the merge planner finalization routine.
-            // Depending on the merge policy, it may emit a few more merge
-            // operations.
-            let _ = handles
-                .merge_planner
-                .mailbox()
-                .send_message(RunFinalizeMergePolicyAndQuit)
-                .await;
+            // Initiate the merge planner finalization routine without blocking on its bounded,
+            // recycled mailbox; if it is full, `SuperviseLoop` retries after checking health.
+            self.try_send_finalize_merge_planner();
         } else {
-            // we won't respawn the pipeline in the future, so there is nothing
-            // to do here.
+            // Return `Ok(())` rather than `Err(ActorExitStatus::Success)` so `.ask(...)` callers
+            // still receive their reply instead of `AskError::ProcessMessageError`. The next
+            // `SuperviseLoop` or pending `Spawn` tick exits cleanly with
+            // `ActorExitStatus::Success`.
         }
         Ok(())
     }
@@ -524,11 +573,15 @@ impl Handler<Spawn> for MergePipeline {
         spawn: Spawn,
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
-        if self.shutdown_initiated {
-            return Ok(());
-        }
         if self.handles_opt.is_some() {
             return Ok(());
+        }
+        if self.shutdown_initiated {
+            info!(
+                index_uid=%self.params.pipeline_id.index_uid,
+                "merge pipeline shutdown initiated before respawn, exiting"
+            );
+            return Err(ActorExitStatus::Success);
         }
         self.previous_generations_statistics.num_spawn_attempts = 1 + spawn.retry_count;
         if let Err(spawn_error) = self.spawn_pipeline(ctx).await {
@@ -569,54 +622,55 @@ pub struct MergePipelineParams {
 #[cfg(test)]
 mod tests {
     use std::ops::Bound;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use quickwit_actors::{ActorExitStatus, Universe};
+    use quickwit_actors::{ActorExitStatus, Command, Observe, Universe};
     use quickwit_common::ServiceStream;
     use quickwit_common::temp_dir::TempDirectory;
     use quickwit_doc_mapper::default_doc_mapper_for_test;
-    use quickwit_metastore::ListSplitsRequestExt;
+    use quickwit_metastore::{ListSplitsRequestExt, SplitMetadata};
     use quickwit_proto::indexing::MergePipelineId;
-    use quickwit_proto::metastore::{MetastoreServiceClient, MockMetastoreService};
-    use quickwit_proto::types::{IndexUid, NodeId};
+    use quickwit_proto::metastore::{
+        ListSplitsResponse, MetastoreError, MetastoreResult, MetastoreServiceClient,
+        MockMetastoreService,
+    };
+    use quickwit_proto::types::{IndexUid, NodeId, SplitId};
     use quickwit_storage::RamStorage;
+    use tokio::sync::{Notify, mpsc};
 
-    use super::{MergePipeline, MergePipelineParams};
+    use super::{FinishPendingMergesAndShutdownPipeline, MergePipeline, MergePipelineParams};
     use crate::IndexingSplitStore;
-    use crate::actors::{MergePlanner, Publisher};
-    use crate::merge_policy::default_merge_policy;
+    use crate::actors::{
+        MergeExecutor, MergePlanner, MergeSplitDownloader, Packager, Publisher, Uploader,
+    };
+    use crate::merge_policy::{MergeOperation, MergeSource, default_merge_policy};
+    use crate::models::NewSplits;
 
-    #[tokio::test]
-    async fn test_merge_pipeline_simple() -> anyhow::Result<()> {
-        let node_id = NodeId::from_str("test-node");
-        let index_uid = IndexUid::for_test("test-index", 0);
-        let source_id = "test-source".to_string();
+    fn assert_all_pipeline_actors_stopped(universe: &Universe) {
+        assert!(universe.get_one::<MergePlanner>().is_none());
+        assert!(universe.get_one::<MergeSplitDownloader>().is_none());
+        assert!(universe.get_one::<MergeExecutor>().is_none());
+        assert!(universe.get_one::<Packager>().is_none());
+        assert!(universe.get_one::<Uploader>().is_none());
+        assert!(universe.get_one::<Publisher>().is_none());
+        assert!(universe.get_one::<MergePipeline>().is_none());
+    }
+
+    fn make_test_pipeline_params(
+        universe: &Universe,
+        index_uid: IndexUid,
+        mock_metastore: MockMetastoreService,
+    ) -> MergePipelineParams {
         let pipeline_id = MergePipelineId {
-            index_uid: index_uid.clone(),
-            source_id,
-            node_id,
+            index_uid,
+            source_id: "test-source".to_string(),
+            node_id: NodeId::from_str("test-node"),
         };
-        let mut mock_metastore = MockMetastoreService::new();
-        mock_metastore
-            .expect_list_splits()
-            .times(1)
-            .withf(move |list_splits_request| {
-                let list_split_query = list_splits_request.deserialize_list_splits_query().unwrap();
-                assert_eq!(list_split_query.index_uids, Some(vec![index_uid.clone()]));
-                assert_eq!(
-                    list_split_query.split_states,
-                    vec![quickwit_metastore::SplitState::Published]
-                );
-                let Bound::Excluded(_) = list_split_query.mature else {
-                    panic!("expected `Bound::Excluded`");
-                };
-                true
-            })
-            .returning(|_| Ok(ServiceStream::empty()));
-        let universe = Universe::with_accelerated_time();
         let storage = Arc::new(RamStorage::default());
-        let split_store = IndexingSplitStore::create_without_local_store_for_test(storage.clone());
-        let pipeline_params = MergePipelineParams {
+        let split_store = IndexingSplitStore::create_without_local_store_for_test(storage);
+        MergePipelineParams {
             pipeline_id,
             doc_mapper: Arc::new(default_doc_mapper_for_test()),
             indexing_directory: TempDirectory::for_test(),
@@ -628,12 +682,40 @@ mod tests {
             max_concurrent_split_uploads: 2,
             merge_io_throughput_limiter_opt: None,
             event_broker: Default::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_simple() -> anyhow::Result<()> {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let expected_index_uid = index_uid.clone();
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_list_splits()
+            .times(1)
+            .withf(move |list_splits_request| {
+                let list_split_query = list_splits_request.deserialize_list_splits_query().unwrap();
+                assert_eq!(
+                    list_split_query.index_uids,
+                    Some(vec![expected_index_uid.clone()])
+                );
+                assert_eq!(
+                    list_split_query.split_states,
+                    vec![quickwit_metastore::SplitState::Published]
+                );
+                let Bound::Excluded(_) = list_split_query.mature else {
+                    panic!("expected `Bound::Excluded`");
+                };
+                true
+            })
+            .returning(|_| Ok(ServiceStream::empty()));
+        let universe = Universe::with_accelerated_time();
+        let pipeline_params = make_test_pipeline_params(&universe, index_uid, mock_metastore);
         let pipeline = MergePipeline::new(pipeline_params, None, universe.spawn_ctx());
         let _merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
         let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
         pipeline_mailbox
-            .ask(super::FinishPendingMergesAndShutdownPipeline)
+            .ask(FinishPendingMergesAndShutdownPipeline)
             .await
             .unwrap();
 
@@ -647,6 +729,294 @@ mod tests {
         assert!(universe.get_one::<MergePlanner>().is_none());
         assert!(universe.get_one::<Publisher>().is_none());
         assert!(universe.get_one::<MergePipeline>().is_none());
+
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_shutdown_during_initial_spawn_retry() -> anyhow::Result<()> {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore.expect_list_splits().times(1).returning(|_| {
+            Err(MetastoreError::Internal {
+                message: "transient error".to_string(),
+                cause: "injected failure".to_string(),
+            })
+        });
+        let universe = Universe::with_accelerated_time();
+        let pipeline_params = make_test_pipeline_params(&universe, index_uid, mock_metastore);
+        let pipeline = MergePipeline::new(pipeline_params, None, universe.spawn_ctx());
+        let _merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
+        let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pipeline_mailbox.ask(FinishPendingMergesAndShutdownPipeline),
+        )
+        .await
+        .expect("shutdown ask should not block")
+        .unwrap();
+
+        let (pipeline_exit_status, pipeline_statistics) =
+            tokio::time::timeout(Duration::from_secs(5), pipeline_handle.join())
+                .await
+                .expect("merge pipeline should exit instead of deadlocking during spawn retry");
+        assert_eq!(pipeline_statistics.generation, 0);
+        assert_eq!(pipeline_statistics.num_spawn_attempts, 1);
+        assert!(matches!(pipeline_exit_status, ActorExitStatus::Success));
+        assert_all_pipeline_actors_stopped(&universe);
+
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_shutdown_during_failure_backoff() -> anyhow::Result<()> {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let reached_third_spawn = Arc::new(Notify::new());
+        let (stream_tx, stream_rx) = mpsc::channel::<MetastoreResult<ListSplitsResponse>>(1);
+        let stream_rx = Arc::new(Mutex::new(Some(stream_rx)));
+
+        let mut mock_metastore = MockMetastoreService::new();
+        let call_count_clone = call_count.clone();
+        let reached_third_spawn_clone = reached_third_spawn.clone();
+        let stream_rx_clone = stream_rx.clone();
+        // Fail attempts #1 (`retry_count=0`, 1s backoff) and #2 (`retry_count=1`, 2s backoff),
+        // then hold attempt #3 (`retry_count=2`) open until shutdown is enqueued. The active
+        // `Spawn` message `Envelope` (and then the queued `FinishPendingMergesAndShutdownPipeline`
+        // `Envelope`) holds a `NoAdvanceTimeGuard`, so simulated time cannot advance past shutdown.
+        // When attempt #3 then fails, it schedules `Spawn { retry_count: 3 }` in 4s while the 1s
+        // `SuperviseLoop` tick fires first and exits via `perform_health_check`.
+        mock_metastore
+            .expect_list_splits()
+            .times(3)
+            .returning(move |_| {
+                let attempt = call_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt < 3 {
+                    return Err(MetastoreError::Internal {
+                        message: "transient error".to_string(),
+                        cause: "injected failure".to_string(),
+                    });
+                }
+                let rx = stream_rx_clone
+                    .lock()
+                    .expect("stream_rx mutex should not be poisoned")
+                    .take()
+                    .expect("attempt #3 should only run once");
+                reached_third_spawn_clone.notify_one();
+                Ok(ServiceStream::from(rx))
+            });
+
+        let universe = Universe::with_accelerated_time();
+        let pipeline_params = make_test_pipeline_params(&universe, index_uid, mock_metastore);
+        let pipeline = MergePipeline::new(pipeline_params, None, universe.spawn_ctx());
+        let _merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
+        let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
+
+        tokio::time::timeout(Duration::from_secs(5), reached_third_spawn.notified())
+            .await
+            .expect("merge pipeline should reach third spawn attempt");
+
+        let shutdown_reply = pipeline_mailbox
+            .send_message(FinishPendingMergesAndShutdownPipeline)
+            .await
+            .unwrap();
+        stream_tx
+            .send(Err(MetastoreError::Internal {
+                message: "transient error".to_string(),
+                cause: "injected failure".to_string(),
+            }))
+            .await
+            .unwrap();
+        drop(stream_tx);
+
+        tokio::time::timeout(Duration::from_secs(5), shutdown_reply)
+            .await
+            .expect("shutdown ask should not block")
+            .unwrap();
+
+        let (pipeline_exit_status, pipeline_statistics) =
+            tokio::time::timeout(Duration::from_secs(5), pipeline_handle.join())
+                .await
+                .expect("merge pipeline should exit instead of deadlocking in failure backoff");
+        assert_eq!(pipeline_statistics.generation, 0);
+        assert_eq!(pipeline_statistics.num_spawn_attempts, 3);
+        assert!(matches!(pipeline_exit_status, ActorExitStatus::Success));
+        assert_all_pipeline_actors_stopped(&universe);
+
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_shutdown_on_actor_failure() -> anyhow::Result<()> {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore.expect_list_splits().times(0);
+        let universe = Universe::with_accelerated_time();
+        let pipeline_params = make_test_pipeline_params(&universe, index_uid, mock_metastore);
+        let pipeline = MergePipeline::new(pipeline_params, Some(Vec::new()), universe.spawn_ctx());
+        let merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
+        let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
+        pipeline_handle.process_pending_and_observe().await;
+
+        // Ensure MergePlanner has drained its initial `PlanMerge` message from its Bounded(1)
+        // queue before pausing it.
+        merge_planner_mailbox.ask(Observe).await.unwrap();
+
+        // Pause the merge planner so RunFinalizeMergePolicyAndQuit does not exit
+        // the pipeline cleanly before the downloader fails.
+        merge_planner_mailbox
+            .send_message_with_high_priority(Command::Pause)
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pipeline_mailbox.ask(FinishPendingMergesAndShutdownPipeline),
+        )
+        .await
+        .expect("shutdown ask should not block")
+        .unwrap();
+
+        let downloader_mailbox = universe
+            .get_one::<MergeSplitDownloader>()
+            .expect("merge split downloader should be running");
+        let missing_split = SplitMetadata {
+            split_id: SplitId::new(),
+            ..Default::default()
+        };
+        let failing_merge = MergeOperation::new_merge_operation(vec![missing_split]);
+        downloader_mailbox
+            .send_message(MergeSource::Operation(failing_merge))
+            .await
+            .unwrap();
+
+        let (pipeline_exit_status, pipeline_statistics) =
+            tokio::time::timeout(Duration::from_secs(5), pipeline_handle.join())
+                .await
+                .expect("merge pipeline should exit instead of deadlocking after actor failure");
+        assert_eq!(pipeline_statistics.generation, 1);
+        assert_eq!(pipeline_statistics.num_spawn_attempts, 1);
+        assert!(matches!(pipeline_exit_status, ActorExitStatus::Success));
+        assert_all_pipeline_actors_stopped(&universe);
+
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_shutdown_when_actor_failed_with_full_planner_queue()
+    -> anyhow::Result<()> {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore.expect_list_splits().times(0);
+        let universe = Universe::with_accelerated_time();
+        let pipeline_params = make_test_pipeline_params(&universe, index_uid, mock_metastore);
+        let pipeline = MergePipeline::new(pipeline_params, Some(Vec::new()), universe.spawn_ctx());
+        let merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
+        let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
+        pipeline_handle.process_pending_and_observe().await;
+
+        merge_planner_mailbox.ask(Observe).await.unwrap();
+        merge_planner_mailbox
+            .send_message_with_high_priority(Command::Pause)
+            .unwrap();
+        merge_planner_mailbox
+            .try_send_message(NewSplits {
+                new_splits: Vec::new(),
+            })
+            .expect("merge planner bounded(1) queue should have space");
+
+        let downloader_mailbox = universe
+            .get_one::<MergeSplitDownloader>()
+            .expect("merge split downloader should be running");
+        let missing_split = SplitMetadata {
+            split_id: SplitId::new(),
+            ..Default::default()
+        };
+        let failing_merge = MergeOperation::new_merge_operation(vec![missing_split]);
+        downloader_mailbox
+            .send_message(MergeSource::Operation(failing_merge))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while universe.get_one::<MergeSplitDownloader>().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("merge split downloader should fail");
+
+        // The unread `NewSplits` envelope in `merge_planner_inbox` holds a `NoAdvanceTimeGuard`
+        // until `MergePipeline` drops the recycled inbox on exit, so `SuperviseLoop` fires after
+        // ~1s real time instead of fast-forwarding ahead of shutdown.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pipeline_mailbox.ask(FinishPendingMergesAndShutdownPipeline),
+        )
+        .await
+        .expect("shutdown ask should not deadlock on a full dead MergePlanner queue")
+        .unwrap();
+
+        let (pipeline_exit_status, pipeline_statistics) =
+            tokio::time::timeout(Duration::from_secs(5), pipeline_handle.join())
+                .await
+                .expect("merge pipeline should exit instead of deadlocking after actor failure");
+        assert_eq!(pipeline_statistics.generation, 1);
+        assert_eq!(pipeline_statistics.num_spawn_attempts, 1);
+        assert!(matches!(pipeline_exit_status, ActorExitStatus::Success));
+        assert_all_pipeline_actors_stopped(&universe);
+
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_shutdown_retries_finalize_when_planner_queue_full()
+    -> anyhow::Result<()> {
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore.expect_list_splits().times(0);
+        let universe = Universe::with_accelerated_time();
+        let pipeline_params = make_test_pipeline_params(&universe, index_uid, mock_metastore);
+        let pipeline = MergePipeline::new(pipeline_params, Some(Vec::new()), universe.spawn_ctx());
+        let merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
+        let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
+        pipeline_handle.process_pending_and_observe().await;
+
+        merge_planner_mailbox.ask(Observe).await.unwrap();
+        merge_planner_mailbox
+            .send_message_with_high_priority(Command::Pause)
+            .unwrap();
+        merge_planner_mailbox
+            .try_send_message(NewSplits {
+                new_splits: Vec::new(),
+            })
+            .expect("merge planner bounded(1) queue should have space");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pipeline_mailbox.ask(FinishPendingMergesAndShutdownPipeline),
+        )
+        .await
+        .expect("shutdown ask should not block while MergePlanner queue is full")
+        .unwrap();
+
+        // Once the healthy MergePlanner resumes and drains its queued message, SuperviseLoop
+        // should deliver `RunFinalizeMergePolicyAndQuit` and shut the pipeline down cleanly.
+        merge_planner_mailbox
+            .send_message_with_high_priority(Command::Resume)
+            .unwrap();
+
+        let (pipeline_exit_status, pipeline_statistics) =
+            tokio::time::timeout(Duration::from_secs(5), pipeline_handle.join())
+                .await
+                .expect("merge pipeline should finish finalizing after planner queue drains");
+        assert_eq!(pipeline_statistics.generation, 1);
+        assert_eq!(pipeline_statistics.num_spawn_attempts, 1);
+        assert!(matches!(pipeline_exit_status, ActorExitStatus::Success));
+        assert_all_pipeline_actors_stopped(&universe);
 
         universe.assert_quit().await;
         Ok(())
