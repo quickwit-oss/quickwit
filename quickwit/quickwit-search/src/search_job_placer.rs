@@ -328,12 +328,8 @@ impl SearchJobPlacer {
         // splits on small queries spread evenly across nodes.
         let large_split_threshold = target_load / 2;
         jobs.sort_unstable_by_key(|job| {
-            let cost = job.cost();
-            if cost >= large_split_threshold {
-                (0u8, Reverse(cost), split_placement_hash(job.split_id()))
-            } else {
-                (1u8, Reverse(0), split_placement_hash(job.split_id()))
-            }
+            let priority_cost = (job.cost() >= large_split_threshold).then_some(job.cost());
+            (Reverse(priority_cost), split_placement_hash(job.split_id()))
         });
 
         for job in jobs {
