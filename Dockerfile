@@ -46,7 +46,7 @@ RUN rustup toolchain install
 
 RUN echo "Building workspace with feature(s) '$CARGO_FEATURES' and profile '$CARGO_PROFILE'" \
     && RUSTFLAGS="--cfg tokio_unstable" \
-    cargo build \
+    cargo build --locked \
     -p quickwit-cli \
     --features $CARGO_FEATURES \
     --bin quickwit \
