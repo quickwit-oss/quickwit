@@ -63,13 +63,12 @@ const MAX_STATUS_CHECK_STALL: Duration =
 /// Re-randomizing on every tick prevents compactors from synchronizing with
 /// planner's periodic metastore scan.
 fn next_status_check_delay() -> Duration {
-    let min_delay_ms = CHECK_PIPELINE_STATUSES_INTERVAL
-        .saturating_sub(CHECK_PIPELINE_STATUSES_MAX_JITTER)
-        .as_millis() as u64;
-    let max_delay_ms = CHECK_PIPELINE_STATUSES_INTERVAL
-        .saturating_add(CHECK_PIPELINE_STATUSES_MAX_JITTER)
-        .as_millis() as u64;
-    Duration::from_millis(rand::rng().random_range(min_delay_ms..=max_delay_ms))
+    debug_assert!(CHECK_PIPELINE_STATUSES_MAX_JITTER < CHECK_PIPELINE_STATUSES_INTERVAL);
+    let min_delay =
+        CHECK_PIPELINE_STATUSES_INTERVAL.saturating_sub(CHECK_PIPELINE_STATUSES_MAX_JITTER);
+    let max_delay =
+        CHECK_PIPELINE_STATUSES_INTERVAL.saturating_add(CHECK_PIPELINE_STATUSES_MAX_JITTER);
+    rand::rng().random_range(min_delay..=max_delay)
 }
 
 #[derive(Debug)]
@@ -594,7 +593,7 @@ mod tests {
         for delay in &samples {
             assert!(
                 *delay >= min_expected && *delay <= max_expected,
-                "delay {delay:?} outside [{min_expected:?}, {max_expected:?}]"
+                "delay {delay:?} should be within [{min_expected:?}, {max_expected:?}]"
             );
         }
         let min_observed = *samples.iter().min().unwrap();

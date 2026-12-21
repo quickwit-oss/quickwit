@@ -109,7 +109,6 @@ impl PendingOperations {
         Some(pending)
     }
 
-    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.inner.len()
     }

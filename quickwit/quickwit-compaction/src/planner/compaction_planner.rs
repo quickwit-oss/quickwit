@@ -245,19 +245,12 @@ impl CompactionPlanner {
         if available_slots == 0 || !self.state.has_pending() {
             return Vec::new();
         }
-        let task_counts = self.state.in_flight_task_counts();
-        let min_other_tasks = self
-            .state
-            .min_other_eligible_peer_tasks(node_id, &task_counts);
-        let node_tasks = task_counts.get(node_id).copied().unwrap_or(0);
-
-        // Assign up to the lightest live peer's task count (+1) so scan bursts spread evenly across
-        // compactors.
-        let max_tasks = match min_other_tasks {
-            Some(min_other) if node_tasks > min_other => 0,
-            Some(min_other) => (min_other - node_tasks + 1).min(available_slots as usize),
-            None => available_slots as usize,
-        };
+        // Assign up to the lightest live compactor's task count (+1) so scan bursts spread evenly
+        // across compactors.
+        let max_tasks = self.state.max_tasks_for_compactor(node_id, available_slots);
+        if max_tasks == 0 {
+            return Vec::new();
+        }
         let pending_merge_ops = self.state.pop_pending(max_tasks);
         let mut assignments = Vec::with_capacity(pending_merge_ops.len());
 
@@ -711,8 +704,7 @@ mod tests {
         let node_id = NodeId::from_str("worker-1");
 
         // Zero available slots yields no assignments.
-        let assignments = planner.assign_tasks(&node_id, 0);
-        assert!(assignments.is_empty());
+        assert!(planner.assign_tasks(&node_id, 0).is_empty());
 
         // Request only 1 slot.
         let assignments = planner.assign_tasks(&node_id, 1);
@@ -778,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_assign_tasks_ignores_full_and_stale_peers() {
+    async fn test_assign_tasks_ignores_full_and_stale_compactors() {
         // 4 splits with merge_factor=2 produces 2 merge operations.
         let (mut planner, _) = planner_with_pending_merges(&["s1", "s2", "s3", "s4"]).await;
         let worker_a = NodeId::from_str("worker-a");
@@ -795,7 +787,7 @@ mod tests {
         planner
             .state
             .update_compactor_availability(&worker_stale, 4);
-        planner.state.expire_compactor_peer(&worker_stale);
+        planner.state.expire_compactor(&worker_stale);
 
         // Neither worker-full (0 available slots) nor worker-stale (past TTL) blocks worker-a.
         assert_eq!(planner.assign_tasks(&worker_a, 4).len(), 2);
