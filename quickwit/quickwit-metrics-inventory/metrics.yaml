@@ -210,6 +210,10 @@ quickwit_control_plane_shards:
   module: quickwit_control_plane::metrics
   kind: gauge
   description: Number of open and closed shards tracked by the ingest controller
+quickwit_directories_caching_directory_whole_file_reads_total:
+  module: quickwit_directories::whole_file_read
+  kind: counter
+  description: 'Async cache misses on files eligible to whole-file reads, by outcome: `widened`, `joined` (served by another whole-file read) and `memory_unavailable` (read the requested range only).'
 quickwit_feuer_admission_filter_total:
   module: quickwit_storage::storage_cache::metrics::declarations
   kind: counter

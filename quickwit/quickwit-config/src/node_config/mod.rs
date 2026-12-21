@@ -480,6 +480,13 @@ pub struct SearcherConfig {
     /// Shared directory for storage, partial-request, and predicate cache files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_cache_directory: Option<PathBuf>,
+    /// Split files of at most this size, with an extension in `whole_file_fetch_extensions`, are
+    /// fetched whole on their first cache miss, so that the `storage_cache` serves later reads of
+    /// the file from a single entry. Only active with the `storage_cache`. `0` disables it.
+    /// Capped by [`SearcherConfig::effective_whole_file_fetch_max_size`].
+    pub whole_file_fetch_max_size: ByteSize,
+    /// Extensions (without the dot) of the split files eligible to whole-file fetches.
+    pub whole_file_fetch_extensions: Vec<String>,
     #[serde(default = "SearcherConfig::default_request_timeout_secs")]
     request_timeout_secs: NonZeroU64,
     #[serde(default = "SearcherConfig::default_request_timeout_secs")]
@@ -767,6 +774,11 @@ impl Default for SearcherConfig {
             split_cache: None,
             storage_cache: None,
             storage_cache_directory: None,
+            whole_file_fetch_max_size: ByteSize::mib(32),
+            // Doc store files are excluded: only the top hits are read from them.
+            whole_file_fetch_extensions: ["term", "idx", "pos", "fast", "fieldnorm"]
+                .map(String::from)
+                .to_vec(),
             request_timeout_secs: Self::default_request_timeout_secs(),
             leaf_request_timeout_secs: Self::default_request_timeout_secs(),
             storage_timeout_policy: None,
@@ -805,6 +817,15 @@ impl SearcherConfig {
                 .max(quarter_budget.min(DEFAULT_WARMUP_SINGLE_SPLIT_MAX_ALLOCATION_CAP))
         }
     }
+    /// `whole_file_fetch_max_size`, capped to half of the per-split warmup memory, which is the
+    /// most whole-file fetches can reserve (see `SplitWarmupMemory::try_reserve_optional_memory`).
+    pub fn effective_whole_file_fetch_max_size(&self) -> ByteSize {
+        let half_split_max_allocation =
+            ByteSize(self.effective_warmup_single_split_max_allocation().as_u64() / 2);
+        self.whole_file_fetch_max_size
+            .min(half_split_max_allocation)
+    }
+
     fn validate_warmup_memory(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.warmup_single_split_initial_allocation <= self.warmup_memory_budget,
@@ -871,6 +892,13 @@ impl SearcherConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         self.validate_warmup_memory()?;
+        for extension in &self.whole_file_fetch_extensions {
+            ensure!(
+                !extension.is_empty() && !extension.starts_with('.'),
+                "whole_file_fetch_extensions must not be empty or start with a dot, got \
+                 `{extension}`"
+            );
+        }
         if let Some(directory) = &self.storage_cache_directory {
             ensure!(
                 !directory.as_os_str().is_empty(),
@@ -1847,6 +1875,36 @@ mod tests {
                 ByteSize::mb(300),
                 ByteSize::mb(200)
             )
+        );
+    }
+
+    #[test]
+    fn test_searcher_config_whole_file_fetch() {
+        let config: SearcherConfig = serde_yaml::from_str(
+            "whole_file_fetch_max_size: 8MiB\nwhole_file_fetch_extensions: [fast]",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.effective_whole_file_fetch_max_size(),
+            ByteSize::mib(8)
+        );
+        assert_eq!(config.whole_file_fetch_extensions, ["fast"]);
+
+        let dotted_config: SearcherConfig =
+            serde_yaml::from_str("whole_file_fetch_extensions: [.fast]").unwrap();
+        dotted_config.validate().unwrap_err();
+
+        // Capped to half of the per-split warmup memory, without failing the validation.
+        let small_split_config = SearcherConfig {
+            warmup_single_split_initial_allocation: ByteSize::mb(50),
+            warmup_single_split_max_allocation: Some(ByteSize::mb(50)),
+            ..Default::default()
+        };
+        small_split_config.validate().unwrap();
+        assert_eq!(
+            small_split_config.effective_whole_file_fetch_max_size(),
+            ByteSize::mb(25)
         );
     }
 
