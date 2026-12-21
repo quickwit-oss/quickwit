@@ -40,7 +40,7 @@ async fn test_in_memory_indexing() {
         assert!(status.success(), "in-memory indexing test failed: {status}");
         return;
     }
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::build_and_start_standalone().await;
     let client = sandbox.rest_client(QuickwitService::Indexer);
     let index_id = "in-memory-index";

@@ -589,7 +589,7 @@ async fn test_update_doc_mapping_add_field_on_strict() {
 #[ignore]
 // TODO(#5738)
 async fn test_update_doc_validation() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let index_id = "update-doc-validation";
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([

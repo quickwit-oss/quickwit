@@ -128,6 +128,7 @@ impl OpendalStorage {
         cfg: opendal::services::Gcs,
         http_transport: opendal::HttpTransporter,
     ) -> Result<Self, StorageResolverError> {
+        opendal::install_default();
         let ctx = opendal::OperationContext::new().with_http_transport(http_transport);
         let base = Operator::new(cfg)?.with_context(ctx);
         let op_write = base

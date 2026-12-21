@@ -719,7 +719,7 @@ impl S3CompatibleObjectStorage {
             .send()
             .await
             // Count failed attempts per attempt (this method is re-invoked by `aws_retry` on each
-            // retry), labeled by error class so rate limiting (class="throttled") can be measured
+            // retry), labeled by error class so rate limiting (class="throttling") can be measured
             // independently of other transient failures.
             .inspect_err(|error| {
                 counter!(

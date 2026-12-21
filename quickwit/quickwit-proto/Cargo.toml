@@ -15,7 +15,6 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 bytestring = { workspace = true }
-futures = { workspace = true, optional = true }
 hex = { workspace = true  }
 http = { workspace = true }
 mockall = { workspace = true, optional = true }
@@ -44,7 +43,6 @@ quickwit-actors = { workspace = true }
 quickwit-common = { workspace = true }
 
 [dev-dependencies]
-futures = { workspace = true }
 mockall = { workspace = true }
 
 [build-dependencies]
@@ -57,4 +55,4 @@ quickwit-codegen = { workspace = true }
 
 [features]
 postgres = ["sea-query", "sqlx"]
-testsuite = ["mockall", "futures"]
+testsuite = ["mockall"]

@@ -132,11 +132,19 @@ jobs:
         run: DOCKER_SERVICES=azurite,fake-gcs-server,pulsar make docker-compose-up
 
       - name: Install Rust
-        run: rustup toolchain install
+        run: |
+          # The runner image can ship a broken install of the pinned toolchain that rustup
+          # fails to add components to, so always install it from scratch.
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          test -n "$toolchain"
+          # Timestamps tell where a leftover install comes from.
+          find "$HOME/.rustup/toolchains" -maxdepth 2 -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n'
+          rustup toolchain uninstall "$toolchain"
+          rustup toolchain install
         working-directory: ./quickwit
 
       - name: Install cargo-llvm-cov, cargo-nextest, and protoc
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov,nextest,protoc
 

@@ -38,7 +38,7 @@ use quickwit_rest_client::models::IngestSource;
 use quickwit_rest_client::rest_client::{
     CommitType, DEFAULT_BASE_URL, QuickwitClient, QuickwitClientBuilder,
 };
-use quickwit_serve::tcp_listener::for_tests::TestTcpListenerResolver;
+use quickwit_serve::tcp_listener::for_test::TestTcpListenerResolver;
 use quickwit_serve::{
     ListSplitsQueryParams, RestIngestResponse, SearchRequestQueryString, serve_quickwit,
 };
@@ -302,7 +302,7 @@ impl ClusterSandbox {
     fn spawn_node(&mut self, config: NodeConfig, services: HashSet<QuickwitService>) {
         let mut shutdown_handle = NodeShutdownHandle::new(config.node_id.clone(), services.clone());
         let shutdown_signal = shutdown_handle.shutdown_signal();
-        let runtimes_config = RuntimesConfig::light_for_tests();
+        let runtimes_config = RuntimesConfig::light_for_test();
         let join_handle = tokio::spawn({
             let node_id = config.node_id.clone();
             let metastore_resolver = self.metastore_resolver.clone();

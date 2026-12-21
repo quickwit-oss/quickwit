@@ -25,9 +25,10 @@ use quickwit_cli::jemalloc::start_jemalloc_metrics_loop;
 use quickwit_cli::metrics::register_build_info_metric;
 #[cfg(target_os = "linux")]
 use quickwit_cli::proc_io::start_proc_io_metrics_loop;
-use quickwit_cli::{busy_detector, install_default_crypto_provider};
+use quickwit_cli::{busy_detector, install_default_crypto_provider, load_node_resource_attributes};
 use quickwit_common::runtimes::metrics::register_runtime;
 use quickwit_serve::{BuildInfo, EnvFilterReloadFn};
+use quickwit_telemetry_exporters::{NodeResourceAttributes, TelemetryResource};
 use tracing::error;
 
 #[cfg(feature = "tokio-console")]
@@ -83,7 +84,7 @@ fn parse_cli_command() -> (CliCommand, bool) {
 }
 
 fn init_telemetry(
-    service_version: &str,
+    resource: &TelemetryResource,
     level: tracing::Level,
     ansi_colors: bool,
 ) -> anyhow::Result<(
@@ -94,7 +95,7 @@ fn init_telemetry(
     {
         if quickwit_common::get_bool_from_env(QW_ENABLE_TOKIO_CONSOLE_ENV_KEY, false) {
             let telemetry_handle =
-                quickwit_telemetry_exporters::init_meter_provider_only(service_version)?;
+                quickwit_telemetry_exporters::init_meter_provider_only(resource)?;
             console_subscriber::init();
             return Ok((
                 telemetry_handle,
@@ -110,7 +111,7 @@ fn init_telemetry(
     let (registry, env_filter_reload_fn) =
         quickwit_telemetry_exporters::default_tracing_registry(level, ansi_colors)?;
 
-    let telemetry_handle = quickwit_telemetry_exporters::init_telemetry(service_version, registry)?;
+    let telemetry_handle = quickwit_telemetry_exporters::init_telemetry(resource, registry)?;
     Ok((telemetry_handle, env_filter_reload_fn))
 }
 
@@ -119,12 +120,17 @@ async fn main_impl() -> anyhow::Result<()> {
 
     install_default_crypto_provider();
 
+    let node_resource_attributes_opt: Option<NodeResourceAttributes> =
+        load_node_resource_attributes(&command).await;
+
     let build_info = BuildInfo::get();
-    let (telemetry_handle, env_filter_reload_fn) = init_telemetry(
-        &build_info.version,
-        command.default_log_level(),
-        ansi_colors,
-    )?;
+    let resource = TelemetryResource {
+        service_version: build_info.version.clone(),
+        node_attributes_opt: node_resource_attributes_opt,
+        extra_attributes: Vec::new(),
+    };
+    let (telemetry_handle, env_filter_reload_fn) =
+        init_telemetry(&resource, command.default_log_level(), ansi_colors)?;
     register_build_info_metric(build_info);
 
     let runtime_handle = tokio::runtime::Handle::current();

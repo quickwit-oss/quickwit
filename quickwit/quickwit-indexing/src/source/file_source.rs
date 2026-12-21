@@ -271,7 +271,7 @@ mod tests {
     }
 
     async fn aux_test_file_source_several_batch(gzip: bool) {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let (doc_processor_mailbox, doc_processor_inbox) =
             universe.create_test_mailbox::<DocProcessor>();
@@ -334,7 +334,7 @@ mod tests {
     }
 
     async fn aux_test_file_source_resume_from_checkpoint(gzip: bool) {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let (doc_processor_mailbox, doc_processor_inbox) =
             universe.create_test_mailbox::<DocProcessor>();

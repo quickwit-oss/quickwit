@@ -872,7 +872,6 @@ mod tests {
             &Uri::for_test("s3://my-index"),
         )
         .unwrap_err();
-        println!("{parsing_config_error:?}");
         assert!(
             parsing_config_error
                 .root_cause()
