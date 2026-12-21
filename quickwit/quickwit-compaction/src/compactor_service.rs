@@ -60,9 +60,8 @@ const CHECK_PIPELINE_STATUSES_MAX_JITTER: Duration = Duration::from_millis(250);
 const MAX_STATUS_CHECK_STALL: Duration =
     Duration::from_secs(CHECK_PIPELINE_STATUSES_INTERVAL.as_secs() * 5);
 
-/// Re-randomizing on every tick prevents compactors from synchronizing into a convoy behind the
-/// planner's periodic metastore scan and racing in fixed network-RTT order across availability
-/// zones.
+/// Re-randomizing on every tick prevents compactors from synchronizing with
+/// planner's periodic metastore scan.
 fn next_status_check_delay() -> Duration {
     let min_delay_ms = CHECK_PIPELINE_STATUSES_INTERVAL
         .saturating_sub(CHECK_PIPELINE_STATUSES_MAX_JITTER)
