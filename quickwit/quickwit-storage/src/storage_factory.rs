@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,6 +20,10 @@ use quickwit_common::uri::Uri;
 use quickwit_config::StorageBackend;
 
 use crate::{Storage, StorageResolverError};
+
+/// Maximum number of per-URI [`crate::DebouncedStorage`] instances cached by a
+/// [`StorageFactory`].
+pub(crate) const STORAGE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
 /// A storage factory builds a [`Storage`] object for a target [`StorageBackend`] from a
 /// [`Uri`].

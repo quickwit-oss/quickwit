@@ -109,7 +109,7 @@ pub(crate) static OBJECT_STORAGE_GET_ERRORS_TOTAL: LazyCounter = lazy_counter!(
 
 pub(crate) static OBJECT_STORAGE_GET_ATTEMPT_ERRORS_TOTAL: LazyCounter = lazy_counter!(
         name: "object_storage_get_attempt_errors_total",
-        description: "Number of failed GetObject attempts, counted per attempt (retried attempts included), labeled by error class (throttled, transient, timeout, other). Use class=\"throttled\" to measure S3 rate limiting.",
+        description: "Number of failed GetObject attempts, counted per attempt (retried attempts included), labeled by error class (throttling, transient, timeout, io, response, other). Use class=\"throttling\" to measure S3 rate limiting.",
         subsystem: "storage",
 );
 
@@ -197,6 +197,10 @@ impl CacheMetrics {
     pub fn for_component(component_name: &str) -> Self {
         let component_name = component_name.to_string();
         let labels = label_values!(COMPONENT_NAME => component_name.clone());
+        let evict_num_items = counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]);
+        let evict_num_bytes = counter!(parent: CACHE_EVICT_BYTES, labels: [labels]);
+        evict_num_items.inc_by(0);
+        evict_num_bytes.inc_by(0);
         CacheMetrics {
             component_name,
             cache_metrics: SingleCacheMetrics {
@@ -205,8 +209,8 @@ impl CacheMetrics {
                 hits_num_items: counter!(parent: CACHE_HITS_TOTAL, labels: [labels]),
                 hits_num_bytes: counter!(parent: CACHE_HITS_BYTES, labels: [labels]),
                 misses_num_items: counter!(parent: CACHE_MISSES_TOTAL, labels: [labels]),
-                evict_num_items: counter!(parent: CACHE_EVICT_TOTAL, labels: [labels]),
-                evict_num_bytes: counter!(parent: CACHE_EVICT_BYTES, labels: [labels]),
+                evict_num_items,
+                evict_num_bytes,
             },
             virtual_caches_metrics: RwLock::default(),
         }

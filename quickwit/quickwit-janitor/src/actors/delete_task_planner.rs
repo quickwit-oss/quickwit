@@ -438,7 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_task_planner() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let index_id = "test-delete-task-planner";
         let doc_mapping_yaml = r#"
             field_mappings:

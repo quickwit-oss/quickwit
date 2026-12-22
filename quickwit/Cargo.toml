@@ -89,7 +89,7 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 fail = "0.5"
 flate2 = "1.1"
 flume = "0.12"
-feuer = { git = "https://github.com/PSeitz/feuer", rev = "cff661183a34a0522350e1928da862d32b41a87c" }
+feuer = "0.2.0"
 fnv = "1"
 futures = "0.3"
 futures-util = { version = "0.3", default-features = false }
@@ -111,7 +111,6 @@ http-body-util = "0.1"
 http-serde = "2.1"
 humantime = "2.4"
 hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
-hyper-rustls = "0.27"
 hyper-util = { version = "0.1", default-features = false, features = [
   "client-legacy",
   "server-auto",
@@ -198,7 +197,6 @@ rdkafka = { version = "0.40", default-features = false, features = [
   "zstd",
 ] }
 regex = "1.13"
-regex-automata = "0.4"
 regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
@@ -290,17 +288,15 @@ tracing-subscriber = { version = "0.3", features = [
   "time",
 ] }
 ttl_cache = "0.5"
-typetag = "0.2"
 ulid = "3.0"
 ureq = "3"
-username = "0.2"
 # We cannot upgrade to utoipa 5.0+ due to significant breaking changes:
 # 1. The `OpenApi` struct structure changed (fields are private), breaking our manual merging logic in openapi.rs
 # in `quickwit-serve`. This code is fundamentally incompatible with version 5.x.
 utoipa = { version = "4.2", features = ["time", "ulid"] }
 unicode-segmentation = "1.13"
 uuid = { version = "1.28", features = ["v4", "serde"] }
-vrl = { version = "0.38", default-features = false, features = [
+vrl = { version = "0.41", default-features = false, features = [
   "compiler",
   "stdlib",
   "value",
@@ -328,7 +324,6 @@ aws-smithy-types = { version = "1.9", features = [
   "byte-stream-poll-next",
   "http-body-1-x",
 ] }
-aws-types = "1.7"
 
 azure_core = { version = "1", default-features = false, features = [
   "hmac_rust",
@@ -339,21 +334,22 @@ azure_core = { version = "1", default-features = false, features = [
 azure_identity = { version = "1", default-features = false }
 azure_storage_blob = { version = "1", default-features = false }
 
-opendal = { version = "0.59", default-features = false, features = [
+opendal = { version = "0.60", default-features = false, features = [
+  "executors-tokio",
   "http-transport-reqwest",
   "layers-retry",
   "layers-concurrent-limit",
   "layers-timeout",
+  "reqsign-rustcrypto",
 ] }
-reqsign-core = { version = "3.3", default-features = false }
-reqsign-google = { version = "3.2", default-features = false }
+reqsign-core = { version = "4.0", default-features = false }
+reqsign-google = { version = "4.0", default-features = false }
 
 quickwit-actors = { path = "quickwit-actors" }
 quickwit-aws = { path = "quickwit-aws" }
 quickwit-cli = { path = "quickwit-cli" }
 quickwit-cluster = { path = "quickwit-cluster" }
 quickwit-codegen = { path = "quickwit-codegen" }
-quickwit-codegen-example = { path = "quickwit-codegen/example" }
 quickwit-common = { path = "quickwit-common" }
 quickwit-compaction = { path = "quickwit-compaction" }
 quickwit-config = { path = "quickwit-config" }
@@ -364,7 +360,6 @@ quickwit-doc-mapper = { path = "quickwit-doc-mapper" }
 quickwit-index-management = { path = "quickwit-index-management" }
 quickwit-indexing = { path = "quickwit-indexing" }
 quickwit-ingest = { path = "quickwit-ingest" }
-quickwit-integration-tests = { path = "quickwit-integration-tests" }
 quickwit-jaeger = { path = "quickwit-jaeger" }
 quickwit-janitor = { path = "quickwit-janitor" }
 quickwit-lambda-client = { path = "quickwit-lambda-client" }
@@ -372,7 +367,6 @@ quickwit-lambda-server = { path = "quickwit-lambda-server" }
 quickwit-macros = { path = "quickwit-macros" }
 quickwit-metastore = { path = "quickwit-metastore" }
 quickwit-metrics = { path = "quickwit-metrics" }
-quickwit-metrics-inventory = { path = "quickwit-metrics-inventory" }
 quickwit-opentelemetry = { path = "quickwit-opentelemetry" }
 quickwit-proto = { path = "quickwit-proto" }
 quickwit-query = { path = "quickwit-query" }
@@ -384,21 +378,18 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a", default-features = false, features = [
+tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
+  "plain_codec",
   "quickwit",
   "zstd-compression",
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a" }
+tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16" }
 tantivy-fst = "0.5"
-
-# This is actually not used directly the goal is to fix the version
-# used by reqwest.
-encoding_rs = "=0.8.35"
 
 [patch.crates-io]
 sasl2-sys = { git = "https://github.com/quickwit-oss/rust-sasl/", rev = "085a4c7" }

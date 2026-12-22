@@ -18,6 +18,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 crc-fast = { workspace = true, optional = true, features = ["std"] }
+dashmap = { workspace = true }
 feuer = { workspace = true }
 futures = { workspace = true }
 http-body-util = { workspace = true}
@@ -75,7 +76,7 @@ proptest = { workspace = true }
 reqwest = { version = "0.13", default-features = false }
 # Used by the HTTPS TLS regression test to inject a custom reqwest client via
 # OpenDAL's HttpTransporter API (split out of opendal in 0.58).
-opendal-http-transport-reqwest = "0.59"
+opendal-http-transport-reqwest = "0.60"
 rustls = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -83,6 +84,7 @@ tracing-subscriber = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }
 aws-smithy-runtime = { workspace = true, features = ["test-util"] }
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
 

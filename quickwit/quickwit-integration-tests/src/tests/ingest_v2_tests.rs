@@ -1211,7 +1211,7 @@ async fn test_retiring_indexer_receives_empty_plan() {
 
 #[tokio::test]
 async fn test_retiring_indexer_decommissions_gracefully() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let mut sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Indexer])
         .add_node([QuickwitService::Indexer])
@@ -1336,7 +1336,7 @@ async fn test_retiring_indexer_decommissions_gracefully() {
 /// cycles). Uses 2 ingesters to exercise the Chitchat broadcast path.
 #[tokio::test]
 async fn test_ingest_after_index_recreate_multi_node() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
 
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Indexer, QuickwitService::Janitor])

@@ -15,7 +15,6 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use quickwit_common::uri::Uri;
 use quickwit_proto::control_plane::{ControlPlaneService, ControlPlaneServiceClient};
 use quickwit_proto::metastore::{
     AcquireShardsRequest, AcquireShardsResponse, AddSourceRequest, CreateIndexRequest,
@@ -66,10 +65,6 @@ impl ControlPlaneMetastore {
 
 #[async_trait]
 impl MetastoreService for ControlPlaneMetastore {
-    fn endpoints(&self) -> Vec<Uri> {
-        self.metastore.endpoints()
-    }
-
     async fn check_connectivity(&self) -> anyhow::Result<()> {
         self.metastore.check_connectivity().await
     }

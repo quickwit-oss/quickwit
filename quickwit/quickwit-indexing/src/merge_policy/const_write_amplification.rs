@@ -270,9 +270,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_metastore::{SplitMaturity, SplitMetadata};
     use rand::seq::SliceRandom;
-    use time::OffsetDateTime;
 
     use super::ConstWriteAmplificationMergePolicy;
     use crate::MergePolicy;
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn test_const_write_merge_policy_simple() {
         let merge_policy = ConstWriteAmplificationMergePolicy::for_test();
-        let create_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let create_timestamp = now_unix_timestamp_secs();
         let mut splits = (0..merge_policy.config.merge_factor)
             .map(|i| SplitMetadata {
                 split_id: format!("split-{i}").into(),
@@ -357,7 +357,7 @@ mod tests {
     fn test_const_write_merge_policy_merge_factor_max() {
         let merge_policy = ConstWriteAmplificationMergePolicy::for_test();
         let time_to_maturity = merge_policy.split_maturity(1_000, 1);
-        let create_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let create_timestamp = now_unix_timestamp_secs();
         let mut splits =
             (0..merge_policy.config.max_merge_factor + merge_policy.config.merge_factor - 1)
                 .map(|i| SplitMetadata {
@@ -381,7 +381,7 @@ mod tests {
     fn test_const_write_merge_policy_older_first() {
         let merge_policy = ConstWriteAmplificationMergePolicy::for_test();
         let time_to_maturity = merge_policy.split_maturity(1_000, 1);
-        let now_timestamp: i64 = OffsetDateTime::now_utc().unix_timestamp();
+        let now_timestamp: i64 = now_unix_timestamp_secs();
         let mut splits: Vec<SplitMetadata> = (0..merge_policy.config.max_merge_factor)
             .map(|i| SplitMetadata {
                 split_id: format!("split-{i}").into(),
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn test_const_write_merge_policy_target_num_docs() {
         let merge_policy = ConstWriteAmplificationMergePolicy::for_test();
-        let create_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let create_timestamp = now_unix_timestamp_secs();
         let mut splits = (0..4)
             .map(|i| {
                 let num_docs = merge_policy.split_num_docs_target.div_ceil(3);

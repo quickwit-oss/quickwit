@@ -33,6 +33,7 @@ The `quickwit_feuer_*` metrics use a `cache` label to identify the instance: `st
 | `quickwit_feuer_lookup_total` | counter | `outcome`: `memory_hit`, `disk_hit`, `callback`, `callback_error`, `miss` | Completed lookups. Lookup-only misses use `miss`. |
 | `quickwit_feuer_lookup_bytes_total` | counter | `source`: `memory`, `disk`, `callback` | Payload bytes returned by successful lookups. |
 | `quickwit_feuer_lookup_duration_seconds` | histogram | `outcome`: `disk_hit`, `callback`; `size_range`: `lt_100kib`, `lt_1mib`, `lt_10mib`, `lt_32mib`, `gte_32mib` | Successful lookup duration after a memory miss, including callback work. Payload-size ranges are mutually exclusive. |
+| `quickwit_feuer_insert_size_bytes` | histogram | — | Payload bytes of objects submitted for insertion, before admission filters. |
 | `quickwit_feuer_admission_filter_total` | counter | `tier`: `memory`, `disk`; `outcome`: `accepted`, `rejected` | Completed caller-supplied admission filter decisions. |
 | `quickwit_feuer_memory_operations_total` | counter | `operation`: `insert`, `redundant`, `remove` | Internal memory-tier operations. |
 | `quickwit_feuer_memory_eviction_triggering_insertions_total` | counter | — | Insertion attempts that evicted at least one entry under capacity pressure. |
@@ -63,8 +64,6 @@ The `quickwit_feuer_*` metrics use a `cache` label to identify the instance: `st
 
 Concurrent lookups for the same exact key can share one fetch, so `quickwit_feuer_lookup_total{outcome="callback"}` counts completed callers. Use object-storage GET counters to measure remote requests. The eviction counters count insertion attempts that trigger eviction, rather than the number of evicted entries.
 
-See [Feuer's metric inventory](https://github.com/PSeitz/feuer/blob/main/metrics.md) for further interpretation and query examples.
-
 ## CLI Metrics
 
 | Namespace | Metric Name | Description | Type |
@@ -85,6 +84,7 @@ See [Feuer's metric inventory](https://github.com/PSeitz/feuer/blob/main/metrics
 | `quickwit_indexing` | `processed_bytes`| Number of processed bytes by index, source and processed status in [`valid`, `schema_error`, `parse_error`, `transform_error`] | [`index`, `source`, `docs_processed_status`] | `counter` |
 | `quickwit_indexing` | `available_concurrent_upload_permits`| Number of available concurrent upload permits by component in [`merger`, `indexer`] | [`component`] | `gauge` |
 | `quickwit_indexing` | `ongoing_merge_operations`| Number of available concurrent upload permits by component in [`merger`, `indexer`]. | [`index`, `source`] | `gauge` |
+| `quickwit_indexing` | `time_to_search_seconds`| Time elapsed between the reception of documents by the ingest API and the publication of the split containing them, when they become searchable. Recorded once per publish for the earliest newly published document. Ingest v2 only, and only when ingesters run with `QW_ENABLE_ARRIVAL_TIMESTAMPS=true`. Enable it only once no node runs, or may be rolled back to, a version older than Quickwit 0.9.0, which drops stamped docs. | [`index`, `source`] | `histogram` |
 
 ## Ingest Metrics
 
@@ -93,6 +93,9 @@ See [Feuer's metric inventory](https://github.com/PSeitz/feuer/blob/main/metrics
 | `quickwit_ingest` | `docs_bytes_total` | Total size of the docs ingested, measured in ingester's leader, after validation and before persistence/replication | `counter` |
 | `quickwit_ingest` | `docs_total` | Total number of the docs ingested, measured in ingester's leader, after validation and before persistence/replication | `counter` |
 | `quickwit_ingest` | `queue_count` | Number of queues currently active | `counter` |
+| `quickwit_ingest` | `persist_subrequests_total` | Number of persist subrequests processed by the ingester, by `result` in [`success`, `failure`] and, for failures, `reason` in [`unspecified`, `wal_full`, `timeout`, `no_shards_available`, `node_unavailable`] | `counter` |
+| `quickwit_ingest` | `fetch_tasks` | Number of fetch stream tasks running on the ingester | `gauge` |
+| `quickwit_ingest` | `time_to_fetch_secs` | Time from a fetch stream task starting to wait for new data on its shard to reading the next batch, in seconds | `histogram` |
 
 ## Metastore Metrics
 

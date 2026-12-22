@@ -462,10 +462,6 @@ impl MetastoreService for FileBackedMetastore {
         Ok(())
     }
 
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        vec![self.storage.uri().clone()]
-    }
-
     // -------------------------------------------------------------------------------
     // Mutations over the high-level index.
 
@@ -1363,13 +1359,13 @@ impl crate::tests::DefaultForTest for FileBackedMetastore {
 
 #[cfg(test)]
 mod tests {
-
     use std::ops::RangeInclusive;
     use std::path::Path;
     use std::sync::Arc;
 
     use futures::executor::block_on;
-    use quickwit_common::uri::{Protocol, Uri};
+    use quickwit_common::time::now_unix_timestamp_secs;
+    use quickwit_common::uri::Uri;
     use quickwit_config::IndexConfig;
     use quickwit_proto::ingest::Shard;
     use quickwit_proto::metastore::{DeleteQuery, MetastoreError};
@@ -1378,7 +1374,6 @@ mod tests {
     use quickwit_storage::{MockStorage, RamStorage, Storage, StorageErrorKind};
     use rand::RngExt;
     use tests::manifest::{IndexStatus, Manifest};
-    use time::OffsetDateTime;
     use tokio::time::Duration;
 
     use super::store_operations::{metastore_filepath, put_index_given_index_id};
@@ -1417,10 +1412,9 @@ mod tests {
     metastore_test_suite!(crate::FileBackedMetastore);
 
     #[tokio::test]
-    async fn test_metastore_connectivity_and_endpoints() {
+    async fn test_metastore_connectivity() {
         let metastore = FileBackedMetastore::default_for_test().await;
         metastore.check_connectivity().await.unwrap();
-        assert_eq!(metastore.endpoints()[0].protocol(), Protocol::Ram);
     }
 
     #[tokio::test]
@@ -1514,7 +1508,7 @@ mod tests {
         // The file-backed metastore should not update its internal state if the storage fails.
         let mut mock_storage = MockStorage::default();
 
-        let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let current_timestamp = now_unix_timestamp_secs();
 
         let ram_storage = RamStorage::default();
         let ram_storage_clone = ram_storage.clone();
@@ -1772,7 +1766,7 @@ mod tests {
         for i in 1..=20 {
             let sleep_duration = Duration::from_millis(random_generator.random_range(0..=200));
             let metastore = metastore.clone();
-            let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+            let current_timestamp = now_unix_timestamp_secs();
             let handle = tokio::spawn({
                 let index_uid = index_uid.clone();
                 async move {

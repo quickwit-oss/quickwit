@@ -269,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_supervisor_restart_on_panic() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let actor = FailingActor::default();
         let (mailbox, supervisor_handle) = universe.spawn_builder().supervise(actor);
@@ -399,7 +399,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_supervisor_forwards_kill_command() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let actor = FailingActor::default();
         let (mailbox, supervisor_handle) = universe.spawn_builder().supervise(actor);
@@ -421,7 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_supervisor_exits_successfully_when_supervised_actor_mailbox_is_dropped() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let actor = FailingActor::default();
         let (_, supervisor_handle) = universe.spawn_builder().supervise(actor);
@@ -432,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_supervisor_state() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::with_accelerated_time();
         let ping_actor = PingReceiverActor::default();
         let (mailbox, handler) = universe.spawn_builder().supervise(ping_actor);

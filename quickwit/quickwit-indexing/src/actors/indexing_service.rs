@@ -1125,7 +1125,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_spawn_observe_detach() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
@@ -1227,7 +1227,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_supervise_pipelines() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_apply_plan() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         // The expected fingerprints are computed dynamically from the actual
         // `IndexConfig` + `SourceConfig` below (see `params_fingerprint_*`).
         // Hardcoding them is brittle: the fingerprint depends on the enabled
@@ -1589,7 +1589,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_drops_superseded_plan() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
@@ -1693,7 +1693,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_shutdown_merge_pipeline_when_no_indexing_pipeline() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
@@ -1793,7 +1793,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_no_merge_pipeline_when_no_merge_scheduler() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
@@ -1874,7 +1874,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_spawns_merge_pipeline_with_merge_scheduler() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await
@@ -1990,7 +1990,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indexing_service_does_not_shutdown_pipelines_on_indexing_pipeline_freeze() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let transport = ChitchatTransport::default();
         let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
             .await

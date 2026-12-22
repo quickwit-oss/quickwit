@@ -20,9 +20,9 @@ use opentelemetry_otlp::{
 };
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
-use opentelemetry_sdk::runtime;
+use opentelemetry_sdk::{Resource, runtime};
 
-use crate::otlp::{OtlpExporterConfig, OtlpProtocol, quickwit_resource};
+use crate::otlp::{OtlpExporterConfig, OtlpProtocol};
 
 impl OtlpProtocol {
     pub(crate) fn metric_exporter(&self) -> anyhow::Result<MetricExporter> {
@@ -48,14 +48,14 @@ impl OtlpProtocol {
 
 /// Builds the OTLP metrics recorder and its meter provider.
 pub(crate) fn build_recorder(
-    service_version: &str,
+    resource: Resource,
     otlp_config: &OtlpExporterConfig,
 ) -> anyhow::Result<(OpenTelemetryRecorder, SdkMeterProvider)> {
     let metrics_protocol = otlp_config.metrics_protocol()?;
     let metric_exporter = metrics_protocol.metric_exporter()?;
     let metric_reader = PeriodicReader::builder(metric_exporter, runtime::Tokio).build();
     let metrics_provider = SdkMeterProvider::builder()
-        .with_resource(quickwit_resource(service_version))
+        .with_resource(resource)
         .with_reader(metric_reader)
         .build();
     let meter = metrics_provider.meter("quickwit");

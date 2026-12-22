@@ -18,6 +18,7 @@ use std::ops::Bound;
 
 use assert_json_diff::{assert_json_eq, assert_json_include};
 use bytesize::ByteSize;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::SearcherConfig;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
@@ -32,7 +33,6 @@ use quickwit_query::query_ast::{
 };
 use serde_json::{Value as JsonValue, json};
 use tantivy::schema::OwnedValue as TantivyValue;
-use tantivy::time::OffsetDateTime;
 use tantivy::{DocSet, Term};
 
 use self::leaf::single_doc_mapping_leaf_search;
@@ -348,7 +348,7 @@ async fn test_single_node_filtering() -> anyhow::Result<()> {
     .await?;
 
     let mut docs = Vec::new();
-    let start_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let start_timestamp = now_unix_timestamp_secs();
     for i in 0..30 {
         let body = format!("info @ t:{}", i + 1);
         docs.push(json!({"body": body, "ts": start_timestamp + i + 1}));
@@ -454,7 +454,7 @@ async fn test_single_node_without_timestamp_with_query_start_timestamp_enabled()
     .await?;
 
     let mut docs = Vec::new();
-    let start_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let start_timestamp = now_unix_timestamp_secs();
     for i in 0..30 {
         let body = format!("info @ t:{}", i + 1);
         docs.push(json!({ "body": body }));
@@ -1249,6 +1249,16 @@ async fn phrase_query_leaf_search_with_config(
     index_id: &str,
     searcher_config: SearcherConfig,
 ) -> LeafSearchResponse {
+    let searcher_context = SearcherContext::new_without_invoker(searcher_config, None);
+    phrase_query_leaf_search_with_context(index_id, searcher_context).await
+}
+
+/// Indexes 1,000 documents in a single split, and runs a phrase query leaf search on it with
+/// `searcher_context`.
+async fn phrase_query_leaf_search_with_context(
+    index_id: &str,
+    searcher_context: SearcherContext,
+) -> LeafSearchResponse {
     let doc_mapping_yaml = r#"
             field_mappings:
               - name: body
@@ -1280,9 +1290,8 @@ async fn phrase_query_leaf_search_with_config(
         max_hits: 10,
         ..Default::default()
     });
-    let searcher_context = Arc::new(SearcherContext::new_without_invoker(searcher_config, None));
     let leaf_search_response = single_doc_mapping_leaf_search(
-        searcher_context,
+        Arc::new(searcher_context),
         request,
         test_sandbox.storage(),
         splits_offsets,
@@ -1315,6 +1324,28 @@ async fn test_leaf_search_fails_when_warmup_exceeds_split_max_allocation() {
         "unexpected split error: {split_error}"
     );
     // Running out of warmup memory is not retried on another searcher.
+    assert!(!leaf_search_response.failed_splits[0].retryable_error);
+}
+
+#[tokio::test]
+async fn test_leaf_search_fails_when_split_exceeds_max_num_storage_requests() {
+    let mut searcher_context =
+        SearcherContext::new_without_invoker(SearcherConfig::default(), None);
+    // Opening the split fetches the footer and the hotcache in 1 request. The warmup needs more.
+    searcher_context.split_search_max_num_storage_requests = 1;
+    let leaf_search_response = phrase_query_leaf_search_with_context(
+        "leaf_search_split_max_num_storage_requests",
+        searcher_context,
+    )
+    .await;
+
+    assert_eq!(leaf_search_response.failed_splits.len(), 1);
+    let split_error = &leaf_search_response.failed_splits[0].error;
+    assert!(
+        split_error.contains("too many storage read requests"),
+        "unexpected split error: {split_error}"
+    );
+    // Going over the storage request limit is not retried on another searcher.
     assert!(!leaf_search_response.failed_splits[0].retryable_error);
 }
 
@@ -1749,6 +1780,125 @@ async fn test_single_node_aggregation_on_calculated_fields() {
             ("BLUE".to_string(), 2, 35.0),
             ("GREEN".to_string(), 2, 30.0),
         ]
+    );
+    test_sandbox.assert_quit().await;
+}
+
+/// Calculated fields over a text field using the plain fast field codec, in aggregations and in
+/// queries. The split is searched from storage, so the columns read by the calculated fields must
+/// be warmed up.
+#[tokio::test]
+async fn test_single_node_calculated_fields_on_plain_codec_field() {
+    let index_id = "single-node-calculated-fields-plain-codec";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: message
+                type: text
+                tokenizer: default
+                record: position
+                fast:
+                  codec: plain
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["message"])
+        .await
+        .unwrap();
+    // Longer than the 255 bytes limit of the `raw` fast field normalizer: without normalizer, the
+    // plain codec records values as is.
+    let long_message = format!("user=carol action=login {}", "x".repeat(1_000));
+    let docs = vec![
+        json!({"message": "user=alice action=login"}),
+        json!({"message": "user=bob action=logout"}),
+        json!({"message": "user=alice action=logout"}),
+        json!({"message": long_message}),
+        json!({"message": "no user here"}),
+        json!({}),
+    ];
+    test_sandbox.add_documents(docs).await.unwrap();
+
+    let user_calculated_field = CalculatedField {
+        name: "#user".to_string(),
+        expression: r#"(REGEXP_EXTRACT message "user=([a-z]+)" 1u64)"#.to_string(),
+    };
+    let agg_request = r##"{ "users": { "terms": { "field": "#user" } } }"##;
+    let agg_search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("*", &[]),
+        max_hits: 0,
+        aggregation_request: Some(agg_request.to_string()),
+        calculated_fields: vec![user_calculated_field],
+        ..Default::default()
+    };
+    let agg_search_response = single_node_search(
+        agg_search_request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    let agg_results =
+        AggregationResults::from_postcard(&agg_search_response.aggregation_postcard.unwrap())
+            .unwrap();
+    let agg_results_json: JsonValue = serde_json::to_value(&agg_results).unwrap();
+    let mut buckets: Vec<(String, u64)> = agg_results_json["users"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["key"].as_str().unwrap().to_string(),
+                bucket["doc_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    buckets.sort();
+    assert_eq!(
+        buckets,
+        vec![
+            ("alice".to_string(), 2),
+            ("bob".to_string(), 1),
+            ("carol".to_string(), 1),
+        ]
+    );
+
+    let calc_field_query = QueryAst::CalcField(quickwit_query::query_ast::CalcFieldQuery {
+        expression: tantivy::jitexpr::ast::deserialize(
+            r#"(EQ (REGEXP_EXTRACT message "action=([a-z]+)" 1u64) "login")"#,
+        )
+        .unwrap(),
+    });
+    // The calculated field filter is combined with a full-text query on the same field.
+    let query_ast: QueryAst = BoolQuery {
+        must: vec![calc_field_query],
+        filter: vec![qast_helper("user", &["message"])],
+        ..Default::default()
+    }
+    .into();
+    let query_search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: serde_json::to_string(&query_ast).unwrap(),
+        max_hits: 10,
+        ..Default::default()
+    };
+    let query_search_response = single_node_search(
+        query_search_request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(query_search_response.num_hits, 2);
+    let mut messages: Vec<String> = query_search_response
+        .hits
+        .iter()
+        .map(|hit| {
+            let hit_json: JsonValue = serde_json::from_str(&hit.json).unwrap();
+            hit_json["message"].as_str().unwrap().to_string()
+        })
+        .collect();
+    messages.sort();
+    assert_eq!(
+        messages,
+        vec!["user=alice action=login".to_string(), long_message]
     );
     test_sandbox.assert_quit().await;
 }

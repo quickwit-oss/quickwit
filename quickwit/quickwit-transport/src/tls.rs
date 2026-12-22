@@ -212,7 +212,7 @@ pub fn make_tls_server_config(
         .map(|protocol| protocol.to_vec())
         .collect();
 
-    spawn_cert_reload_task(resolver, *tls_config.cert_poll_interval);
+    spawn_cert_reload_task(resolver, tls_config.cert_poll_interval.as_duration());
     Ok(Arc::new(server_config))
 }
 
@@ -225,7 +225,10 @@ pub fn make_tls_client_config(tls_config: &TlsConfig) -> anyhow::Result<Arc<Clie
     let builder = ClientConfig::builder().with_root_certificates(roots);
     let mut client_config = if tls_config.verify_client_cert {
         let resolver = ReloadableCertResolver::load(&tls_config.cert_path, &tls_config.key_path)?;
-        spawn_cert_reload_task(resolver.clone(), *tls_config.cert_poll_interval);
+        spawn_cert_reload_task(
+            resolver.clone(),
+            tls_config.cert_poll_interval.as_duration(),
+        );
         builder.with_client_cert_resolver(resolver)
     } else {
         builder.with_no_client_auth()

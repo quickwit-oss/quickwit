@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::{BufMut, BytesMut};
 use bytesize::ByteSize;
@@ -26,6 +27,7 @@ use quickwit_common::metrics::{IN_FLIGHT_FETCH_STREAM, IN_FLIGHT_MULTI_FETCH_STR
 use quickwit_common::retry::RetryParams;
 use quickwit_common::stream_utils::{InFlightValue, TrackedSender};
 use quickwit_common::{ServiceStream, spawn_named_task};
+use quickwit_metrics::GaugeGuard;
 use quickwit_proto::ingest::ingester::{
     FetchEof, FetchMessage, FetchPayload, IngesterService, OpenFetchStreamRequest, fetch_message,
 };
@@ -35,6 +37,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
+use super::metrics::{FETCH_TASKS, TIME_TO_FETCH_SECS};
 use super::models::ShardStatus;
 use super::state::{track_acquire_lock, warn_on_long_lock_hold};
 use crate::mrecordlog_async::MultiRecordLogAsync;
@@ -112,6 +115,7 @@ impl FetchStreamTask {
             from_position_inclusive=%self.from_position_inclusive,
             "spawning fetch task"
         );
+        let _fetch_task_gauge_guard = GaugeGuard::new(&FETCH_TASKS, 1.0);
         let mut has_drained_queue = false;
         let mut to_position_inclusive = if self.from_position_inclusive == 0 {
             Position::Beginning
@@ -120,6 +124,7 @@ impl FetchStreamTask {
         };
 
         loop {
+            let fetch_started_at = Instant::now();
             if has_drained_queue && self.shard_status_rx.changed().await.is_err() {
                 // The shard was dropped.
                 break;
@@ -157,6 +162,7 @@ impl FetchStreamTask {
             warn_on_long_lock_hold("fetch_stream", "partial", acquired_at);
 
             if !mrecord_lengths.is_empty() {
+                TIME_TO_FETCH_SECS.observe(fetch_started_at.elapsed().as_secs_f64());
                 let from_position_exclusive = if self.from_position_inclusive == 0 {
                     Position::Beginning
                 } else {
