@@ -239,26 +239,26 @@ mod tests {
             "test-cluster-index",
             "test-cluster-source"
         );
-        let disabled = label_values!(SIZE_BUCKET => "disabled");
+        let unclustered = label_values!(SIZE_BUCKET => "unclustered");
         let before_groups = counter!(
             parent: DOCS_CLUSTER_GROUPS_TOTAL,
-            labels: [index_source, disabled]
+            labels: [index_source, unclustered]
         )
         .get();
         let before_docs = counter!(
             parent: DOCS_CLUSTER_DOCS_TOTAL,
-            labels: [index_source, disabled]
+            labels: [index_source, unclustered]
         )
         .get();
         let before_bytes = counter!(
             parent: DOCS_CLUSTER_BYTES_TOTAL,
-            labels: [index_source, disabled]
+            labels: [index_source, unclustered]
         )
         .get();
 
         record_docs_cluster_bucket(
             &index_source,
-            "disabled",
+            "unclustered",
             DocsClusterBucketTotals {
                 groups: 0,
                 docs: 42,
@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_GROUPS_TOTAL,
-                labels: [index_source, disabled]
+                labels: [index_source, unclustered]
             )
             .get()
                 - before_groups,
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_DOCS_TOTAL,
-                labels: [index_source, disabled]
+                labels: [index_source, unclustered]
             )
             .get()
                 - before_docs,
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_BYTES_TOTAL,
-                labels: [index_source, disabled]
+                labels: [index_source, unclustered]
             )
             .get()
                 - before_bytes,

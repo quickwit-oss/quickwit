@@ -151,14 +151,14 @@ impl IndexedSplitBuilder {
     )]
     pub fn finalize(self) -> anyhow::Result<IndexedSplit> {
         let split_attrs = self.split_attrs;
-        let index_label = index_label(&split_attrs.index_uid.index_id);
-        let index_source = label_values!(
-            INDEX_SOURCE =>
-            index_label.to_string(),
-            split_attrs.source_id.clone()
-        );
         let index = if let Some(doc_id_clusterer) = self.doc_id_clusterer_opt {
             // Update metrics for document clustering.
+            let index_label = index_label(&split_attrs.index_uid.index_id);
+            let index_source = label_values!(
+                INDEX_SOURCE =>
+                index_label.to_string(),
+                split_attrs.source_id.clone()
+            );
             doc_id_clusterer.observe_cluster_metrics(&index_source);
 
             // Finalize the index with the doc id mapping.
@@ -170,15 +170,6 @@ impl IndexedSplitBuilder {
             self.index_writer
                 .finalize_with_doc_id_mapping(&doc_id_mapping)?
         } else {
-            crate::metrics::record_docs_cluster_bucket(
-                &index_source,
-                "disabled",
-                crate::metrics::DocsClusterBucketTotals {
-                    groups: 0,
-                    docs: split_attrs.num_docs,
-                    bytes: split_attrs.uncompressed_docs_size_in_bytes,
-                },
-            );
             self.index_writer.finalize()?
         };
         let index = if let Some(ram_directory) = self.ram_directory_opt {
