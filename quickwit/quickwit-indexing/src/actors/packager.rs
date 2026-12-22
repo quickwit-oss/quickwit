@@ -284,7 +284,6 @@ fn create_packaged_split(
 
     let fields_metadata = split.index.fields_metadata()?;
     let schema = split.index.schema();
-    let searcher = index_reader.searcher();
 
     let mut tags = BTreeSet::default();
     for tag_field_name in tag_field_names {
@@ -308,7 +307,8 @@ fn create_packaged_split(
             field,
             field_type: schema.get_field_entry(field).field_type().clone(),
         };
-        let inverted_indexes = searcher
+        let inverted_indexes = index_reader
+            .searcher()
             .segment_readers()
             .iter()
             .map(|segment| segment.inverted_index(named_field.field))
@@ -333,6 +333,7 @@ fn create_packaged_split(
 
     let serialized_split_fields = serialize_fields_metadata(&fields_metadata);
 
+    let searcher = index_reader.searcher();
     let split_stats = match searcher.segment_readers().first() {
         Some(segment_reader) => SplitStats::compute(
             segment_reader,
@@ -639,77 +640,17 @@ mod tests {
     async fn test_packager_skips_missing_and_ineligible_tag_fields_on_split_schema()
     -> anyhow::Result<()> {
         quickwit_common::setup_logging_for_test();
-        let split_scratch_directory = TempDirectory::for_test();
-        let mut schema_builder = Schema::builder();
-        let priority_field =
-            schema_builder.add_u64_field("priority", NumericOptions::default().set_indexed());
-        let region_field =
-            schema_builder.add_u64_field("region_id", NumericOptions::default().set_indexed());
-        let unindexed_field = schema_builder.add_u64_field("unindexed_id", FAST);
-        let default_text_field = schema_builder.add_text_field("env", TEXT);
-        let float_field =
-            schema_builder.add_f64_field("score", NumericOptions::default().set_indexed());
-        let bool_field =
-            schema_builder.add_bool_field("active", NumericOptions::default().set_indexed());
-        let schema = schema_builder.build();
-
-        let index_builder = IndexBuilder::new()
-            .settings(IndexSettings::default())
-            .schema(schema)
-            .tokenizers(
-                quickwit_query::create_default_quickwit_tokenizer_manager()
-                    .tantivy_manager()
-                    .clone(),
-            )
-            .fast_field_tokenizers(
-                quickwit_query::get_quickwit_fastfield_normalizer_manager()
-                    .tantivy_manager()
-                    .clone(),
-            );
-        let index_directory = MmapDirectory::open(split_scratch_directory.path())?;
-        let controlled_directory =
-            ControlledDirectory::new(Box::new(index_directory), IoControls::default());
-        let mut index_writer =
-            index_builder.single_segment_index_writer(controlled_directory.clone(), 100_000_000)?;
-        index_writer.add_document(doc!(
-            priority_field => 3u64,
-            region_field => 41u64,
-            unindexed_field => 99u64,
-            default_text_field => "US-EAST-1",
-            float_field => 0.1f64,
-            bool_field => true,
-        ))?;
-        let index = index_writer.finalize()?;
-
-        let indexed_split = IndexedSplit {
-            split_attrs: SplitAttrs {
-                node_id: NodeId::from_str("test-node"),
-                index_uid: IndexUid::new_with_random_ulid("test-index"),
-                source_id: "test-source".to_string(),
-                doc_mapping_uid: DocMappingUid::default(),
-                split_id: "test-split".into(),
-                partition_id: 0u64,
-                num_docs: 1,
-                uncompressed_docs_size_in_bytes: 32,
-                time_range: None,
-                replaced_split_ids: Vec::new(),
-                delete_opstamp: 0,
-                num_merge_ops: 0,
-            },
-            index,
-            split_scratch_directory,
-            controlled_directory,
-        };
-
+        let indexed_split =
+            make_indexed_split_for_test(&[DateTime::from_timestamp_secs(1628203589)])?;
         let universe = Universe::with_accelerated_time();
         let (uploader_mailbox, uploader_inbox) = universe.create_test_mailbox();
         let tag_field_names = get_tag_field_names(&[
-            "region_id",
+            "tag_u64",
             "missing_tag",
-            "unindexed_id",
-            "env",
-            "score",
-            "active",
+            "timestamp",
+            "text",
+            "tag_f64",
+            "tag_bool",
         ]);
         let packager = Packager::new("TestPackager", tag_field_names, uploader_mailbox);
         let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
@@ -740,7 +681,7 @@ mod tests {
             .collect();
         assert_eq!(
             emitted_tags,
-            vec!["region_id!", "region_id:41"],
+            vec!["tag_u64!", "tag_u64:42"],
             "only tag-eligible fields present in the split schema should emit tags or `!` markers"
         );
 
