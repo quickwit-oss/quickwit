@@ -101,7 +101,7 @@ pub fn into_u64_range(range: Range<usize>) -> Range<u64> {
     range.start as u64..range.end as u64
 }
 
-pub fn setup_logging_for_tests() {
+pub fn setup_logging_for_test() {
     let _ = env_logger::builder().format_timestamp(None).try_init();
 }
 

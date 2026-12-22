@@ -24,7 +24,7 @@ use quickwit_config::service::QuickwitService;
 use quickwit_config::{HealthConfig, HumanDuration, NodeConfig, TlsConfig};
 use quickwit_metastore::MetastoreResolver;
 use quickwit_serve::serve_quickwit;
-use quickwit_serve::tcp_listener::for_tests::TestTcpListenerResolver;
+use quickwit_serve::tcp_listener::for_test::TestTcpListenerResolver;
 use quickwit_storage::StorageResolver;
 use tokio::net::TcpListener;
 
@@ -105,7 +105,7 @@ async fn test_serve_quickwit_returns_error_when_a_server_fails_to_start() {
 
         let error = serve_quickwit(
             node_config,
-            RuntimesConfig::light_for_tests(),
+            RuntimesConfig::light_for_test(),
             MetastoreResolver::unconfigured(),
             StorageResolver::unconfigured(),
             tcp_listener_resolver,
@@ -170,7 +170,7 @@ async fn test_serve_quickwit_shuts_down_sibling_servers_after_server_failure() {
 
     let error = serve_quickwit(
         node_config,
-        RuntimesConfig::light_for_tests(),
+        RuntimesConfig::light_for_test(),
         MetastoreResolver::unconfigured(),
         StorageResolver::unconfigured(),
         tcp_listener_resolver,

@@ -2065,7 +2065,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_non_existing_shard() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::default();
         let node_id = NodeId::from_str("test-control-plane");
         let indexer_pool = IndexerPool::default();
@@ -2158,7 +2158,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_index() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::default();
         let node_id = NodeId::from_str("test-control-plane");
         let indexer_pool = IndexerPool::default();
@@ -2270,7 +2270,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_control_plane_survives_local_shards_update_for_deleted_index() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         // Real time on purpose: accelerated time would let the supervisor respawn the actor and
         // hide the panic.
         let universe = Universe::default();
@@ -2342,7 +2342,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_source() {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::default();
         let node_id = NodeId::from_str("test-control-plane");
         let indexer_pool = IndexerPool::default();

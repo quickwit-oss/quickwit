@@ -1624,7 +1624,7 @@ mod tests {
 
     use itertools::Itertools;
     use quickwit_actors::Universe;
-    use quickwit_common::setup_logging_for_tests;
+    use quickwit_common::setup_logging_for_test;
     use quickwit_common::tower::DelayLayer;
     use quickwit_config::{DocMapping, INGEST_V2_SOURCE_ID, SourceConfig};
     use quickwit_ingest::{IngesterPoolEntry, RateMibPerSec, ShardInfo};
@@ -4274,7 +4274,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ingest_controller_rebalance_shards() {
-        setup_logging_for_tests();
+        setup_logging_for_test();
 
         let mut mock_metastore = MockMetastoreService::new();
         mock_metastore.expect_open_shards().return_once(|request| {

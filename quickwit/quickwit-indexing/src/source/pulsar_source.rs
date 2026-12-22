@@ -1085,7 +1085,7 @@ mod pulsar_broker_tests {
     #[tokio::test]
     async fn test_partitioned_topic_multi_consumer_ingestion_with_failover() {
         // We test successive failures of one source and observe pulsar failover mechanism.
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let universe = Universe::new();
         let metastore = metastore_for_test();
         let topic =

@@ -59,7 +59,7 @@ test.describe("Views", () => {
     await page.getByRole("combobox").filter({ hasText: "1 day" }).click();
     await page.getByRole("option", { name: "1 hour" }).click();
     await page.getByRole("button", { name: "Run" }).click();
-    await expect(page.locator(".MuiLineElement-root").first()).toBeVisible();
+    await expect(page.locator(".MuiLineChart-line").first()).toBeVisible();
     await page.getByRole("button", { name: "No date range" }).click();
     await page.getByRole("button", { name: "Custom dates" }).click();
     await expect(page.getByRole("group", { name: "Start Date" })).toBeVisible();

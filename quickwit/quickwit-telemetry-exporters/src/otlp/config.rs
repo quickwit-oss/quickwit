@@ -15,8 +15,6 @@
 use std::str::FromStr;
 
 use anyhow::Context;
-use opentelemetry::KeyValue;
-use opentelemetry_sdk::Resource;
 use quickwit_common::{get_bool_from_env, get_from_env, get_from_env_opt};
 
 pub const QW_ENABLE_OPENTELEMETRY_OTLP_EXPORTER_ENV_KEY: &str =
@@ -105,16 +103,6 @@ impl OtlpExporterConfig {
         OtlpProtocol::from_str(&protocol)
             .with_context(|| format!("failed to parse environment variable `{env_key}`"))
     }
-}
-
-pub(crate) fn quickwit_resource(service_version: &str) -> Resource {
-    Resource::builder()
-        .with_service_name("quickwit")
-        .with_attribute(KeyValue::new(
-            "service.version",
-            service_version.to_string(),
-        ))
-        .build()
 }
 
 #[cfg(test)]
