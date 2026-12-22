@@ -6349,11 +6349,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        // Enqueue a deadline-bearing job from a separate runtime while active_workers ==
-        // max_workers, so only the reaper spawns on reaper_rt and no worker on reaper_rt emits
-        // worker_released_tx.
-        let reaper_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        tokio::time::pause();
+        // Keep the reaper runtime undriven until shutdown so only the replacement can free the
+        // slot.
+        let reaper_rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
@@ -6377,17 +6376,14 @@ mod tests {
             },
         );
 
-        let reserve_dispatcher = Arc::clone(&dispatcher);
-        let reserve_task = tokio::spawn(async move { reserve_dispatcher.reserve_slot().await });
-        while !dispatcher.has_reservation_waiters() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        let mut reserve_slot = std::pin::pin!(dispatcher.reserve_slot());
+        assert!(futures::poll!(reserve_slot.as_mut()).is_pending());
+        assert!(dispatcher.has_reservation_waiters());
         reaper_rt.shutdown_timeout(std::time::Duration::ZERO);
 
-        let slot_reclaimed = tokio::time::timeout(std::time::Duration::from_secs(2), reserve_task)
+        let slot_reclaimed = tokio::time::timeout(std::time::Duration::from_secs(2), reserve_slot)
             .await
-            .expect("reaper exit with queued deadlines must wake reservation waiters")
-            .expect("reserve task should not panic");
+            .expect("reaper exit with queued deadlines must wake reservation waiters");
         drop(slot_reclaimed);
         drop(fg_permit);
     }
