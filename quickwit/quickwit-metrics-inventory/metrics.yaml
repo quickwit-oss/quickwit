@@ -366,10 +366,10 @@ quickwit_indexing_docs_cluster_docs_total:
   module: quickwit_indexing::metrics
   kind: counter
   description: Documents finalized in indexed splits by cluster size bucket.
-quickwit_indexing_docs_cluster_group_size:
+quickwit_indexing_docs_cluster_groups_total:
   module: quickwit_indexing::metrics
-  kind: histogram
-  description: Document cluster group size when finalizing an indexed split.
+  kind: counter
+  description: Number of document cluster groups finalized in indexed splits by cluster size bucket.
 quickwit_indexing_indexing_pipelines:
   module: quickwit_indexing::metrics
   kind: gauge

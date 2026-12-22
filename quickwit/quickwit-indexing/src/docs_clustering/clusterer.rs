@@ -46,13 +46,12 @@ use std::cmp::Reverse;
 use std::mem;
 
 use fnv::FnvHashMap;
-use quickwit_metrics::{histogram, label_values};
 use smallvec::SmallVec;
 use tantivy::DocId;
 use tantivy::indexer::DocIdMapping;
 
 use super::Fingerprint;
-use crate::metrics::{DOCS_CLUSTER_GROUP_SIZE, INDEX_SOURCE, record_docs_cluster_bucket};
+use crate::metrics::record_docs_cluster_bucket;
 
 const CLUSTER_SIZE_BUCKETS: [&str; 6] = ["1", "2..8", "9..64", "65..256", "257..1024", "1025+"];
 
@@ -86,6 +85,7 @@ pub struct DocIdClusterer {
 /// Summary of clustering behavior for a single split, used to emit metrics at finalization.
 #[derive(Debug, Default, Eq, PartialEq)]
 struct ClusterMetricsSummary {
+    groups_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
     docs_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
     bytes_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
 }
@@ -119,26 +119,20 @@ impl DocIdClusterer {
         Ok(doc_id_mapping)
     }
 
-    #[cfg(test)]
     fn summarize(&self) -> ClusterMetricsSummary {
         let mut summary = ClusterMetricsSummary::default();
-        self.root.collect_summary(&mut summary, &mut |_| {});
+        self.root.collect_summary(&mut summary);
         summary
     }
 
     pub(crate) fn observe_cluster_metrics(&self, index: &str, source: &str) {
-        let hist_labels = label_values!(INDEX_SOURCE => index.to_string(), source.to_string());
-        let h = histogram!(parent: DOCS_CLUSTER_GROUP_SIZE, labels: [hist_labels]);
-        let mut summary = ClusterMetricsSummary::default();
-        self.root.collect_summary(&mut summary, &mut |leaf_size| {
-            h.observe(leaf_size as f64);
-        });
-
+        let summary = self.summarize();
         for (bucket_idx, bucket_label) in CLUSTER_SIZE_BUCKETS.iter().enumerate() {
             record_docs_cluster_bucket(
                 index,
                 source,
                 bucket_label,
+                summary.groups_by_bucket[bucket_idx],
                 summary.docs_by_bucket[bucket_idx],
                 summary.bytes_by_bucket[bucket_idx],
             );
@@ -147,6 +141,7 @@ impl DocIdClusterer {
             index,
             source,
             "unclustered",
+            0,
             self.unclustered_docs.len() as u64,
             self.unclustered_bytes,
         );
@@ -187,20 +182,16 @@ impl ClusterGroup {
         }
     }
 
-    fn collect_summary(
-        &self,
-        summary: &mut ClusterMetricsSummary,
-        on_leaf: &mut impl FnMut(usize),
-    ) {
+    fn collect_summary(&self, summary: &mut ClusterMetricsSummary) {
         if !self.doc_ids.is_empty() {
             let leaf_size = self.doc_ids.len();
-            on_leaf(leaf_size);
             let bucket = size_bucket_index(leaf_size);
+            summary.groups_by_bucket[bucket] += 1;
             summary.docs_by_bucket[bucket] += leaf_size as u64;
             summary.bytes_by_bucket[bucket] += self.uncompressed_bytes;
         }
         for child in self.children.values() {
-            child.collect_summary(summary, on_leaf);
+            child.collect_summary(summary);
         }
     }
 }
@@ -315,8 +306,10 @@ mod tests {
 
         let summary = clusterer.summarize();
         let mut expected = ClusterMetricsSummary::default();
+        expected.groups_by_bucket[size_bucket_index(1)] = 2;
         expected.docs_by_bucket[size_bucket_index(1)] = 2;
         expected.bytes_by_bucket[size_bucket_index(1)] = 4096 + 512;
+        expected.groups_by_bucket[size_bucket_index(3)] = 1;
         expected.docs_by_bucket[size_bucket_index(3)] = 3;
         expected.bytes_by_bucket[size_bucket_index(3)] = 600;
 

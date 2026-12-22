@@ -40,11 +40,10 @@ pub(crate) static PROCESSED_BYTES: LazyCounter = lazy_counter!(
         subsystem: "indexing",
 );
 
-pub(crate) static DOCS_CLUSTER_GROUP_SIZE: LazyHistogram = lazy_histogram!(
-        name: "docs_cluster_group_size",
-        description: "Document cluster group size when finalizing an indexed split.",
-        subsystem: "indexing",
-        buckets: exponential_buckets(1.0, 2.0, 18).unwrap(),
+pub(crate) static DOCS_CLUSTER_GROUPS_TOTAL: LazyCounter = lazy_counter!(
+    name: "docs_cluster_groups_total",
+    description: "Number of document cluster groups finalized in indexed splits by cluster size bucket.",
+    subsystem: "indexing",
 );
 
 pub(crate) static DOCS_CLUSTER_DOCS_TOTAL: LazyCounter = lazy_counter!(
@@ -63,6 +62,7 @@ pub(crate) fn record_docs_cluster_bucket(
     index: &str,
     source: &str,
     size_bucket: &str,
+    num_groups: u64,
     num_docs: u64,
     uncompressed_bytes: u64,
 ) {
@@ -75,6 +75,9 @@ pub(crate) fn record_docs_cluster_bucket(
         source.to_string(),
         size_bucket.to_string()
     );
+    if num_groups > 0 {
+        counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [labels.clone()]).inc_by(num_groups);
+    }
     counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [labels.clone()]).inc_by(num_docs);
     counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [labels]).inc_by(uncompressed_bytes);
 }
@@ -246,6 +249,7 @@ mod tests {
             "test-disabled-index",
             "test-disabled-source",
             "disabled",
+            0,
             42,
             8_192,
         );
