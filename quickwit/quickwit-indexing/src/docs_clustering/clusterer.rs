@@ -114,7 +114,12 @@ impl DocIdClusterer {
 
     fn summarize(&self) -> [DocsClusterBucketTotals; CLUSTER_SIZE_BUCKETS.len()] {
         let mut buckets = [DocsClusterBucketTotals::default(); CLUSTER_SIZE_BUCKETS.len()];
-        self.root.collect_buckets(&mut buckets);
+        self.root.for_each_leaf(&mut |doc_ids, uncompressed_bytes| {
+            let bucket = &mut buckets[size_bucket_index(doc_ids.len())];
+            bucket.groups += 1;
+            bucket.docs += doc_ids.len() as u64;
+            bucket.bytes += uncompressed_bytes;
+        });
         buckets
     }
 
@@ -169,16 +174,12 @@ impl ClusterGroup {
         }
     }
 
-    fn collect_buckets(&self, buckets: &mut [DocsClusterBucketTotals; CLUSTER_SIZE_BUCKETS.len()]) {
+    fn for_each_leaf(&self, f: &mut impl FnMut(&[DocId], u64)) {
         if !self.doc_ids.is_empty() {
-            let leaf_size = self.doc_ids.len();
-            let bucket = &mut buckets[size_bucket_index(leaf_size)];
-            bucket.groups += 1;
-            bucket.docs += leaf_size as u64;
-            bucket.bytes += self.uncompressed_bytes;
+            f(&self.doc_ids, self.uncompressed_bytes);
         }
         for child in self.children.values() {
-            child.collect_buckets(buckets);
+            child.for_each_leaf(f);
         }
     }
 }
