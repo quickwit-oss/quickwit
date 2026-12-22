@@ -223,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_task_service() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let index_id = "test-delete-task-service-index";
         let doc_mapping_yaml = r#"
             field_mappings:

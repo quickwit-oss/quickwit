@@ -44,6 +44,12 @@ When using the `file://` protocol, a third `/` is necessary to express an absolu
 
 This section contains one configuration subsection per storage provider. If a storage configuration parameter is not explicitly set, Quickwit relies on the default values provided by the storage provider SDKs ([Azure SDK for Rust](https://github.com/Azure/azure-sdk-for-rust), [AWS SDK for Rust](https://github.com/awslabs/aws-sdk-rust)).
 
+### Common environment variables
+
+| Env variable | Description | Default value |
+| --- | --- | --- |
+| `QW_RANGE_COALESCE_MAX_GAP_BYTES` | Maximum byte gap bridged when coalescing consecutive streamed range reads into a single storage download. Set to `0` to coalesce only contiguous ranges. Read once on first use. | `4194304` (4 MiB) |
+
 ### S3 storage configuration
 
 | Property | Description | Default value |

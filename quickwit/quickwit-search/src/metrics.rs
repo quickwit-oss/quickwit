@@ -97,17 +97,22 @@ impl SplitSearchOutcomeCounters {
     /// Create a new SplitSearchOutcomeCounters instance, registered in prometheus.
     pub fn new_global() -> Self {
         let counter = |category: &'static str| {
-            counter!(
+            let c = counter!(
                 parent: &SPLIT_SEARCH_OUTCOME,
                 "category" => category,
-            )
+            );
+            // Explicitly initialize a 0 baseline so PromQL `increase()` sees isolated first events.
+            c.inc_by(0);
+            c
         };
         let error_counter = |error: &'static str| {
-            counter!(
+            let c = counter!(
                 parent: &SPLIT_SEARCH_OUTCOME,
                 "category" => "error",
                 "error" => error,
-            )
+            );
+            c.inc_by(0);
+            c
         };
         SplitSearchOutcomeCounters {
             cancel_before_warmup: counter("cancel_before_warmup"),

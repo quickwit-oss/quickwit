@@ -15,6 +15,7 @@
 use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
+use tantivy::columnar::StrColumnCodec;
 use tantivy::fastfield::FastValue;
 use tantivy::query::FastFieldRangeQuery;
 use tantivy::tokenizer::TextAnalyzer;
@@ -123,6 +124,13 @@ impl BuildTantivyAst for RangeQuery {
         }
         Ok(match field_entry.field_type() {
             tantivy::schema::FieldType::Str(options) => {
+                if options.get_fast_field_codec() == Some(StrColumnCodec::Plain) {
+                    return Err(InvalidQuery::SchemaError(format!(
+                        "range queries are not supported for fast fields using the plain codec. \
+                         (`{}` uses the plain codec)",
+                        field_entry.name()
+                    )));
+                }
                 let mut normalizer =
                     options
                         .get_fast_field_tokenizer_name()
@@ -468,5 +476,29 @@ mod tests {
             .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
             .unwrap_err();
         assert!(matches!(err, InvalidQuery::SchemaError { .. }));
+    }
+
+    #[test]
+    fn test_range_query_plain_codec_field() {
+        use tantivy::columnar::StrColumnCodec;
+        use tantivy::schema::TextOptions;
+
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field(
+            "my_plain_str_field",
+            TextOptions::default()
+                .set_fast(crate::VERBATIM_TOKENIZER_NAME)
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        let schema = schema_builder.build();
+        let range_query = RangeQuery {
+            field: "my_plain_str_field".to_string(),
+            lower_bound: Bound::Included(JsonLiteral::String("a".to_string())),
+            upper_bound: Bound::Included(JsonLiteral::String("z".to_string())),
+        };
+        let err = range_query
+            .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap_err();
+        assert!(matches!(err, InvalidQuery::SchemaError(msg) if msg.contains("plain codec")));
     }
 }

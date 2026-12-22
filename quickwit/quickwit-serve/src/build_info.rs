@@ -56,11 +56,17 @@ impl BuildInfo {
                 .unwrap_or_default();
             commit_tags.sort();
 
-            let version = commit_tags
-                .iter()
-                .find(|tag| tag.starts_with('v'))
-                .cloned()
-                .unwrap_or_else(|| concat!(env!("CARGO_PKG_VERSION"), "-nightly").to_string());
+            let version = if let Some(version) =
+                option_env!("QW_BUILD_VERSION").filter(|version| !version.is_empty())
+            {
+                version.to_string()
+            } else {
+                commit_tags
+                    .iter()
+                    .find(|tag| tag.starts_with('v'))
+                    .cloned()
+                    .unwrap_or_else(|| concat!(env!("CARGO_PKG_VERSION"), "-nightly").to_string())
+            };
 
             BuildInfo {
                 build_date: env!("BUILD_DATE"),

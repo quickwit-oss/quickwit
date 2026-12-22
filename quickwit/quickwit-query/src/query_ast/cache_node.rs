@@ -16,12 +16,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use cpu_time::ThreadTime;
 use serde::{Deserialize, Serialize};
 
 use super::{BuildTantivyAst, BuildTantivyAstContext, TantivyQueryAst};
 use crate::InvalidQuery;
-use crate::query_ast::QueryAst;
+use crate::query_ast::{
+    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RegexQuery, WildcardQuery,
+};
 
 /// A node caching the result of an inner query.
 ///
@@ -295,89 +298,182 @@ impl Weight for CacheFillerWeight {
     }
 }
 
-/// Wraps regex/wildcard predicates and resolves cache nodes asynchronously before synchronous
-/// query construction and warmup planning. When the cache is disabled, only regex/wildcard
-/// predicates are resolved so warmup can still build hitsets while other cache nodes remain
-/// uninitialized.
+#[derive(Default)]
+struct CollectOutermostCacheNodes<'a> {
+    cache_nodes: Vec<&'a mut CacheNode>,
+}
+
+impl<'a> QueryAstVisitorMut<'a> for CollectOutermostCacheNodes<'a> {
+    type Err = std::convert::Infallible;
+
+    fn visit_cache_node(&mut self, cache_node: &'a mut CacheNode) -> Result<(), Self::Err> {
+        self.cache_nodes.push(cache_node);
+        Ok(())
+    }
+}
+
+enum CacheLookupResult<'a> {
+    Hit,
+    Miss(&'a mut QueryAst),
+}
+
+/// Looks up cached hitsets for a split and writes hits and misses into a `QueryAst`'s
+/// `CacheNode`s.
 pub struct PredicateCacheInjector {
     pub cache: Arc<dyn PredicateCache>,
     pub split_id: String,
 }
 
 impl PredicateCacheInjector {
-    pub async fn resolve(&self, query_ast: &mut QueryAst) {
-        let cache_enabled = self.cache.is_enabled();
-        let mut pending = vec![query_ast];
-        let mut lookups = Vec::new();
-        while let Some(query_ast) = pending.pop() {
-            if matches!(query_ast, QueryAst::Regex(_) | QueryAst::Wildcard(_)) {
-                let inner = std::mem::replace(query_ast, QueryAst::MatchNone);
-                *query_ast = CacheNode::new(inner).into();
-            }
-            match query_ast {
-                QueryAst::Bool(bool_query) => pending.extend(
-                    bool_query
-                        .must
-                        .iter_mut()
-                        .chain(bool_query.should.iter_mut())
-                        .chain(bool_query.must_not.iter_mut())
-                        .chain(bool_query.filter.iter_mut())
-                        .rev(),
-                ),
-                QueryAst::Boost { underlying, .. } => pending.push(underlying),
-                QueryAst::Cache(cache_node) => {
-                    let is_automaton = matches!(
-                        *cache_node.inner,
-                        QueryAst::Regex(_) | QueryAst::Wildcard(_)
-                    );
-                    if (cache_enabled || is_automaton)
-                        && let Ok(query) = serde_json::to_string(&cache_node.inner)
-                    {
-                        // Borrow only the state so nested cache nodes can be resolved concurrently.
-                        let state = &mut cache_node.state;
-                        if cache_enabled {
-                            lookups.push(async move {
-                                *state = if let Some((segment_id, hits)) =
-                                    self.cache.get(self.split_id.clone(), query.clone()).await
-                                {
-                                    CacheState::CacheHit(Box::new(CacheEntry { segment_id, hits }))
-                                } else {
-                                    CacheState::CacheMiss(CacheFiller {
-                                        cache: self.cache.clone(),
-                                        split_id: self.split_id.clone(),
-                                        query,
-                                    })
-                                };
-                            });
-                        } else {
-                            *state = CacheState::CacheMiss(CacheFiller {
-                                cache: self.cache.clone(),
-                                split_id: self.split_id.clone(),
-                                query,
-                            });
-                        }
-                    }
-                    // Direct automaton predicates already have a cache wrapper.
-                    if !is_automaton {
-                        pending.push(&mut cache_node.inner);
-                    }
-                }
-                QueryAst::Term(_)
-                | QueryAst::TermSet(_)
-                | QueryAst::FullText(_)
-                | QueryAst::PhrasePrefix(_)
-                | QueryAst::Range(_)
-                | QueryAst::MatchAll
-                | QueryAst::MatchNone
-                | QueryAst::UserInput(_)
-                | QueryAst::FieldPresence(_)
-                | QueryAst::Wildcard(_)
-                | QueryAst::Regex(_)
-                | QueryAst::CalcField(_) => {}
-            }
+    /// Populates `CacheNode`s in `query_ast` with `CacheHit` or `CacheMiss` from the predicate
+    /// cache.
+    ///
+    /// Cache lookups are asynchronous:
+    /// - A `CacheHit` attaches a `DocSet` to the node.
+    /// - A `CacheMiss` attaches a `CacheFiller`, which will be evaluated during warmup.
+    ///
+    /// Outer-first waves skip descending on cache hits, so we skip evaluating inner queries.
+    /// When the cache is disabled, lookups are skipped and all `CacheNode`s remain
+    /// `Uninitialized`.
+    pub async fn populate_cache_nodes(&self, query_ast: &mut QueryAst) {
+        if !self.cache.is_enabled() {
+            return;
         }
-        futures::future::join_all(lookups).await;
+
+        let mut subtrees_to_visit: Vec<&mut QueryAst> = vec![query_ast];
+        while !subtrees_to_visit.is_empty() {
+            let mut collector = CollectOutermostCacheNodes::default();
+            for subtree in subtrees_to_visit {
+                collector
+                    .visit(subtree)
+                    .expect("CollectOutermostCacheNodes is infallible");
+            }
+            if collector.cache_nodes.is_empty() {
+                break;
+            }
+
+            // Look up these `CacheNode`s concurrently. Misses return their inner subtree to visit
+            // next.
+            subtrees_to_visit = futures::future::join_all(
+                collector
+                    .cache_nodes
+                    .into_iter()
+                    .map(|cache_node| self.populate_cache_node(cache_node)),
+            )
+            .await
+            .into_iter()
+            .filter_map(|result| match result {
+                CacheLookupResult::Hit => None,
+                CacheLookupResult::Miss(inner) => Some(inner),
+            })
+            .collect();
+        }
     }
+
+    /// Looks up `cache_node`'s inner query in the predicate cache and sets `cache_node` to
+    /// `CacheHit` or `CacheMiss`.
+    ///
+    /// Returns `CacheLookupResult::Hit` on a hit so nested `CacheNode`s are skipped, or
+    /// `CacheLookupResult::Miss` with `cache_node.inner` so the caller descends into nested
+    /// `CacheNode`s.
+    async fn populate_cache_node<'a>(
+        &self,
+        cache_node: &'a mut CacheNode,
+    ) -> CacheLookupResult<'a> {
+        let query_ast_json =
+            serde_json::to_string(&cache_node.inner).expect("QueryAst should be JSON serializable");
+        if let Some((segment_id, hits)) = self
+            .cache
+            .get(self.split_id.clone(), query_ast_json.clone())
+            .await
+        {
+            cache_node.state = CacheState::CacheHit(Box::new(CacheEntry { segment_id, hits }));
+            return CacheLookupResult::Hit;
+        }
+        cache_node.state = CacheState::CacheMiss(CacheFiller {
+            cache: self.cache.clone(),
+            split_id: self.split_id.clone(),
+            query: query_ast_json,
+        });
+        CacheLookupResult::Miss(cache_node.inner.as_mut())
+    }
+}
+
+/// Set automatons to CacheMiss so that the warmup
+/// path evaluates them through the automaton bitset path and stores them in an ephemeral
+/// HitSet.
+///
+/// We want to avoid the normal warmup path for regex because we will need to keep
+/// potentially the full term dictionary and postings cached between warmup and query
+/// execution. The bitset path streams the dictionary and postings into a HitSet.
+pub struct MarkAutomatonCacheMisses<'a> {
+    pub cache: Arc<dyn PredicateCache>,
+    pub split_id: &'a str,
+}
+
+impl<'a> QueryAstVisitorMut<'a> for MarkAutomatonCacheMisses<'_> {
+    type Err = std::convert::Infallible;
+
+    fn visit_cache_node(&mut self, cache_node: &'a mut CacheNode) -> Result<(), Self::Err> {
+        if is_automaton_predicate(&cache_node.inner) {
+            let query_ast_json = serde_json::to_string(&cache_node.inner)
+                .expect("QueryAst should be JSON serializable");
+            cache_node.state = CacheState::CacheMiss(CacheFiller {
+                cache: self.cache.clone(),
+                split_id: self.split_id.to_string(),
+                query: query_ast_json,
+            });
+            return Ok(());
+        }
+        self.visit(&mut cache_node.inner)
+    }
+}
+
+/// Wraps bare regex and wildcard predicates in `CacheNode`s so warmup evaluates them through the
+/// automaton bitset path.
+pub fn wrap_automaton_predicates(query_ast: QueryAst) -> anyhow::Result<QueryAst> {
+    WrapAutomatonPredicates
+        .transform(query_ast)
+        .expect("WrapAutomatonPredicates is infallible")
+        .context("WrapAutomatonPredicates unexpectedly removed root node")
+}
+
+struct WrapAutomatonPredicates;
+
+impl QueryAstTransformer for WrapAutomatonPredicates {
+    type Err = std::convert::Infallible;
+
+    fn transform_cache_node(
+        &mut self,
+        mut cache_node: CacheNode,
+    ) -> Result<Option<QueryAst>, Self::Err> {
+        // Avoid double-wrapping an automaton predicate already inside a `CacheNode`.
+        if is_automaton_predicate(&cache_node.inner) {
+            return Ok(Some(cache_node.into()));
+        }
+        let Some(inner) = self.transform(*cache_node.inner)? else {
+            return Ok(None);
+        };
+        cache_node.inner = Box::new(inner);
+        Ok(Some(cache_node.into()))
+    }
+
+    fn transform_regex(&mut self, regex_query: RegexQuery) -> Result<Option<QueryAst>, Self::Err> {
+        Ok(Some(CacheNode::new(QueryAst::Regex(regex_query)).into()))
+    }
+
+    fn transform_wildcard(
+        &mut self,
+        wildcard_query: WildcardQuery,
+    ) -> Result<Option<QueryAst>, Self::Err> {
+        Ok(Some(
+            CacheNode::new(QueryAst::Wildcard(wildcard_query)).into(),
+        ))
+    }
+}
+
+fn is_automaton_predicate(query_ast: &QueryAst) -> bool {
+    matches!(query_ast, QueryAst::Regex(_) | QueryAst::Wildcard(_))
 }
 
 // we use a trait to dodge circular dependancies with quickwit-storage
@@ -614,7 +710,7 @@ mod tests {
             cache: cache.clone(),
             split_id: "split".to_string(),
         }
-        .resolve(&mut cache_miss_ast)
+        .populate_cache_nodes(&mut cache_miss_ast)
         .await;
         let (_query, required_terms) = cache_miss_ast
             .build_tantivy_query_and_required_terms(&context)
@@ -636,7 +732,7 @@ mod tests {
             cache,
             split_id: "split".to_string(),
         }
-        .resolve(&mut cache_hit_ast)
+        .populate_cache_nodes(&mut cache_hit_ast)
         .await;
         let (_query, required_terms) = cache_hit_ast
             .build_tantivy_query_and_required_terms(&context)
@@ -645,7 +741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_injector_resolves_hits_and_misses() {
+    async fn test_cache_injector_populates_hits_and_misses() {
         let term_query: QueryAst = TermQuery {
             field: "body".to_string(),
             value: "val".to_string(),
@@ -672,7 +768,7 @@ mod tests {
                 cache: cache.clone(),
                 split_id: "split_1".to_string(),
             }
-            .resolve(&mut filled)
+            .populate_cache_nodes(&mut filled)
             .await;
             assert!(matches!(
                 filled,
@@ -689,7 +785,7 @@ mod tests {
                 cache: cache.clone(),
                 split_id: "split_2".to_string(),
             }
-            .resolve(&mut filled)
+            .populate_cache_nodes(&mut filled)
             .await;
             assert!(matches!(
                 filled,
@@ -714,22 +810,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_injector_resolves_concurrently() {
+    async fn test_cache_injector_populates_concurrently() {
         let cached_all = QueryAst::from(CacheNode::new(QueryAst::MatchAll));
         let mut ast = QueryAst::from(BoolQuery {
-            must: vec![CacheNode::new(cached_all.clone()).into(), cached_all],
+            must: vec![cached_all.clone(), cached_all],
             ..Default::default()
         });
         let injector = PredicateCacheInjector {
-            cache: Arc::new(tokio::sync::Barrier::new(3)),
+            cache: Arc::new(tokio::sync::Barrier::new(2)),
             split_id: "split".to_string(),
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            injector.resolve(&mut ast),
+            injector.populate_cache_nodes(&mut ast),
         )
         .await
-        .expect("sibling and nested lookups must run concurrently");
+        .expect("sibling lookups must run concurrently");
     }
 
     #[tokio::test]
@@ -746,15 +842,16 @@ mod tests {
         ] {
             let predicate: QueryAst = serde_json::from_value(predicate).unwrap();
             for mut ast in [predicate.clone(), CacheNode::new(predicate.clone()).into()] {
-                // Repeated resolution also preserves a single wrapper and its cache key.
+                // Repeated passes preserve a single wrapper and its cache key.
                 for _ in 0..2 {
-                    injector.resolve(&mut ast).await;
+                    ast = wrap_automaton_predicates(ast).unwrap();
+                    injector.populate_cache_nodes(&mut ast).await;
                     let QueryAst::Cache(node) = &ast else {
                         panic!("automaton predicate must be wrapped");
                     };
                     assert_eq!(*node.inner, predicate);
                     let CacheState::CacheMiss(filler) = &node.state else {
-                        panic!("empty cache must resolve to a miss");
+                        panic!("empty cache must produce a miss");
                     };
                     assert_eq!(filler.query, serde_json::to_string(&predicate).unwrap());
                 }
@@ -763,30 +860,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_injector_resolves_nested_nodes() {
+    async fn test_cache_injector_populates_nested_nodes() {
         let cached_all = QueryAst::from(CacheNode::new(QueryAst::MatchAll));
         let mut ast = QueryAst::from(BoolQuery {
             must: vec![CacheNode::new(cached_all.clone()).into()],
             should: vec![cached_all.clone().boost(Some(2.0f32.try_into().unwrap()))],
             must_not: vec![cached_all.clone()],
-            filter: vec![cached_all],
+            filter: vec![cached_all.clone()],
             ..Default::default()
         });
         let query_json = serde_json::to_string(&ast).unwrap();
         let cache = Arc::new(Mutex::new(HashMap::new()));
+        let seg = SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap();
         cache.put(
             "split".to_string(),
             serde_json::to_string(&QueryAst::MatchAll).unwrap(),
-            SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap(),
+            seg,
             HitSet::empty(),
             Duration::ZERO,
         );
-        PredicateCacheInjector {
-            cache,
+        let injector = PredicateCacheInjector {
+            cache: cache.clone(),
             split_id: "split".to_string(),
-        }
-        .resolve(&mut ast)
-        .await;
+        };
+        injector.populate_cache_nodes(&mut ast).await;
         assert_eq!(serde_json::to_string(&ast).unwrap(), query_json);
 
         #[derive(Default)]
@@ -801,7 +898,7 @@ mod tests {
                 match node.state {
                     CacheState::CacheHit(_) => self.hits += 1,
                     CacheState::CacheMiss(_) => self.misses += 1,
-                    CacheState::Uninitialized => panic!("cache node was not resolved"),
+                    CacheState::Uninitialized => panic!("cache node was not populated"),
                 }
                 self.visit(&node.inner)
             }
@@ -810,10 +907,21 @@ mod tests {
         states.visit(&ast).unwrap();
         assert_eq!(states.hits, 4);
         assert_eq!(states.misses, 1);
+
+        // An outer cache hit skips descending into nested nodes.
+        let key = serde_json::to_string(&cached_all).unwrap();
+        cache.put("split".into(), key, seg, HitSet::empty(), Duration::ZERO);
+        let mut outer_hit = QueryAst::from(CacheNode::new(cached_all));
+        injector.populate_cache_nodes(&mut outer_hit).await;
+        assert!(matches!(
+            outer_hit,
+            QueryAst::Cache(CacheNode { state: CacheState::CacheHit(_), inner, .. })
+                if matches!(*inner, QueryAst::Cache(CacheNode { state: CacheState::Uninitialized, .. }))
+        ));
     }
 
     #[tokio::test]
-    async fn test_cache_injector_disabled_cache_only_resolves_automatons() {
+    async fn test_cache_injector_disabled_cache_marks_only_automatons() {
         struct DisabledCache;
         #[async_trait::async_trait]
         impl PredicateCache for DisabledCache {
@@ -834,7 +942,7 @@ mod tests {
             serde_json::json!({"type": "regex", "field": "body", "regex": "a.*"}),
         )
         .unwrap();
-        let mut ast: QueryAst = CacheNode::new(
+        let ast: QueryAst = CacheNode::new(
             BoolQuery {
                 must: vec![QueryAst::MatchAll, regex.clone()],
                 ..Default::default()
@@ -843,12 +951,20 @@ mod tests {
         )
         .into();
 
+        let mut ast = wrap_automaton_predicates(ast).unwrap();
+        let disabled_cache = Arc::new(DisabledCache);
         PredicateCacheInjector {
-            cache: Arc::new(DisabledCache),
+            cache: disabled_cache.clone(),
             split_id: "split".to_string(),
         }
-        .resolve(&mut ast)
+        .populate_cache_nodes(&mut ast)
         .await;
+        MarkAutomatonCacheMisses {
+            cache: disabled_cache,
+            split_id: "split",
+        }
+        .visit(&mut ast)
+        .expect("MarkAutomatonCacheMisses is infallible");
 
         let QueryAst::Cache(outer) = &ast else {
             panic!("outer cache node must remain");

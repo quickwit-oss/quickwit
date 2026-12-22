@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use aws_config::retry::RetryConfig;
 use aws_config::stalled_stream_protection::StalledStreamProtectionConfig;
+use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, Region};
 pub use aws_smithy_async::rt::sleep::TokioSleep;
 use aws_smithy_http_client::proxy::ProxyConfig;
@@ -29,6 +32,8 @@ pub mod error;
 pub mod retry;
 
 pub const DEFAULT_AWS_REGION: Region = Region::from_static("us-east-1");
+
+const OPERATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Builds the HTTP client used by all AWS SDK clients.
 ///
@@ -60,6 +65,11 @@ pub async fn get_aws_config() -> &'static aws_config::SdkConfig {
                 .stalled_stream_protection(StalledStreamProtectionConfig::enabled().build())
                 // Currently handle this ourselves so probably best for now to leave it as is.
                 .retry_config(RetryConfig::disabled())
+                .timeout_config(
+                    TimeoutConfig::builder()
+                        .operation_attempt_timeout(OPERATION_ATTEMPT_TIMEOUT)
+                        .build(),
+                )
                 .sleep_impl(TokioSleep::default())
                 .load()
                 .await

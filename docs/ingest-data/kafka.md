@@ -124,7 +124,9 @@ wget https://raw.githubusercontent.com/quickwit-oss/quickwit/main/config/tutoria
 
 If you get the following error:
 
-``` Command failed: Topic `gh-archive` has no partitions.```
+```text
+Command failed: Topic `gh-archive` has no partitions.
+```
 
 It means the Kafka topic `gh-archive` was not properly created in the previous step.
 
@@ -230,7 +232,9 @@ For Kerberos (`sasl.mechanisms: GSSAPI`), `client_params` cannot set the `kinit`
 
 If you get the following error:
 
-```Client creation error: ssl.ca.location failed: error:05880002:x509 certificate routines::system lib```
+```text
+Client creation error: ssl.ca.location failed: error:05880002:x509 certificate routines::system lib
+```
 
 It usually means the path to the CA certificate is incorrect. Update the
 `ssl.ca.location` parameter accordingly.

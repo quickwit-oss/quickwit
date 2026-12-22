@@ -19,6 +19,7 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use prost::Message;
 use quickwit_common::thread_pool::run_cpu_intensive;
+use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_common::uri::Uri;
 use quickwit_config::{ConfigFormat, IndexConfig, load_index_config_from_user_config};
 use quickwit_ingest::{CommitType, JsonDocBatchV2Builder};
@@ -682,6 +683,7 @@ impl OtlpGrpcTracesService {
         request: ExportTraceServiceRequest,
         index_id: IndexId,
     ) -> Result<ExportTraceServiceResponse, Status> {
+        let arrival_timestamp_millis = now_unix_timestamp_millis();
         let ParsedSpans {
             doc_batch,
             num_spans,
@@ -703,7 +705,8 @@ impl OtlpGrpcTracesService {
             return Err(tonic::Status::internal(error_message));
         }
         let num_bytes = doc_batch.num_bytes() as u64;
-        self.store_spans(index_id.clone(), doc_batch).await?;
+        self.store_spans(index_id.clone(), doc_batch, arrival_timestamp_millis)
+            .await?;
 
         let labels =
             label_values!(OTLP_GRPC_LABEL_NAMES => "trace", "traces", index_id, "grpc", "protobuf");
@@ -760,12 +763,14 @@ impl OtlpGrpcTracesService {
         &mut self,
         index_id: String,
         doc_batch: DocBatchV2,
+        arrival_timestamp_millis: i64,
     ) -> Result<(), tonic::Status> {
         ingest_doc_batch_v2(
             self.ingest_router.clone(),
             index_id,
             doc_batch,
             self.commit_type,
+            arrival_timestamp_millis,
         )
         .await?;
         Ok(())

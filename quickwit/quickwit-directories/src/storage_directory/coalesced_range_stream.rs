@@ -23,10 +23,20 @@ use tantivy_common::VInt;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 // Bridge byte gaps up to this size into the same download to issue fewer storage requests.
-const MAX_GAP_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_GAP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GAP_BYTES_ENV_KEY: &str = "QW_RANGE_COALESCE_MAX_GAP_BYTES";
 // Yield after coalescing this many ranges so Tokio workers stay responsive and observe
 // cancellation on large range lists.
 const COALESCE_YIELD_INTERVAL: usize = 4_096;
+
+fn max_gap_bytes() -> usize {
+    quickwit_common::get_from_env_cached!(
+        usize,
+        MAX_GAP_BYTES_ENV_KEY,
+        DEFAULT_MAX_GAP_BYTES,
+        false
+    )
+}
 
 /// Delta-encoded `(gap, len)` `VInt` pairs for one download.
 ///
@@ -67,10 +77,11 @@ async fn coalesce_ranges(
     let mut download_range = ranges.next()?;
     let mut encoded_ranges = DeltaEncodedRanges::default();
     encoded_ranges.push_back(0, download_range.len());
+    let max_gap_bytes = max_gap_bytes();
     let mut num_coalesced = 0;
     while let Some(next_range) = ranges.peek()
         && let Some(gap) = next_range.start.checked_sub(download_range.end)
-        && gap <= MAX_GAP_BYTES
+        && gap <= max_gap_bytes
     {
         encoded_ranges.push_back(gap, next_range.len());
         download_range.end = next_range.end;
@@ -167,10 +178,11 @@ mod tests {
         const RANGE_LEN: usize = 16;
         const NUM_CONTIGUOUS_RANGES: usize = COALESCE_YIELD_INTERVAL * 2 + 2;
         let contiguous_end = NUM_CONTIGUOUS_RANGES * RANGE_LEN;
+        let max_gap_bytes = max_gap_bytes();
         let at_gap_limit =
-            contiguous_end + MAX_GAP_BYTES..contiguous_end + MAX_GAP_BYTES + RANGE_LEN;
+            contiguous_end + max_gap_bytes..contiguous_end + max_gap_bytes + RANGE_LEN;
         let past_gap_limit =
-            at_gap_limit.end + MAX_GAP_BYTES + 1..at_gap_limit.end + MAX_GAP_BYTES + 1 + RANGE_LEN;
+            at_gap_limit.end + max_gap_bytes + 1..at_gap_limit.end + max_gap_bytes + 1 + RANGE_LEN;
         let mut expected_downloads = [0..at_gap_limit.end, past_gap_limit.clone()].into_iter();
         let mut storage = MockStorage::default();
         storage
@@ -194,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn yields_first_range_before_download_finishes_and_drop_closes_reader() {
         let (range_len, num_first_download_ranges) = (1024, 100);
-        let after_gap = num_first_download_ranges * range_len + MAX_GAP_BYTES + 1;
+        let after_gap = num_first_download_ranges * range_len + max_gap_bytes() + 1;
         let num_pulled_ranges = Arc::new(AtomicUsize::new(0));
         let pulled_counter = num_pulled_ranges.clone();
         let ranges = (0..num_first_download_ranges)

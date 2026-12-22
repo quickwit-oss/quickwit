@@ -39,7 +39,8 @@ pub use query_ast::utils::find_field_or_hit_dynamic;
 use serde::{Deserialize, Serialize};
 pub use tantivy::query::Query as TantivyQuery;
 pub use tokenizers::{
-    CodeTokenizer, DEFAULT_REMOVE_TOKEN_LENGTH, create_default_quickwit_tokenizer_manager,
+    CodeTokenizer, DEFAULT_REMOVE_TOKEN_LENGTH, LOWERCASE_TOKENIZER_NAME, RAW_TOKENIZER_NAME,
+    VERBATIM_TOKENIZER_NAME, create_default_quickwit_tokenizer_manager,
     get_quickwit_fastfield_normalizer_manager,
 };
 

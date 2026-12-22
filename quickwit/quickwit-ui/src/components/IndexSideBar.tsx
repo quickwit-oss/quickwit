@@ -116,16 +116,19 @@ function IndexAutocomplete(props: IndexMetadataProps) {
         <TextField
           {...params}
           placeholder="Select an index"
-          InputProps={{
-            ...params.InputProps,
-            endAdornment: (
-              <React.Fragment>
-                {showLoading ? (
-                  <CircularProgress color="inherit" size={20} />
-                ) : null}
-                {params.InputProps.endAdornment}
-              </React.Fragment>
-            ),
+          slotProps={{
+            ...params.slotProps,
+            input: {
+              ...params.slotProps.input,
+              endAdornment: (
+                <React.Fragment>
+                  {showLoading ? (
+                    <CircularProgress color="inherit" size={20} />
+                  ) : null}
+                  {params.slotProps.input.endAdornment}
+                </React.Fragment>
+              ),
+            },
           }}
         />
       )}
@@ -157,7 +160,7 @@ export function IndexSideBar(props: IndexMetadataProps) {
   return (
     <IndexBarWrapper>
       <Box sx={{ px: 3, py: 2 }}>
-        <Typography variant="body1" mb={1}>
+        <Typography variant="body1" sx={{ mb: 1 }}>
           Index ID
         </Typography>
         <IndexAutocomplete {...props} />

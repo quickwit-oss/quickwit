@@ -21,7 +21,7 @@ mod gcp_storage_test_suite {
 
     use anyhow::Context;
     use quickwit_common::rand::append_random_suffix;
-    use quickwit_common::setup_logging_for_tests;
+    use quickwit_common::setup_logging_for_test;
     use quickwit_common::uri::Uri;
     use quickwit_storage::test_config_helpers::{
         LOCAL_GCP_EMULATOR_ENDPOINT, new_emulated_google_cloud_storage,
@@ -59,7 +59,7 @@ mod gcp_storage_test_suite {
     #[tokio::test]
     #[cfg_attr(not(feature = "ci-test"), ignore)]
     async fn google_cloud_storage_test_suite() -> anyhow::Result<()> {
-        setup_logging_for_tests();
+        setup_logging_for_test();
 
         let bucket_name = append_random_suffix("sample-bucket").to_lowercase();
         create_gcs_bucket(bucket_name.as_str())

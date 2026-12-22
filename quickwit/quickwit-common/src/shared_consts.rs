@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -87,6 +88,17 @@ pub const DEFAULT_SHARD_BURST_LIMIT: ByteSize = ByteSize::mib(50);
 
 /// A compromise between "exponential" scale up and moderate shard count increase.
 pub const DEFAULT_SHARD_SCALE_UP_FACTOR: f32 = 1.5;
+
+pub const DEFAULT_SHARD_SCALE_UP_SHORT_TERM_RATIO: f32 = 0.8;
+
+pub const DEFAULT_SHARD_SCALE_UP_LONG_TERM_RATIO: f32 = 0.3;
+
+pub const DEFAULT_SHARD_SCALE_DOWN_RATIO: f32 = 0.2;
+
+pub const DEFAULT_SHARD_SCALE_UP_BURST: NonZeroU64 = NonZeroU64::new(5).expect("`5` is non-zero");
+pub const DEFAULT_SHARD_SCALE_DOWN_BURST: NonZeroU64 = NonZeroU64::MIN;
+
+pub const DEFAULT_SHARD_SCALE_DOWN_STEP: NonZeroUsize = NonZeroUsize::MIN;
 
 // (Just a reexport).
 pub use bytesize::MIB;

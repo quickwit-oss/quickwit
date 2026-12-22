@@ -1136,7 +1136,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "sqs-for-tests")]
+    #[cfg(feature = "sqs-for-test")]
     #[tokio::test]
     async fn test_update_source() {
         use quickwit_indexing::source::sqs_queue::test_helpers::start_mock_sqs_get_queue_attributes_endpoint;

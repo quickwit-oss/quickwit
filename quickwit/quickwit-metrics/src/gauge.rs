@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use atomic_float::AtomicF64;
 use dashmap::DashMap;
@@ -31,38 +31,38 @@ static GAUGES: LazyLock<DashMap<u64, Arc<GaugeInner>>> = LazyLock::new(DashMap::
 /// Looks up or creates a `Gauge` in the global `GAUGES` map.
 ///
 /// `build` is called at most once per unique `hash` — it constructs
-/// the static metadata, key, and recorder handle that live for the
-/// lifetime of the process.
+/// the static metadata and key that live for the lifetime of the
+/// process; the recorder handle is registered lazily on first write
+/// (or eagerly when a [`GaugeGuard`] is created).
 ///
 /// # Recorder-binding invariant
 ///
 /// The `metrics::Gauge` handle returned by `register_gauge` is
-/// permanently bound to whichever [`metrics::Recorder`] is active at
-/// first-access time. If this function is called before the production
-/// recorder is installed (e.g. while the noop default is still active),
-/// the cached handle will silently discard all subsequent mutations.
+/// lazily initialized on the **first mutation** (`set`, `inc_by`,
+/// `dec_by`) — or eagerly in [`GaugeGuard::new`] — and permanently
+/// bound to whichever [`metrics::Recorder`] is active at that time.
+/// Constructing a [`Gauge`] inside `with_local_recorder` and mutating
+/// it after leaving that scope binds it to the outer recorder (unless
+/// a [`GaugeGuard`] was created inside the scope); mutating before the
+/// production recorder is installed binds it to the noop default and
+/// silently discards subsequent mutations.
 ///
-/// **Callers must ensure that the global recorder is installed before
-/// any metric is first accessed.** In Quickwit this is guaranteed by
-/// `init_telemetry()` running before any `LazyLock<Gauge>` is forced.
+/// **Callers must ensure that the intended recorder is active before
+/// any gauge is first mutated (or guarded).** In Quickwit this is
+/// guaranteed by `init_telemetry()` running before any service records
+/// metrics.
 ///
 /// Prefer the `gauge!` macro over calling this directly.
 #[doc(hidden)]
 pub fn __gauge_get_or_register(
     hash: u64,
-    build: impl FnOnce() -> (
-        &'static MetricInfo,
-        metrics::Key,
-        metrics::Metadata<'static>,
-    ),
+    build: impl FnOnce() -> (&'static MetricInfo, metrics::Key),
 ) -> Gauge {
     let gauge_arc = GAUGES
         .entry(hash)
         .or_insert_with(|| {
-            let (info, key, metadata) = build();
-            let recorder_gauge =
-                metrics::with_recorder(|recorder| recorder.register_gauge(&key, &metadata));
-            Arc::new(GaugeInner::new(hash, info, key, recorder_gauge))
+            let (info, key) = build();
+            Arc::new(GaugeInner::new(hash, info, key, OnceLock::new()))
         })
         .value()
         .clone(); // Arc::clone — cheap reference count bump.
@@ -78,8 +78,9 @@ struct GaugeInner {
     info: &'static MetricInfo,
     /// Full metric key: qualified name + all labels.
     key: metrics::Key,
-    /// Recorder-provided gauge handle for the actual recording backend.
-    inner: metrics::Gauge,
+    /// Recorder-provided gauge handle, lazily registered on first mutation
+    /// so parent-only handles never emit phantom zero series.
+    inner: OnceLock<metrics::Gauge>,
     /// Shadow atomic that mirrors every mutation so `get()` can read
     /// the current value without querying the recorder.
     shadow: AtomicF64,
@@ -89,7 +90,12 @@ struct GaugeInner {
 }
 
 impl GaugeInner {
-    fn new(hash: u64, info: &'static MetricInfo, key: metrics::Key, inner: metrics::Gauge) -> Self {
+    fn new(
+        hash: u64,
+        info: &'static MetricInfo,
+        key: metrics::Key,
+        inner: OnceLock<metrics::Gauge>,
+    ) -> Self {
         Self {
             info,
             key,
@@ -100,7 +106,8 @@ impl GaugeInner {
     }
 }
 
-/// A registered gauge metric backed by [`metrics::Gauge`].
+/// A gauge metric backed by [`metrics::Gauge`], lazily registered with
+/// the active recorder on first mutation (or on [`GaugeGuard::new`]).
 ///
 /// Created via the `gauge!` macro, either as a base declaration with
 /// static labels or as a child that extends a parent's labels at runtime.
@@ -149,7 +156,12 @@ impl Gauge {
         key: metrics::Key,
         inner: metrics::Gauge,
     ) -> Self {
-        Self(Arc::new(GaugeInner::new(hash, info, key, inner)))
+        Self(Arc::new(GaugeInner::new(
+            hash,
+            info,
+            key,
+            OnceLock::from(inner),
+        )))
     }
 
     #[doc(hidden)]
@@ -168,10 +180,19 @@ impl Gauge {
         &self.0.key
     }
 
+    #[inline]
+    fn recorder_handle(&self) -> &metrics::Gauge {
+        self.0.inner.get_or_init(|| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_gauge(&self.0.key, self.0.info.metadata)
+            })
+        })
+    }
+
     /// Adds `value` to the current gauge reading and its shadow atomic.
     pub fn inc_by(&self, value: f64) {
         self.0.shadow.fetch_add(value, Ordering::Relaxed);
-        self.0.inner.increment(value);
+        self.recorder_handle().increment(value);
     }
 
     /// Increments the gauge by 1 and its shadow atomic.
@@ -182,7 +203,7 @@ impl Gauge {
     /// Subtracts `value` from the current gauge reading and its shadow atomic.
     pub fn dec_by(&self, value: f64) {
         self.0.shadow.fetch_sub(value, Ordering::Relaxed);
-        self.0.inner.decrement(value);
+        self.recorder_handle().decrement(value);
     }
 
     /// Decrements the gauge by 1 and its shadow atomic.
@@ -193,7 +214,7 @@ impl Gauge {
     /// Replaces the current gauge reading and its shadow atomic with `value`.
     pub fn set(&self, value: f64) {
         self.0.shadow.store(value, Ordering::Relaxed);
-        self.0.inner.set(value);
+        self.recorder_handle().set(value);
     }
 
     /// Returns the current gauge value from the shadow atomic.
@@ -234,7 +255,12 @@ impl Gauge {
         };
         // Hash is irrelevant: equality is based on Arc identity (see
         // PartialEq impl), and local gauges never enter the DashMap.
-        let inner = GaugeInner::new(0, &INFO, KEY.clone(), metrics::Gauge::noop());
+        let inner = GaugeInner::new(
+            0,
+            &INFO,
+            KEY.clone(),
+            OnceLock::from(metrics::Gauge::noop()),
+        );
         Gauge(Arc::new(inner))
     }
 }
@@ -260,7 +286,16 @@ pub struct GaugeGuard {
 
 impl GaugeGuard {
     /// Creates a guard that adds `delta` to `gauge` and tracks it until drop.
+    ///
+    /// Unlike direct [`Gauge`] mutations, this eagerly registers `gauge`
+    /// with the currently active recorder (even when `delta == 0.0`) so
+    /// that guards created inside `with_local_recorder` still report to
+    /// that recorder if mutated or dropped after the scope exits.
     pub fn new(gauge: &Gauge, delta: f64) -> Self {
+        // Bind to the currently active recorder when the guard starts so that
+        // gauges created inside `with_local_recorder` still report to it if
+        // mutated or dropped after the scope exits.
+        let _ = gauge.recorder_handle();
         if delta != 0.0 {
             gauge.inc_by(delta);
         }
@@ -298,7 +333,10 @@ impl GaugeGuard {
 
 impl Drop for GaugeGuard {
     fn drop(&mut self) {
-        self.gauge.dec_by(self.delta.load(Ordering::Relaxed));
+        let delta = self.delta.load(Ordering::Relaxed);
+        if delta != 0.0 {
+            self.gauge.dec_by(delta);
+        }
     }
 }
 
@@ -450,7 +488,8 @@ macro_rules! gauge {
 
 /// A lazily-initialized [`Gauge`].
 ///
-/// The gauge is registered with the recorder on first access.
+/// The handle is initialized on first access and registered with the
+/// active recorder on first mutation (or when a [`GaugeGuard`] is created).
 /// See [`lazy_gauge!`][macro@crate::lazy_gauge] for the recommended way to construct this type.
 pub type LazyGauge = LazyLock<Gauge>;
 

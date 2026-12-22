@@ -201,9 +201,7 @@ macro_rules! __metric_declaration {
             // compute only the cheap hash first and probe the global DashMap.
             // The closure that constructs the Key is called only on a cache miss.
             let hash = $crate::__key_hash!(0, ("", KEY_NAME) $(, ($label, $value))*);
-            let metric = $register_fn(hash, || {
-                ($metric_info, KEY.clone(), METADATA.clone())
-            });
+            let metric = $register_fn(hash, || ($metric_info, KEY.clone()));
             *slot = Some(metric.clone());
             metric
         })
@@ -265,7 +263,7 @@ macro_rules! __metric_extension {
                 let metric_info = $metric_info;
                 let key = $crate::__metrics::Key::from_parts(metric_info.key_name, all_labels);
 
-                ($parent.__info(), key, metric_info.metadata.clone())
+                ($parent.__info(), key)
             });
             *slot = Some((hash, metric.clone()));
             metric

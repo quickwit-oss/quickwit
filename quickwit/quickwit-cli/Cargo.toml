@@ -73,6 +73,7 @@ procfs = { workspace = true }
 [dev-dependencies]
 predicates = { workspace = true }
 reqwest = { workspace = true }
+wiremock = { workspace = true }
 
 quickwit-actors = { workspace = true, features = ["testsuite"] }
 quickwit-common = { workspace = true, features = ["testsuite"] }

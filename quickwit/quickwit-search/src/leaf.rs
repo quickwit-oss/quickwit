@@ -41,8 +41,9 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
-    BoolQuery, CacheNode, HitSet, PredicateCache, PredicateCacheInjector, QueryAst,
-    QueryAstTransformer, RangeQuery, TermQuery, get_or_compile_cached_fst_regex,
+    BoolQuery, CacheNode, HitSet, MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector,
+    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, TermQuery,
+    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -52,6 +53,7 @@ use quickwit_storage::{
 use tantivy::aggregation::AggContextParams;
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
 use tantivy::collector::Collector;
+use tantivy::directory::FileSlice;
 use tantivy::fastfield::FastFieldReaders;
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
@@ -227,7 +229,8 @@ pub(crate) async fn open_index_with_caches(
         split_and_footer_offsets,
     )
     .await?;
-    // Body reads can only be attributed to a split component once the bundle metadata is known.
+    // Body reads can only be attributed to a split component when (in time) the bundle metadata is
+    // known
     if let Some(download_counters) = download_counters {
         download_counters.set_split_bundle_ranges(bundle_storage.file_ranges());
     }
@@ -456,12 +459,29 @@ async fn warm_up_fastfield(
             .await?;
         columns.extend(subpath_columns);
     }
-    futures::future::try_join_all(
-        columns
-            .into_iter()
-            .map(|col| async move { col.file_slice().read_bytes_async().await }),
-    )
-    .await?;
+    let column_slices: Vec<FileSlice> = columns
+        .iter()
+        .map(|column| column.file_slice().clone())
+        .collect();
+    // The columns of a field, and of its subpaths, are contiguous in the fast field file (column
+    // data is written in column key order). We read their covering slice with a single request,
+    // instead of one request per column.
+    //
+    // Later reads of each column are served by the ephemeral `ByteRangeCache`, which serves
+    // sub-ranges of a cached range.
+    //
+    // `covering_slice` returns `None` if there is no column, or if the slices do not come from
+    // the same file. All of the columns come from the fast field file of the segment, so only
+    // the former can happen.
+    let Some(covering_slice) = FileSlice::covering_slice(&column_slices) else {
+        assert!(
+            column_slices.is_empty(),
+            "fast field columns of `{}` do not share the same file",
+            fast_field.name
+        );
+        return Ok(());
+    };
+    covering_slice.read_bytes_async().await?;
     Ok(())
 }
 
@@ -828,12 +848,14 @@ async fn leaf_search_single_split(
     // Cache layers (`storage_cache`, `split_cache`, hotcache, short-lived cache) live
     // ABOVE this wrapper, so reads served from cache do not contribute to the
     // counters — that is the desired "downloaded from object storage" semantics.
+    // The wrapper also fails the split search if it emits too many read requests.
     // Each counted read is also attributed to the split data type (term dictionary,
     // postings, ...) it belongs to.
-    let (storage, download_counters) = CountingStorage::instrument_storage(
+    let (storage, download_counters) = CountingStorage::instrument_storage_with_request_limit(
         storage,
         PathBuf::from(format!("{}.split", split.split_id)),
         split.split_footer_start..split.split_footer_end,
+        ctx.searcher_context.split_search_max_num_storage_requests,
     );
     let (index, hot_directory) = open_index_with_caches(
         &ctx.searcher_context,
@@ -880,12 +902,28 @@ async fn leaf_search_single_split(
     };
     let mut query_ast_for_build = query_ast.clone();
     if !collector.requires_scoring() {
-        PredicateCacheInjector {
-            cache: ctx.searcher_context.predicate_cache.clone(),
-            split_id: split.split_id.clone(),
+        query_ast_for_build = wrap_automaton_predicates(query_ast_for_build)?;
+        if ctx.searcher_context.predicate_cache.is_enabled() {
+            PredicateCacheInjector {
+                cache: ctx.searcher_context.predicate_cache.clone(),
+                split_id: split.split_id.clone(),
+            }
+            .populate_cache_nodes(&mut query_ast_for_build)
+            .await;
+        } else {
+            // Set automatons to CacheMiss so that the warmup path evaluates them through the
+            // automaton bitset path and stores them in an ephemeral HitSet.
+            //
+            // We want to avoid the normal warmup path for regex because we will need to keep
+            // potentially the full term dictionary and postings cached between warmup and query
+            // execution. The bitset path streams the dictionary and postings into a HitSet.
+            MarkAutomatonCacheMisses {
+                cache: ctx.searcher_context.predicate_cache.clone(),
+                split_id: &split.split_id,
+            }
+            .visit(&mut query_ast_for_build)
+            .expect("MarkAutomatonCacheMisses is infallible");
         }
-        .resolve(&mut query_ast_for_build)
-        .await;
     }
     let doc_mapper = ctx.doc_mapper.clone();
     let schema = index.schema();
@@ -2610,10 +2648,12 @@ mod tests {
 
     use async_trait::async_trait;
     use quickwit_config::{LambdaConfig, SearcherConfig};
+    use quickwit_directories::DebugProxyDirectory;
     use quickwit_proto::search::LambdaSingleSplitResult;
     use quickwit_query::query_ast::RegexQuery;
     use quickwit_storage::{RamStorageBuilder, StorageError, StorageErrorKind};
     use tantivy::TantivyDocument;
+    use tantivy::directory::RamDirectory;
     use tantivy::schema::Schema;
 
     use super::*;
@@ -3273,7 +3313,7 @@ mod tests {
                     admit,
                     writes: AtomicUsize::new(0),
                 });
-                let mut ast: QueryAst = serde_json::from_value(serde_json::json!({
+                let ast: QueryAst = serde_json::from_value(serde_json::json!({
                     "type": "bool",
                     "must": [
                         {"type": "regex", "field": "body", "regex": pattern},
@@ -3282,12 +3322,22 @@ mod tests {
                     ]
                 }))
                 .unwrap();
-                PredicateCacheInjector {
-                    cache: cache.clone(),
-                    split_id: "split".into(),
+                let mut ast = wrap_automaton_predicates(ast).unwrap();
+                if cache.is_enabled() {
+                    PredicateCacheInjector {
+                        cache: cache.clone(),
+                        split_id: "split".into(),
+                    }
+                    .populate_cache_nodes(&mut ast)
+                    .await;
+                } else {
+                    MarkAutomatonCacheMisses {
+                        cache: cache.clone(),
+                        split_id: "split",
+                    }
+                    .visit(&mut ast)
+                    .expect("MarkAutomatonCacheMisses is infallible");
                 }
-                .resolve(&mut ast)
-                .await;
                 let (_, warmup_info, ast) = doc_mapper
                     .query_and_ast(searcher.schema().clone(), ast, false)
                     .unwrap();
@@ -3461,6 +3511,92 @@ mod tests {
         assert!(byte_cache.get_num_bytes() > initial_cached_bytes);
     }
 
+    /// Counts the read operations on fast field files recorded by `debug_directory`, and
+    /// drains them.
+    fn drain_fast_field_reads(debug_directory: &DebugProxyDirectory<RamDirectory>) -> usize {
+        debug_directory
+            .drain_read_operations()
+            .filter(|read_operation| {
+                read_operation.path.extension() == Some(std::ffi::OsStr::new("fast"))
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_warmup_fast_field_with_subfields_single_read() {
+        const NUM_SUBFIELDS: usize = 50;
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_json_field("attributes", tantivy::schema::FAST);
+        let schema = schema_builder.build();
+        let ram_directory = RamDirectory::create();
+        let index = Index::create(ram_directory.clone(), schema, Default::default()).unwrap();
+        let mut index_writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        let mut foo_object = serde_json::Map::with_capacity(NUM_SUBFIELDS);
+        for i in 0..NUM_SUBFIELDS {
+            foo_object.insert(format!("key{i}"), serde_json::Value::from(i));
+        }
+        let json_doc = serde_json::json!({"foo": foo_object, "foo2": "sibling"});
+        let doc = TantivyDocument::parse_json(
+            &index.schema(),
+            &serde_json::json!({"attributes": json_doc}).to_string(),
+        )
+        .unwrap();
+        index_writer.add_document(doc).unwrap();
+        index_writer.commit().unwrap();
+
+        // Reads that miss the `CachingDirectory` reach the `DebugProxyDirectory`, which records
+        // them. This mimics the storage requests issued during warmup.
+        let debug_directory = DebugProxyDirectory::wrap(ram_directory);
+        let caching_directory = CachingDirectory::new(
+            Arc::new(debug_directory.clone()),
+            ByteRangeCache::with_infinite_capacity(),
+        );
+        let index = Index::open(caching_directory).unwrap();
+        let searcher = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap()
+            .searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        drain_fast_field_reads(&debug_directory);
+
+        let warmup_info = WarmupInfo {
+            fast_fields: HashSet::from([FastFieldWarmupInfo {
+                name: "attributes.foo".to_string(),
+                with_subfields: true,
+            }]),
+            ..Default::default()
+        };
+        let outcome = warmup(
+            &searcher,
+            &warmup_info,
+            Priority::default(),
+            &|_, _| {},
+            SearcherContext::for_test().predicate_cache.clone(),
+            "split",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, WarmupOutcome::Ready(_)));
+        // At most two reads for the column dictionary (the column itself and its subpaths) and
+        // one for the column data, whatever the number of subfields.
+        let num_warmup_reads = drain_fast_field_reads(&debug_directory);
+        assert!(
+            num_warmup_reads <= 3,
+            "{num_warmup_reads} fast field reads during warmup"
+        );
+
+        // The search is served from the warmup cache.
+        let exists_query = tantivy::query::ExistsQuery::new("attributes.foo".to_string(), true);
+        let count = searcher
+            .search(&exists_query, &tantivy::collector::Count)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(drain_fast_field_reads(&debug_directory), 0);
+    }
+
     fn nz(n: usize) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(n).unwrap()
     }
@@ -3556,7 +3692,7 @@ mod tests {
         let mut config = SearcherConfig::default();
         config.warmup_memory_budget = ByteSize::mb(500);
         let searcher_context = SearcherContext::new(config, None, None::<DummyInvoker>);
-        for (value, factor) in [("error*", 1), ("*error", 10)] {
+        for (value, factor) in [("error*", 1), ("*error", 1)] {
             for num_docs in [100, 1_000_000, 10_000_000] {
                 let split = SplitIdAndFooterOffsets {
                     num_docs,
@@ -3605,11 +3741,11 @@ mod tests {
     #[tokio::test]
     async fn test_schedule_search_tasks_clamps_to_split_max_allocation() {
         let mut config = SearcherConfig::default();
-        config.warmup_single_split_initial_allocation = ByteSize::mb(50);
-        config.warmup_single_split_max_allocation = Some(ByteSize::mb(50));
+        config.warmup_single_split_initial_allocation = ByteSize::mb(1);
+        config.warmup_single_split_max_allocation = Some(ByteSize::mb(5));
         config.validate().unwrap();
         let searcher_context = SearcherContext::new(config, None, None::<DummyInvoker>);
-        // A large split with a leading wildcard asks for 10 x 300MB: it gets the per-split limit.
+        // The initial allocation is at least 10MB, which is above the 5MB per-split limit.
         let split = SplitIdAndFooterOffsets {
             num_docs: 10_000_000,
             split_footer_start: 1_000_000_000,
@@ -3633,7 +3769,7 @@ mod tests {
         .await;
         let task = result.local_search_tasks.into_iter().next().unwrap();
         let permit = task.search_permit_future.await;
-        assert_eq!(permit.memory_allocation(), ByteSize::mb(50));
+        assert_eq!(permit.memory_allocation(), ByteSize::mb(5));
     }
 
     struct DummyInvoker;

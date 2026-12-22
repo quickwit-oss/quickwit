@@ -168,6 +168,10 @@ declare_metrics! {
         "Successful Feuer lookup duration after a memory miss, including callback work",
         ["outcome" => outcome, "size_range" => size_range], buckets: Buckets::exponential(0.000_001, 2.0, 30);
 
+        INSERT_SIZE: "feuer_insert_size_bytes",
+        "Payload bytes of objects submitted for Feuer cache insertion, before admission filters",
+        [], buckets: Buckets::exponential(1024.0, 2.0, 21);
+
         DISK_IO_DURATION: "feuer_disk_io_duration_seconds",
         "Successful Feuer data-file operation duration in seconds",
         ["operation" => operation, "outcome" => outcome],
