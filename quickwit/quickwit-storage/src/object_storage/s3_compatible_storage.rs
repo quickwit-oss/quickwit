@@ -906,6 +906,7 @@ impl MultipartAbortDispatcher {
     fn spawn_deadline_reaper(&self, handle: &tokio::runtime::Handle) {
         struct ReaperGuard {
             state: Arc<Mutex<MultipartAbortQueueState>>,
+            worker_released_tx: tokio::sync::watch::Sender<u64>,
             active: bool,
         }
         impl Drop for ReaperGuard {
@@ -913,17 +914,25 @@ impl MultipartAbortDispatcher {
                 if !self.active {
                     return;
                 }
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.deadline_reaper_active = false;
+                let has_deadlines = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.deadline_reaper_active = false;
+                    state.queue.iter().any(|job| job.deadline.is_some())
+                };
+                if has_deadlines {
+                    self.worker_released_tx
+                        .send_modify(|seq| *seq = seq.wrapping_add(1));
+                }
             }
         }
         let dispatcher = self.clone();
         // Construct guard before spawning so dropping an unpolled task still clears the flag.
         let guard = ReaperGuard {
             state: Arc::clone(&dispatcher.state),
+            worker_released_tx: dispatcher.worker_released_tx.clone(),
             active: true,
         };
         handle.spawn(async move {
@@ -6248,6 +6257,136 @@ mod tests {
         let slot_reclaimed = tokio::time::timeout(std::time::Duration::from_secs(2), reserve_task)
             .await
             .expect("restoring an earlier deadline must wake the surviving reaper")
+            .expect("reserve task should not panic");
+        drop(slot_reclaimed);
+        drop(fg_permit);
+    }
+
+    #[tokio::test]
+    async fn test_abort_multipart_reaper_exit_notifies_reservation_waiters() {
+        use aws_smithy_runtime_api::client::http::{
+            HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+            SharedHttpConnector,
+        };
+        use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+        use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+        use aws_smithy_runtime_api::shared::IntoShared;
+
+        #[derive(Clone, Debug)]
+        struct ImmediateOkClient;
+
+        impl HttpConnector for ImmediateOkClient {
+            fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+                HttpConnectorFuture::new(async move {
+                    Ok(HttpResponse::try_from(
+                        http::Response::builder()
+                            .status(204)
+                            .body(SdkBody::empty())
+                            .unwrap(),
+                    )
+                    .unwrap())
+                })
+            }
+        }
+
+        impl HttpClient for ImmediateOkClient {
+            fn http_connector(
+                &self,
+                _settings: &HttpConnectorSettings,
+                _components: &RuntimeComponents,
+            ) -> SharedHttpConnector {
+                self.clone().into_shared()
+            }
+        }
+
+        let s3_client = S3Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(aws_behavior_version())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+                .http_client(ImmediateOkClient)
+                .force_path_style(true)
+                .build(),
+        );
+        let coordinator = Arc::new(S3RequestCoordinator::new(1));
+        let dispatcher = Arc::new(MultipartAbortDispatcher::new(
+            Arc::clone(&coordinator),
+            1,
+            2,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let fg_permit = coordinator.acquire_foreground().await.unwrap();
+        // Occupy the single worker on the surviving runtime with a deadline-less job blocked
+        // on the foreground permit so no reaper is active yet.
+        let slot_busy = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
+            &tokio::runtime::Handle::current(),
+            PendingMultipartAbort {
+                s3_client: s3_client.clone(),
+                bucket: "bucket".to_string(),
+                key: "busy-worker-key".to_string(),
+                upload_id: "u-busy".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: 0,
+                untransmitted_preempt_attempts: 0,
+                shortened_preempt_attempts: 0,
+                deferred_turns: 0,
+                aws_attempts: 0,
+                next_attempt_at: None,
+                deadline: None,
+                _abort_slot: slot_busy,
+            },
+        );
+        let pick_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !dispatcher.state.lock().unwrap().queue.is_empty()
+            || dispatcher.state.lock().unwrap().active_workers == 0
+        {
+            assert!(
+                tokio::time::Instant::now() < pick_deadline,
+                "surviving worker did not pick up busy job"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Enqueue a deadline-bearing job from a separate runtime while active_workers ==
+        // max_workers, so only the reaper spawns on reaper_rt and no worker on reaper_rt emits
+        // worker_released_tx.
+        let reaper_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let slot_deadline = dispatcher.reserve_slot().await;
+        dispatcher.enqueue(
+            reaper_rt.handle(),
+            PendingMultipartAbort {
+                s3_client,
+                bucket: "bucket".to_string(),
+                key: "queued-deadline-key".to_string(),
+                upload_id: "u-queued-deadline".to_string(),
+                retry_params: RetryParams::no_retries(),
+                preempt_attempts: 0,
+                untransmitted_preempt_attempts: 0,
+                shortened_preempt_attempts: 0,
+                deferred_turns: 0,
+                aws_attempts: 0,
+                next_attempt_at: None,
+                deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_millis(80)),
+                _abort_slot: slot_deadline,
+            },
+        );
+
+        let reserve_dispatcher = Arc::clone(&dispatcher);
+        let reserve_task = tokio::spawn(async move { reserve_dispatcher.reserve_slot().await });
+        while !dispatcher.has_reservation_waiters() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        reaper_rt.shutdown_timeout(std::time::Duration::ZERO);
+
+        let slot_reclaimed = tokio::time::timeout(std::time::Duration::from_secs(2), reserve_task)
+            .await
+            .expect("reaper exit with queued deadlines must wake reservation waiters")
             .expect("reserve task should not panic");
         drop(slot_reclaimed);
         drop(fg_permit);
