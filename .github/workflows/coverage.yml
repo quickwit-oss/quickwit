@@ -185,10 +185,10 @@ jobs:
       # We limit the number of jobs to 4 to avoid OOM errors when linking the binary.
       - name: Generate code coverage
         run: |
-          cargo llvm-cov clean --workspace
-          cargo llvm-cov nextest --no-report --profile ci --test failpoints --features fail/failpoints
+          cargo llvm-cov clean --workspace --locked
+          cargo llvm-cov nextest --locked --no-report --profile ci --test failpoints --features fail/failpoints
           # increase stack size for test_all_with_s3_localstack_cli, see quickwit#4963
-          RUST_MIN_STACK=67108864 CARGO_BUILD_JOBS=4 cargo llvm-cov nextest --no-report --all-features --profile ci
+          RUST_MIN_STACK=67108864 CARGO_BUILD_JOBS=4 cargo llvm-cov nextest --locked --no-report --all-features --profile ci
           cargo llvm-cov report --lcov --output-path lcov.info
         working-directory: ./quickwit
 

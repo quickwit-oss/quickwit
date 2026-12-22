@@ -55,8 +55,8 @@ test-all:
 	QW_S3_FORCE_PATH_STYLE_ACCESS=1 \
 	QW_TEST_DATABASE_URL=postgres://quickwit-dev:quickwit-dev@localhost:5432/quickwit-metastore-dev \
 	RUST_MIN_STACK=67108864 \
-	cargo nextest run --all-features --profile ci
-	cargo nextest run --profile ci --test failpoints --features fail/failpoints
+	cargo nextest run --locked --all-features --profile ci
+	cargo nextest run --locked --profile ci --test failpoints --features fail/failpoints
 
 test-failpoints:
 	cargo nextest run --test failpoints --features fail/failpoints
@@ -69,10 +69,10 @@ build: build-ui
 	@which cross > /dev/null 2>&1 || (echo "Cross is not installed. Please install using 'cargo install cross'." && exit 1)
 	@case "${TARGET}" in \
 		*musl ) \
-			cross build --release --features release-feature-set --target ${TARGET}; \
+			cross build --locked --release --features release-feature-set --target ${TARGET}; \
 		;; \
 		* ) \
-			cross build --release --features release-feature-vendored-set --target ${TARGET}; \
+			cross build --locked --release --features release-feature-vendored-set --target ${TARGET}; \
 		;; \
 	esac
 
