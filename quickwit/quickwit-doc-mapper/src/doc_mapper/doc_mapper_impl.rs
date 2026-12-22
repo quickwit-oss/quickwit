@@ -41,8 +41,8 @@ use crate::query_builder::build_query;
 use crate::routing_expression::RoutingExpr;
 use crate::{
     Cardinality, DOCUMENT_SIZE_FIELD_NAME, DYNAMIC_FIELD_NAME, DocMapping, DocParsingError,
-    FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, NamedField, QueryParserError, SOURCE_FIELD_NAME,
-    TokenizerEntry, WarmupInfo,
+    FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, QueryParserError, SOURCE_FIELD_NAME, TokenizerEntry,
+    WarmupInfo,
 };
 
 const FIELD_PRESENCE_FIELD: Field = Field::from_field_id(0u32);
@@ -300,14 +300,13 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
     }
 }
 
-/// Validates that `tag_field_name` is a valid tag field in `schema` and returns its [`NamedField`].
+/// Checks that a given field name is a valid candidate for a tag.
 ///
 /// The conditions are:
-/// - the field must exist in `schema`
-/// - the field must be `str`, `u64`, or `i64`
-/// - if `str`, the field must use the `raw` tokenizer for indexing
-/// - the field must be indexed
-pub fn validate_tag(tag_field_name: &str, schema: &Schema) -> anyhow::Result<NamedField> {
+/// - the field must be str, u64, or i64
+/// - if str, the field must use the `raw` tokenizer for indexing.
+/// - the field must be indexed.
+pub fn validate_tag(tag_field_name: &str, schema: &Schema) -> Result<(), anyhow::Error> {
     if tag_field_name.starts_with('.') || tag_field_name.starts_with("\\.") {
         bail!("tag field `{tag_field_name}` should not start with a `.`");
     }
@@ -350,11 +349,7 @@ pub fn validate_tag(tag_field_name: &str, schema: &Schema) -> anyhow::Result<Nam
             tag_field_name
         )
     }
-    Ok(NamedField {
-        name: tag_field_name.to_string(),
-        field,
-        field_type: field_type.clone(),
-    })
+    Ok(())
 }
 
 /// Checks that a given text/json field name has a registered tokenizer.
@@ -2759,12 +2754,12 @@ mod tests {
     #[test]
     fn test_validate_tag() {
         let mut schema_builder = tantivy::schema::Schema::builder();
-        let raw_text_field = schema_builder.add_text_field("raw_text", tantivy::schema::STRING);
-        let indexed_u64_field = schema_builder.add_u64_field(
+        schema_builder.add_text_field("raw_text", tantivy::schema::STRING);
+        schema_builder.add_u64_field(
             "indexed_u64",
             tantivy::schema::NumericOptions::default().set_indexed(),
         );
-        let indexed_i64_field = schema_builder.add_i64_field(
+        schema_builder.add_i64_field(
             "indexed_i64",
             tantivy::schema::NumericOptions::default().set_indexed(),
         );
@@ -2780,21 +2775,12 @@ mod tests {
         );
         let schema = schema_builder.build();
 
-        let resolved_raw = super::validate_tag("raw_text", &schema).unwrap();
-        assert_eq!(
-            resolved_raw.field, raw_text_field,
-            "raw text field should resolve to its schema Field"
-        );
-        let resolved_u64 = super::validate_tag("indexed_u64", &schema).unwrap();
-        assert_eq!(
-            resolved_u64.field, indexed_u64_field,
-            "indexed u64 field should resolve to its schema Field"
-        );
-        let resolved_i64 = super::validate_tag("indexed_i64", &schema).unwrap();
-        assert_eq!(
-            resolved_i64.field, indexed_i64_field,
-            "indexed i64 field should resolve to its schema Field"
-        );
+        for valid_field_name in ["raw_text", "indexed_u64", "indexed_i64"] {
+            assert!(
+                super::validate_tag(valid_field_name, &schema).is_ok(),
+                "field `{valid_field_name}` should be accepted by validate_tag"
+            );
+        }
 
         for invalid_field_name in [
             "missing_field",

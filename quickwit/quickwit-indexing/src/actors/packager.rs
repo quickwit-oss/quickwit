@@ -61,11 +61,8 @@ use crate::models::{
 pub struct Packager {
     actor_name: &'static str,
     uploader_mailbox: Mailbox<Uploader>,
-    /// Names of tag fields defined in the index config.
-    ///
-    /// Tag fields are kept by name and resolved/validated against each split's own schema:
-    /// during compaction, merges, and deletes, the doc mapper may be newer than the one
-    /// used to write the split, so pre-resolved `Field` IDs or field types cannot be reused.
+    /// Tag field names from the index config, resolved against each split's own schema because
+    /// splits being merged or deleted may come from an older doc mapping.
     tag_field_names: BTreeSet<String>,
 }
 
@@ -291,21 +288,25 @@ fn create_packaged_split(
 
     let mut tags = BTreeSet::default();
     for tag_field_name in tag_field_names {
-        let named_field = match validate_tag(tag_field_name, &schema) {
-            Ok(named_field) => named_field,
-            Err(validation_err) => {
-                // Skip fields that are absent or not tag-eligible in this split's own schema
-                // (e.g. splits written with an older doc mapping before the field was added,
-                // indexed, switched to the `raw` tokenizer, or changed type). Emitting no
-                // `<field>!` marker ensures split pruning never drops this split on that field.
-                debug!(
-                    split_id = %split.split_id(),
-                    tag_field = %tag_field_name,
-                    reason = %validation_err,
-                    "skipping tag extraction for split"
-                );
-                continue;
-            }
+        // Re-validate against this split's own schema because it may come from an older doc
+        // mapping where the field was missing, unindexed, non-raw text, or another type.
+        // Skipping avoids emitting `<field>!`, which would otherwise prune valid matches.
+        if let Err(validation_err) = validate_tag(tag_field_name, &schema) {
+            debug!(
+                split_id = %split.split_id(),
+                tag_field = %tag_field_name,
+                reason = %validation_err,
+                "skipping tag extraction for split"
+            );
+            continue;
+        }
+        let Ok(field) = schema.get_field(tag_field_name) else {
+            continue;
+        };
+        let named_field = NamedField {
+            name: tag_field_name.clone(),
+            field,
+            field_type: schema.get_field_entry(field).field_type().clone(),
         };
         let inverted_indexes = searcher
             .segment_readers()
