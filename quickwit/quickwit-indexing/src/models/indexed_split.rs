@@ -168,9 +168,11 @@ impl IndexedSplitBuilder {
                 index_label,
                 &split_attrs.source_id,
                 "disabled",
-                0,
-                split_attrs.num_docs,
-                split_attrs.uncompressed_docs_size_in_bytes,
+                crate::metrics::DocsClusterBucketTotals {
+                    groups: 0,
+                    docs: split_attrs.num_docs,
+                    bytes: split_attrs.uncompressed_docs_size_in_bytes,
+                },
             );
             self.index_writer.finalize()?
         };

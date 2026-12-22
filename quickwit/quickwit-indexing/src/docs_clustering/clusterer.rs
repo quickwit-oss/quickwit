@@ -51,7 +51,7 @@ use tantivy::DocId;
 use tantivy::indexer::DocIdMapping;
 
 use super::Fingerprint;
-use crate::metrics::record_docs_cluster_bucket;
+use crate::metrics::{DocsClusterBucketTotals, record_docs_cluster_bucket};
 
 const CLUSTER_SIZE_BUCKETS: [&str; 6] = ["1", "2..8", "9..64", "65..256", "257..1024", "1025+"];
 
@@ -80,14 +80,6 @@ pub struct DocIdClusterer {
     root: ClusterGroup,
     unclustered_docs: ClusterDocIds,
     unclustered_bytes: u64,
-}
-
-/// Summary of clustering behavior for a single split, used to emit metrics at finalization.
-#[derive(Debug, Default, Eq, PartialEq)]
-struct ClusterMetricsSummary {
-    groups_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
-    docs_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
-    bytes_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
 }
 
 /// A group of documents that share the same fingerprint prefix.
@@ -119,31 +111,26 @@ impl DocIdClusterer {
         Ok(doc_id_mapping)
     }
 
-    fn summarize(&self) -> ClusterMetricsSummary {
-        let mut summary = ClusterMetricsSummary::default();
-        self.root.collect_summary(&mut summary);
-        summary
+    fn summarize(&self) -> [DocsClusterBucketTotals; CLUSTER_SIZE_BUCKETS.len()] {
+        let mut buckets = [DocsClusterBucketTotals::default(); CLUSTER_SIZE_BUCKETS.len()];
+        self.root.collect_buckets(&mut buckets);
+        buckets
     }
 
     pub(crate) fn observe_cluster_metrics(&self, index: &str, source: &str) {
-        let summary = self.summarize();
-        for (bucket_idx, bucket_label) in CLUSTER_SIZE_BUCKETS.iter().enumerate() {
-            record_docs_cluster_bucket(
-                index,
-                source,
-                bucket_label,
-                summary.groups_by_bucket[bucket_idx],
-                summary.docs_by_bucket[bucket_idx],
-                summary.bytes_by_bucket[bucket_idx],
-            );
+        let buckets = self.summarize();
+        for (bucket_label, totals) in CLUSTER_SIZE_BUCKETS.iter().zip(buckets) {
+            record_docs_cluster_bucket(index, source, bucket_label, totals);
         }
         record_docs_cluster_bucket(
             index,
             source,
             "unclustered",
-            0,
-            self.unclustered_docs.len() as u64,
-            self.unclustered_bytes,
+            DocsClusterBucketTotals {
+                groups: 0,
+                docs: self.unclustered_docs.len() as u64,
+                bytes: self.unclustered_bytes,
+            },
         );
     }
 
@@ -182,23 +169,26 @@ impl ClusterGroup {
         }
     }
 
-    fn collect_summary(&self, summary: &mut ClusterMetricsSummary) {
+    fn collect_buckets(&self, buckets: &mut [DocsClusterBucketTotals; CLUSTER_SIZE_BUCKETS.len()]) {
         if !self.doc_ids.is_empty() {
             let leaf_size = self.doc_ids.len();
-            let bucket = size_bucket_index(leaf_size);
-            summary.groups_by_bucket[bucket] += 1;
-            summary.docs_by_bucket[bucket] += leaf_size as u64;
-            summary.bytes_by_bucket[bucket] += self.uncompressed_bytes;
+            let bucket = &mut buckets[size_bucket_index(leaf_size)];
+            bucket.groups += 1;
+            bucket.docs += leaf_size as u64;
+            bucket.bytes += self.uncompressed_bytes;
         }
         for child in self.children.values() {
-            child.collect_summary(summary);
+            child.collect_buckets(buckets);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClusterMetricsSummary, DocIdClusterer, Fingerprint, size_bucket_index};
+    use super::{
+        CLUSTER_SIZE_BUCKETS, DocIdClusterer, DocsClusterBucketTotals, Fingerprint,
+        size_bucket_index,
+    };
 
     fn fingerprint<const N: usize>(hashes: [u64; N]) -> Fingerprint {
         Fingerprint::new(hashes)
@@ -305,13 +295,17 @@ mod tests {
         clusterer.push(None, 5, 256);
 
         let summary = clusterer.summarize();
-        let mut expected = ClusterMetricsSummary::default();
-        expected.groups_by_bucket[size_bucket_index(1)] = 2;
-        expected.docs_by_bucket[size_bucket_index(1)] = 2;
-        expected.bytes_by_bucket[size_bucket_index(1)] = 4096 + 512;
-        expected.groups_by_bucket[size_bucket_index(3)] = 1;
-        expected.docs_by_bucket[size_bucket_index(3)] = 3;
-        expected.bytes_by_bucket[size_bucket_index(3)] = 600;
+        let mut expected = [DocsClusterBucketTotals::default(); CLUSTER_SIZE_BUCKETS.len()];
+        expected[size_bucket_index(1)] = DocsClusterBucketTotals {
+            groups: 2,
+            docs: 2,
+            bytes: 4096 + 512,
+        };
+        expected[size_bucket_index(3)] = DocsClusterBucketTotals {
+            groups: 1,
+            docs: 3,
+            bytes: 600,
+        };
 
         assert_eq!(summary, expected);
         assert_eq!(clusterer.unclustered_docs.len(), 1);
