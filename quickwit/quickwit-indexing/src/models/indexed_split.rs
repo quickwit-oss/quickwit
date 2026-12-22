@@ -164,9 +164,10 @@ impl IndexedSplitBuilder {
             self.index_writer
                 .finalize_with_doc_id_mapping(&doc_id_mapping)?
         } else {
-            crate::metrics::record_docs_clustering_disabled(
+            crate::metrics::record_docs_cluster_bucket(
                 index_label,
                 &split_attrs.source_id,
+                "disabled",
                 split_attrs.num_docs,
                 split_attrs.uncompressed_docs_size_in_bytes,
             );

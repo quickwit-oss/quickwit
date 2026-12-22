@@ -76,9 +76,10 @@ pub(crate) static DOCS_CLUSTER_POLICY_ABSENT_DOCS_TOTAL: LazyCounter = lazy_coun
     subsystem: "indexing",
 );
 
-pub(crate) fn record_docs_clustering_disabled(
+pub(crate) fn record_docs_cluster_bucket(
     index: &str,
     source: &str,
+    size_bucket: &str,
     num_docs: u64,
     uncompressed_bytes: u64,
 ) {
@@ -89,7 +90,7 @@ pub(crate) fn record_docs_clustering_disabled(
         DOCS_CLUSTER_BUCKET =>
         index.to_string(),
         source.to_string(),
-        "disabled".to_string()
+        size_bucket.to_string()
     );
     counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [labels.clone()]).inc_by(num_docs);
     counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [labels]).inc_by(uncompressed_bytes);
@@ -198,16 +199,12 @@ pub(crate) fn record_published_split(
         .observe(split_size_bytes as f64);
 
     if let Some(stats) = stats_opt {
-        let footer_bytes = split
-            .footer_offsets
-            .end
-            .saturating_sub(split.footer_offsets.start);
-        let other_bytes = stats.fieldnorm_bytes
-            + stats.meta_bytes
-            + stats.other_files_bytes
-            + stats.split_fields_bytes
-            + stats.hotcache_bytes
-            + footer_bytes;
+        let tracked_bytes = stats.store_bytes
+            + stats.fast_bytes
+            + stats.term_bytes
+            + stats.postings_bytes
+            + stats.positions_bytes;
+        let other_bytes = split_size_bytes.saturating_sub(tracked_bytes);
         let components = [
             ("store", stats.store_bytes),
             ("fast", stats.fast_bytes),
@@ -290,7 +287,7 @@ mod tests {
     use super::{
         DOCS_CLUSTER_BUCKET, DOCS_CLUSTER_BYTES_TOTAL, DOCS_CLUSTER_DOCS_TOTAL,
         PUBLISHED_SPLIT_COMPONENT, PUBLISHED_SPLIT_COMPONENT_BYTES_TOTAL,
-        record_docs_clustering_disabled, record_published_split,
+        record_docs_cluster_bucket, record_published_split,
     };
     use crate::models::SplitStats;
 
@@ -301,7 +298,7 @@ mod tests {
         split.num_merge_ops = 2;
         split.num_docs = 500;
         split.uncompressed_docs_size_in_bytes = 50_000;
-        split.footer_offsets = 1_000..1_250;
+        split.footer_offsets = 15_200..15_450;
 
         let stats = SplitStats {
             store_bytes: 1_000,
@@ -356,7 +353,13 @@ mod tests {
         let before_bytes =
             counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [labels.clone()]).get();
 
-        record_docs_clustering_disabled("test-disabled-index", "test-disabled-source", 42, 8_192);
+        record_docs_cluster_bucket(
+            "test-disabled-index",
+            "test-disabled-source",
+            "disabled",
+            42,
+            8_192,
+        );
 
         assert_eq!(
             counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [labels.clone()]).get() - before_docs,

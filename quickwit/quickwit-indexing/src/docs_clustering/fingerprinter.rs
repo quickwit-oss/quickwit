@@ -153,10 +153,8 @@ impl Fingerprinter {
         let mut absent_levels_mask = 0u64;
         for (level, policy) in self.policies.iter().enumerate() {
             let mut hasher = FnvHasher::default();
-            let mut any_present = false;
-
-            for method in policy.fingerprint.iter() {
-                let present = match method {
+            let any_present = policy.fingerprint.iter().fold(false, |acc, method| {
+                acc | match method {
                     ClusteringMethod::Structure { exclude } => {
                         self.hash_structure(json_value, exclude, &mut hasher)
                     }
@@ -166,9 +164,8 @@ impl Fingerprinter {
                     ClusteringMethod::Tokenized { path, max_tokens } => {
                         self.hash_string_tokenized(json_value, path, *max_tokens, &mut hasher)
                     }
-                };
-                any_present |= present;
-            }
+                }
+            });
 
             if !any_present && level < u64::BITS as usize {
                 absent_levels_mask |= 1u64 << level;

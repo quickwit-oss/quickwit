@@ -53,9 +53,8 @@ use tantivy::indexer::DocIdMapping;
 
 use super::Fingerprint;
 use crate::metrics::{
-    DOCS_CLUSTER_BUCKET, DOCS_CLUSTER_BYTES_TOTAL, DOCS_CLUSTER_DOCS_TOTAL,
     DOCS_CLUSTER_GROUP_SIZE, DOCS_CLUSTER_LEVEL, DOCS_CLUSTER_LEVEL_GROUPS_TOTAL,
-    DOCS_CLUSTER_POLICY_ABSENT_DOCS_TOTAL, INDEX_SOURCE,
+    DOCS_CLUSTER_POLICY_ABSENT_DOCS_TOTAL, INDEX_SOURCE, record_docs_cluster_bucket,
 };
 
 const CLUSTER_SIZE_BUCKETS: [&str; 6] = ["1", "2..8", "9..64", "65..256", "257..1024", "1025+"];
@@ -137,46 +136,38 @@ impl DocIdClusterer {
         Ok(doc_id_mapping)
     }
 
+    #[cfg(test)]
     fn summarize(&self) -> ClusterMetricsSummary {
         let mut summary = ClusterMetricsSummary::default();
-        self.root.collect_summary(0, &mut summary);
+        self.root.collect_summary(0, &mut summary, &mut |_| {});
         summary
     }
 
     pub(crate) fn observe_cluster_metrics(&self, index: &str, source: &str) {
         let hist_labels = label_values!(INDEX_SOURCE => index.to_string(), source.to_string());
         let h = histogram!(parent: DOCS_CLUSTER_GROUP_SIZE, labels: [hist_labels]);
-        self.root.for_each_leaf(&mut |cluster_group_doc_ids| {
-            h.observe(cluster_group_doc_ids.len() as f64);
-        });
+        let mut summary = ClusterMetricsSummary::default();
+        self.root
+            .collect_summary(0, &mut summary, &mut |leaf_size| {
+                h.observe(leaf_size as f64);
+            });
 
-        let summary = self.summarize();
         for (bucket_idx, bucket_label) in CLUSTER_SIZE_BUCKETS.iter().enumerate() {
-            let docs = summary.docs_by_bucket[bucket_idx];
-            if docs > 0 {
-                let labels = label_values!(
-                    DOCS_CLUSTER_BUCKET =>
-                    index.to_string(),
-                    source.to_string(),
-                    (*bucket_label).to_string()
-                );
-                counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [labels.clone()]).inc_by(docs);
-                counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [labels])
-                    .inc_by(summary.bytes_by_bucket[bucket_idx]);
-            }
-        }
-        if !self.unclustered_docs.is_empty() {
-            let labels = label_values!(
-                DOCS_CLUSTER_BUCKET =>
-                index.to_string(),
-                source.to_string(),
-                "unclustered".to_string()
+            record_docs_cluster_bucket(
+                index,
+                source,
+                bucket_label,
+                summary.docs_by_bucket[bucket_idx],
+                summary.bytes_by_bucket[bucket_idx],
             );
-            counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [labels.clone()])
-                .inc_by(self.unclustered_docs.len() as u64);
-            counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [labels])
-                .inc_by(self.unclustered_bytes);
         }
+        record_docs_cluster_bucket(
+            index,
+            source,
+            "unclustered",
+            self.unclustered_docs.len() as u64,
+            self.unclustered_bytes,
+        );
         for (level, &num_groups) in summary.groups_by_level.iter().enumerate() {
             if num_groups > 0 {
                 let labels = label_values!(
@@ -214,7 +205,6 @@ impl DocIdClusterer {
 impl ClusterGroup {
     fn push(&mut self, fingerprint: &[u64], doc_id: DocId, num_bytes: u64) {
         self.num_docs += 1;
-        self.uncompressed_bytes += num_bytes;
         match fingerprint.split_first() {
             Some((fingerprint_hash, rest)) => {
                 self.children
@@ -222,7 +212,10 @@ impl ClusterGroup {
                     .or_default()
                     .push(rest, doc_id, num_bytes);
             }
-            None => self.doc_ids.push(doc_id),
+            None => {
+                self.doc_ids.push(doc_id);
+                self.uncompressed_bytes += num_bytes;
+            }
         }
     }
 
@@ -236,28 +229,18 @@ impl ClusterGroup {
         }
     }
 
-    fn for_each_leaf(&self, f: &mut impl FnMut(&[DocId])) {
+    fn collect_summary(
+        &self,
+        depth: usize,
+        summary: &mut ClusterMetricsSummary,
+        on_leaf: &mut impl FnMut(usize),
+    ) {
         if !self.doc_ids.is_empty() {
-            f(&self.doc_ids);
-        }
-        for child in self.children.values() {
-            child.for_each_leaf(f);
-        }
-    }
-
-    fn collect_summary(&self, depth: usize, summary: &mut ClusterMetricsSummary) {
-        if !self.doc_ids.is_empty() {
-            let bucket = size_bucket_index(self.doc_ids.len());
-            summary.docs_by_bucket[bucket] += self.doc_ids.len() as u64;
-            // For pure leaf nodes (`children.is_empty()`), `self.uncompressed_bytes` equals the
-            // exact uncompressed byte total of `self.doc_ids`.
-            let leaf_bytes = if self.children.is_empty() {
-                self.uncompressed_bytes
-            } else {
-                let child_bytes: u64 = self.children.values().map(|c| c.uncompressed_bytes).sum();
-                self.uncompressed_bytes.saturating_sub(child_bytes)
-            };
-            summary.bytes_by_bucket[bucket] += leaf_bytes;
+            let leaf_size = self.doc_ids.len();
+            on_leaf(leaf_size);
+            let bucket = size_bucket_index(leaf_size);
+            summary.docs_by_bucket[bucket] += leaf_size as u64;
+            summary.bytes_by_bucket[bucket] += self.uncompressed_bytes;
         }
         if !self.children.is_empty() {
             if summary.groups_by_level.len() <= depth {
@@ -265,7 +248,7 @@ impl ClusterGroup {
             }
             summary.groups_by_level[depth] += self.children.len() as u64;
             for child in self.children.values() {
-                child.collect_summary(depth + 1, summary);
+                child.collect_summary(depth + 1, summary, on_leaf);
             }
         }
     }
