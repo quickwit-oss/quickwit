@@ -294,7 +294,7 @@ mod tests {
             8_192
         );
 
-        let bucket = label_values!(SIZE_BUCKET => "2..8");
+        let bucket = label_values!(SIZE_BUCKET => "2..4");
         let before_groups = counter!(
             parent: DOCS_CLUSTER_GROUPS_TOTAL,
             labels: [index_source, bucket]
@@ -313,7 +313,7 @@ mod tests {
 
         record_docs_cluster_bucket(
             &index_source,
-            "2..8",
+            "2..4",
             DocsClusterBucketTotals {
                 groups: 3,
                 docs: 12,

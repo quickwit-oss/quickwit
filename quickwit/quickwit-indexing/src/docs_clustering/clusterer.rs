@@ -54,16 +54,32 @@ use tantivy::indexer::DocIdMapping;
 use super::Fingerprint;
 use crate::metrics::{DocsClusterBucketTotals, record_docs_cluster_bucket};
 
-const CLUSTER_SIZE_BUCKETS: [&str; 6] = ["1", "2..8", "9..64", "65..256", "257..1024", "1025+"];
+const CLUSTER_SIZE_BUCKETS: [&str; 10] = [
+    "1",
+    "2..4",
+    "5..16",
+    "17..64",
+    "65..256",
+    "257..1024",
+    "1025..4096",
+    "4097..16384",
+    "16385..65536",
+    "65537+",
+];
 
 fn size_bucket_index(group_size: usize) -> usize {
+    debug_assert!(group_size > 0);
     match group_size {
         0..=1 => 0,
-        2..=8 => 1,
-        9..=64 => 2,
-        65..=256 => 3,
-        257..=1024 => 4,
-        _ => 5,
+        2..=4 => 1,
+        5..=16 => 2,
+        17..=64 => 3,
+        65..=256 => 4,
+        257..=1024 => 5,
+        1025..=4096 => 6,
+        4097..=16384 => 7,
+        16385..=65536 => 8,
+        _ => 9,
     }
 }
 
@@ -90,6 +106,7 @@ pub struct DocIdClusterer {
 #[derive(Default)]
 struct ClusterGroup {
     num_docs: usize,
+    /// Leaf-only uncompressed byte total for `doc_ids` (not aggregated into ancestor nodes).
     uncompressed_bytes: u64,
     doc_ids: ClusterDocIds,
     children: FnvHashMap<u64, ClusterGroup>,
@@ -284,7 +301,7 @@ mod tests {
     #[test]
     fn summarizes_buckets_and_bytes() {
         let mut clusterer = DocIdClusterer::default();
-        // Group [1, 10, 100] has 3 docs (bucket "2..8"), bytes = 100 + 200 + 300 = 600.
+        // Group [1, 10, 100] has 3 docs (bucket "2..4"), bytes = 100 + 200 + 300 = 600.
         clusterer.push(Some(fingerprint([1, 10, 100])), 0, 100);
         clusterer.push(Some(fingerprint([1, 10, 100])), 1, 200);
         clusterer.push(Some(fingerprint([1, 10, 100])), 2, 300);
@@ -311,5 +328,36 @@ mod tests {
         assert_eq!(summary, expected);
         assert_eq!(clusterer.unclustered_docs.len(), 1);
         assert_eq!(clusterer.unclustered_bytes, 256);
+    }
+
+    #[test]
+    fn size_bucket_boundaries() {
+        for (size, expected_label) in [
+            (1, "1"),
+            (2, "2..4"),
+            (4, "2..4"),
+            (5, "5..16"),
+            (16, "5..16"),
+            (17, "17..64"),
+            (64, "17..64"),
+            (65, "65..256"),
+            (256, "65..256"),
+            (257, "257..1024"),
+            (1024, "257..1024"),
+            (1025, "1025..4096"),
+            (4096, "1025..4096"),
+            (4097, "4097..16384"),
+            (16384, "4097..16384"),
+            (16385, "16385..65536"),
+            (65536, "16385..65536"),
+            (65537, "65537+"),
+            (1_000_000, "65537+"),
+        ] {
+            assert_eq!(
+                CLUSTER_SIZE_BUCKETS[size_bucket_index(size)],
+                expected_label,
+                "size={size}"
+            );
+        }
     }
 }
