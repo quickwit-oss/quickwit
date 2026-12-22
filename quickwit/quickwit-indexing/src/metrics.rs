@@ -74,13 +74,11 @@ pub(crate) fn record_docs_cluster_bucket(
     }
     let bucket = label_values!(SIZE_BUCKET => size_bucket);
     if totals.groups > 0 {
-        counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [index_source.clone(), bucket.clone()])
+        counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [index_source, bucket])
             .inc_by(totals.groups);
     }
-    counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [index_source.clone(), bucket.clone()])
-        .inc_by(totals.docs);
-    counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [index_source.clone(), bucket])
-        .inc_by(totals.bytes);
+    counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [index_source, bucket]).inc_by(totals.docs);
+    counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [index_source, bucket]).inc_by(totals.bytes);
 }
 
 pub(crate) static PUBLISHED_SPLIT_BYTES_TOTAL: LazyCounter = lazy_counter!(
@@ -244,17 +242,17 @@ mod tests {
         let disabled = label_values!(SIZE_BUCKET => "disabled");
         let before_groups = counter!(
             parent: DOCS_CLUSTER_GROUPS_TOTAL,
-            labels: [index_source.clone(), disabled.clone()]
+            labels: [index_source, disabled]
         )
         .get();
         let before_docs = counter!(
             parent: DOCS_CLUSTER_DOCS_TOTAL,
-            labels: [index_source.clone(), disabled.clone()]
+            labels: [index_source, disabled]
         )
         .get();
         let before_bytes = counter!(
             parent: DOCS_CLUSTER_BYTES_TOTAL,
-            labels: [index_source.clone(), disabled.clone()]
+            labels: [index_source, disabled]
         )
         .get();
 
@@ -271,7 +269,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_GROUPS_TOTAL,
-                labels: [index_source.clone(), disabled.clone()]
+                labels: [index_source, disabled]
             )
             .get()
                 - before_groups,
@@ -280,7 +278,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_DOCS_TOTAL,
-                labels: [index_source.clone(), disabled.clone()]
+                labels: [index_source, disabled]
             )
             .get()
                 - before_docs,
@@ -289,7 +287,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_BYTES_TOTAL,
-                labels: [index_source.clone(), disabled]
+                labels: [index_source, disabled]
             )
             .get()
                 - before_bytes,
@@ -299,17 +297,17 @@ mod tests {
         let bucket = label_values!(SIZE_BUCKET => "2..8");
         let before_groups = counter!(
             parent: DOCS_CLUSTER_GROUPS_TOTAL,
-            labels: [index_source.clone(), bucket.clone()]
+            labels: [index_source, bucket]
         )
         .get();
         let before_docs = counter!(
             parent: DOCS_CLUSTER_DOCS_TOTAL,
-            labels: [index_source.clone(), bucket.clone()]
+            labels: [index_source, bucket]
         )
         .get();
         let before_bytes = counter!(
             parent: DOCS_CLUSTER_BYTES_TOTAL,
-            labels: [index_source.clone(), bucket.clone()]
+            labels: [index_source, bucket]
         )
         .get();
 
@@ -326,7 +324,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_GROUPS_TOTAL,
-                labels: [index_source.clone(), bucket.clone()]
+                labels: [index_source, bucket]
             )
             .get()
                 - before_groups,
@@ -335,7 +333,7 @@ mod tests {
         assert_eq!(
             counter!(
                 parent: DOCS_CLUSTER_DOCS_TOTAL,
-                labels: [index_source.clone(), bucket.clone()]
+                labels: [index_source, bucket]
             )
             .get()
                 - before_docs,

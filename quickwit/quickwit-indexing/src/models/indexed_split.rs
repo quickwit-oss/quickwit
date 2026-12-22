@@ -14,7 +14,6 @@
 
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
 
 use quickwit_common::io::IoControls;
 use quickwit_common::metrics::index_label;
@@ -155,8 +154,8 @@ impl IndexedSplitBuilder {
         let index_label = index_label(&split_attrs.index_uid.index_id);
         let index_source = label_values!(
             INDEX_SOURCE =>
-            Arc::<str>::from(index_label),
-            Arc::<str>::from(split_attrs.source_id.as_str())
+            index_label.to_string(),
+            split_attrs.source_id.clone()
         );
         let index = if let Some(doc_id_clusterer) = self.doc_id_clusterer_opt {
             // Update metrics for document clustering.
