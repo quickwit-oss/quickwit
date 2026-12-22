@@ -14,12 +14,13 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use quickwit_common::io::IoControls;
 use quickwit_common::metrics::index_label;
 use quickwit_common::temp_dir::TempDirectory;
 use quickwit_metastore::checkpoint::IndexCheckpointDelta;
-use quickwit_metrics::GaugeGuard;
+use quickwit_metrics::{GaugeGuard, label_values};
 use quickwit_proto::indexing::IndexingPipelineId;
 use quickwit_proto::types::{DocMappingUid, IndexUid, SplitId};
 use tantivy::IndexBuilder;
@@ -28,6 +29,7 @@ use tracing::{Span, error, instrument};
 
 use crate::controlled_directory::ControlledDirectory;
 use crate::docs_clustering::DocIdClusterer;
+use crate::metrics::INDEX_SOURCE;
 use crate::models::{PublishLock, SplitAttrs, SplitBatchContext};
 use crate::no_fsync_mmap_directory::open_split_scratch_directory;
 
@@ -151,9 +153,14 @@ impl IndexedSplitBuilder {
     pub fn finalize(self) -> anyhow::Result<IndexedSplit> {
         let split_attrs = self.split_attrs;
         let index_label = index_label(&split_attrs.index_uid.index_id);
+        let index_source = label_values!(
+            INDEX_SOURCE =>
+            Arc::<str>::from(index_label),
+            Arc::<str>::from(split_attrs.source_id.as_str())
+        );
         let index = if let Some(doc_id_clusterer) = self.doc_id_clusterer_opt {
             // Update metrics for document clustering.
-            doc_id_clusterer.observe_cluster_metrics(index_label, &split_attrs.source_id);
+            doc_id_clusterer.observe_cluster_metrics(&index_source);
 
             // Finalize the index with the doc id mapping.
             let doc_id_mapping = doc_id_clusterer
@@ -165,8 +172,7 @@ impl IndexedSplitBuilder {
                 .finalize_with_doc_id_mapping(&doc_id_mapping)?
         } else {
             crate::metrics::record_docs_cluster_bucket(
-                index_label,
-                &split_attrs.source_id,
+                &index_source,
                 "disabled",
                 crate::metrics::DocsClusterBucketTotals {
                     groups: 0,

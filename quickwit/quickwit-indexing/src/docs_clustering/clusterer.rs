@@ -46,6 +46,7 @@ use std::cmp::Reverse;
 use std::mem;
 
 use fnv::FnvHashMap;
+use quickwit_metrics::Labels;
 use smallvec::SmallVec;
 use tantivy::DocId;
 use tantivy::indexer::DocIdMapping;
@@ -117,14 +118,13 @@ impl DocIdClusterer {
         buckets
     }
 
-    pub(crate) fn observe_cluster_metrics(&self, index: &str, source: &str) {
+    pub(crate) fn observe_cluster_metrics(&self, index_source: &Labels<2>) {
         let buckets = self.summarize();
-        for (bucket_label, totals) in CLUSTER_SIZE_BUCKETS.iter().zip(buckets) {
-            record_docs_cluster_bucket(index, source, bucket_label, totals);
+        for (&bucket_label, totals) in CLUSTER_SIZE_BUCKETS.iter().zip(buckets) {
+            record_docs_cluster_bucket(index_source, bucket_label, totals);
         }
         record_docs_cluster_bucket(
-            index,
-            source,
+            index_source,
             "unclustered",
             DocsClusterBucketTotals {
                 groups: 0,

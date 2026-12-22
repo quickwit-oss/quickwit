@@ -17,16 +17,15 @@ use quickwit_common::rate_limited_tracing::rate_limited_warn;
 use quickwit_common::time::now_unix_timestamp_millis;
 use quickwit_metastore::SplitMetadata;
 use quickwit_metrics::{
-    LabelNames, LazyCounter, LazyGauge, LazyHistogram, counter, histogram, label_names,
+    LabelNames, Labels, LazyCounter, LazyGauge, LazyHistogram, counter, histogram, label_names,
     label_values, lazy_counter, lazy_gauge, lazy_histogram,
 };
 
 pub(crate) const ACTOR_NAME: LabelNames<1> = label_names!("actor_name");
 pub(crate) const COMPONENT: LabelNames<1> = label_names!("component");
-pub(crate) const DOCS_CLUSTER_BUCKET: LabelNames<3> =
-    label_names!("index", "source", "size_bucket");
 pub(crate) const INDEX_SOURCE: LabelNames<2> = label_names!("index", "source");
 pub(crate) const PUBLISHED_SPLIT: LabelNames<3> = label_names!("index", "source", "merge_ops");
+pub(crate) const SIZE_BUCKET: LabelNames<1> = label_names!("size_bucket");
 
 pub(crate) static PROCESSED_DOCS_TOTAL: LazyCounter = lazy_counter!(
         name: "processed_docs_total",
@@ -66,25 +65,22 @@ pub(crate) struct DocsClusterBucketTotals {
 }
 
 pub(crate) fn record_docs_cluster_bucket(
-    index: &str,
-    source: &str,
-    size_bucket: &str,
+    index_source: &Labels<2>,
+    size_bucket: &'static str,
     totals: DocsClusterBucketTotals,
 ) {
     if totals.docs == 0 {
         return;
     }
-    let labels = label_values!(
-        DOCS_CLUSTER_BUCKET =>
-        index.to_string(),
-        source.to_string(),
-        size_bucket.to_string()
-    );
+    let bucket = label_values!(SIZE_BUCKET => size_bucket);
     if totals.groups > 0 {
-        counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [labels.clone()]).inc_by(totals.groups);
+        counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [index_source.clone(), bucket.clone()])
+            .inc_by(totals.groups);
     }
-    counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [labels.clone()]).inc_by(totals.docs);
-    counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [labels]).inc_by(totals.bytes);
+    counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [index_source.clone(), bucket.clone()])
+        .inc_by(totals.docs);
+    counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [index_source.clone(), bucket])
+        .inc_by(totals.bytes);
 }
 
 pub(crate) static PUBLISHED_SPLIT_BYTES_TOTAL: LazyCounter = lazy_counter!(
@@ -234,28 +230,36 @@ mod tests {
     use quickwit_metrics::{counter, label_values};
 
     use super::{
-        DOCS_CLUSTER_BUCKET, DOCS_CLUSTER_BYTES_TOTAL, DOCS_CLUSTER_DOCS_TOTAL,
-        DOCS_CLUSTER_GROUPS_TOTAL, DocsClusterBucketTotals, record_docs_cluster_bucket,
+        DOCS_CLUSTER_BYTES_TOTAL, DOCS_CLUSTER_DOCS_TOTAL, DOCS_CLUSTER_GROUPS_TOTAL,
+        DocsClusterBucketTotals, INDEX_SOURCE, SIZE_BUCKET, record_docs_cluster_bucket,
     };
 
     #[test]
     fn record_docs_cluster_bucket_emits_expected_counters() {
-        let disabled_labels = label_values!(
-            DOCS_CLUSTER_BUCKET =>
-            "test-cluster-index".to_string(),
-            "test-cluster-source".to_string(),
-            "disabled".to_string()
+        let index_source = label_values!(
+            INDEX_SOURCE =>
+            "test-cluster-index",
+            "test-cluster-source"
         );
-        let before_groups =
-            counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [disabled_labels.clone()]).get();
-        let before_docs =
-            counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [disabled_labels.clone()]).get();
-        let before_bytes =
-            counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [disabled_labels.clone()]).get();
+        let disabled = label_values!(SIZE_BUCKET => "disabled");
+        let before_groups = counter!(
+            parent: DOCS_CLUSTER_GROUPS_TOTAL,
+            labels: [index_source.clone(), disabled.clone()]
+        )
+        .get();
+        let before_docs = counter!(
+            parent: DOCS_CLUSTER_DOCS_TOTAL,
+            labels: [index_source.clone(), disabled.clone()]
+        )
+        .get();
+        let before_bytes = counter!(
+            parent: DOCS_CLUSTER_BYTES_TOTAL,
+            labels: [index_source.clone(), disabled.clone()]
+        )
+        .get();
 
         record_docs_cluster_bucket(
-            "test-cluster-index",
-            "test-cluster-source",
+            &index_source,
             "disabled",
             DocsClusterBucketTotals {
                 groups: 0,
@@ -265,37 +269,52 @@ mod tests {
         );
 
         assert_eq!(
-            counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [disabled_labels.clone()]).get()
+            counter!(
+                parent: DOCS_CLUSTER_GROUPS_TOTAL,
+                labels: [index_source.clone(), disabled.clone()]
+            )
+            .get()
                 - before_groups,
             0
         );
         assert_eq!(
-            counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [disabled_labels.clone()]).get()
+            counter!(
+                parent: DOCS_CLUSTER_DOCS_TOTAL,
+                labels: [index_source.clone(), disabled.clone()]
+            )
+            .get()
                 - before_docs,
             42
         );
         assert_eq!(
-            counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [disabled_labels]).get()
+            counter!(
+                parent: DOCS_CLUSTER_BYTES_TOTAL,
+                labels: [index_source.clone(), disabled]
+            )
+            .get()
                 - before_bytes,
             8_192
         );
 
-        let bucket_labels = label_values!(
-            DOCS_CLUSTER_BUCKET =>
-            "test-cluster-index".to_string(),
-            "test-cluster-source".to_string(),
-            "2..8".to_string()
-        );
-        let before_groups =
-            counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [bucket_labels.clone()]).get();
-        let before_docs =
-            counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [bucket_labels.clone()]).get();
-        let before_bytes =
-            counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [bucket_labels.clone()]).get();
+        let bucket = label_values!(SIZE_BUCKET => "2..8");
+        let before_groups = counter!(
+            parent: DOCS_CLUSTER_GROUPS_TOTAL,
+            labels: [index_source.clone(), bucket.clone()]
+        )
+        .get();
+        let before_docs = counter!(
+            parent: DOCS_CLUSTER_DOCS_TOTAL,
+            labels: [index_source.clone(), bucket.clone()]
+        )
+        .get();
+        let before_bytes = counter!(
+            parent: DOCS_CLUSTER_BYTES_TOTAL,
+            labels: [index_source.clone(), bucket.clone()]
+        )
+        .get();
 
         record_docs_cluster_bucket(
-            "test-cluster-index",
-            "test-cluster-source",
+            &index_source,
             "2..8",
             DocsClusterBucketTotals {
                 groups: 3,
@@ -305,17 +324,29 @@ mod tests {
         );
 
         assert_eq!(
-            counter!(parent: DOCS_CLUSTER_GROUPS_TOTAL, labels: [bucket_labels.clone()]).get()
+            counter!(
+                parent: DOCS_CLUSTER_GROUPS_TOTAL,
+                labels: [index_source.clone(), bucket.clone()]
+            )
+            .get()
                 - before_groups,
             3
         );
         assert_eq!(
-            counter!(parent: DOCS_CLUSTER_DOCS_TOTAL, labels: [bucket_labels.clone()]).get()
+            counter!(
+                parent: DOCS_CLUSTER_DOCS_TOTAL,
+                labels: [index_source.clone(), bucket.clone()]
+            )
+            .get()
                 - before_docs,
             12
         );
         assert_eq!(
-            counter!(parent: DOCS_CLUSTER_BYTES_TOTAL, labels: [bucket_labels]).get()
+            counter!(
+                parent: DOCS_CLUSTER_BYTES_TOTAL,
+                labels: [index_source, bucket]
+            )
+            .get()
                 - before_bytes,
             24_576
         );
