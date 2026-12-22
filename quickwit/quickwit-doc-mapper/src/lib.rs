@@ -33,6 +33,7 @@ pub use doc_mapper::{
     Automaton, AutomatonWarmup, BinaryFormat, DocMapper, DocMapperBuilder, FastFieldWarmupInfo,
     FieldMappingEntry, FieldMappingType, JsonObject, NamedField, QuickwitBytesOptions,
     QuickwitJsonOptions, TermRange, TokenizerConfig, TokenizerEntry, WarmupInfo, analyze_text,
+    validate_tag,
 };
 use doc_mapper::{
     FastFieldOptions, FieldMappingEntryForSerialization, IndexRecordOptionSchema,

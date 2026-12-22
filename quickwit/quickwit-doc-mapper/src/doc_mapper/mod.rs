@@ -27,7 +27,7 @@ use std::fmt::Debug;
 use std::ops::Bound;
 
 pub use doc_mapper_builder::DocMapperBuilder;
-pub use doc_mapper_impl::DocMapper;
+pub use doc_mapper_impl::{DocMapper, validate_tag};
 pub use field_mapping_entry::{
     BinaryFormat, FastFieldOptions, FieldMappingEntry, QuickwitBytesOptions, QuickwitJsonOptions,
     QuickwitTextNormalizer,

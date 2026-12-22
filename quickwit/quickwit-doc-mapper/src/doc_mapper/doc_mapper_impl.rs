@@ -300,13 +300,14 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
     }
 }
 
-/// Checks that a given field name is a valid candidate for a tag.
+/// Validates that `tag_field_name` is a valid tag field in `schema` and returns its [`NamedField`].
 ///
 /// The conditions are:
-/// - the field must be str, u64, or i64
-/// - if str, the field must use the `raw` tokenizer for indexing.
-/// - the field must be indexed.
-fn validate_tag(tag_field_name: &str, schema: &Schema) -> Result<(), anyhow::Error> {
+/// - the field must exist in `schema`
+/// - the field must be `str`, `u64`, or `i64`
+/// - if `str`, the field must use the `raw` tokenizer for indexing
+/// - the field must be indexed
+pub fn validate_tag(tag_field_name: &str, schema: &Schema) -> anyhow::Result<NamedField> {
     if tag_field_name.starts_with('.') || tag_field_name.starts_with("\\.") {
         bail!("tag field `{tag_field_name}` should not start with a `.`");
     }
@@ -349,7 +350,11 @@ fn validate_tag(tag_field_name: &str, schema: &Schema) -> Result<(), anyhow::Err
             tag_field_name
         )
     }
-    Ok(())
+    Ok(NamedField {
+        name: tag_field_name.to_string(),
+        field,
+        field_type: field_type.clone(),
+    })
 }
 
 /// Checks that a given text/json field name has a registered tokenizer.
@@ -682,27 +687,7 @@ impl DocMapper {
         self.timestamp_field_name.as_deref()
     }
 
-    /// Returns the tag `NameField`s on the current schema.
-    /// Returns an error if a tag field is not found in this schema.
-    pub fn tag_named_fields(&self) -> anyhow::Result<Vec<NamedField>> {
-        let index_schema = self.schema();
-        self.tag_field_names()
-            .iter()
-            .map(|field_name| {
-                index_schema
-                    .get_field(field_name)
-                    .context(format!("field `{field_name}` must exist in the schema"))
-                    .map(|field| NamedField {
-                        name: field_name.clone(),
-                        field,
-                        field_type: index_schema.get_field_entry(field).field_type().clone(),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()
-    }
-
-    /// Returns the tag `NameField`s on the current schema.
-    /// Returns an error if a tag field is not found in this schema.
+    /// Returns the configured tag field names.
     pub fn tag_field_names(&self) -> BTreeSet<String> {
         self.tag_field_names.clone()
     }
@@ -2769,5 +2754,61 @@ mod tests {
         let new_mapper = builder.try_build().unwrap();
 
         assert_eq!(new_mapper.doc_to_json(named_doc.0).unwrap(), doc);
+    }
+
+    #[test]
+    fn test_validate_tag() {
+        let mut schema_builder = tantivy::schema::Schema::builder();
+        let raw_text_field = schema_builder.add_text_field("raw_text", tantivy::schema::STRING);
+        let indexed_u64_field = schema_builder.add_u64_field(
+            "indexed_u64",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        let indexed_i64_field = schema_builder.add_i64_field(
+            "indexed_i64",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        schema_builder.add_text_field("default_text", tantivy::schema::TEXT);
+        schema_builder.add_u64_field("unindexed_u64", tantivy::schema::FAST);
+        schema_builder.add_f64_field(
+            "indexed_f64",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        schema_builder.add_bool_field(
+            "indexed_bool",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        let schema = schema_builder.build();
+
+        let resolved_raw = super::validate_tag("raw_text", &schema).unwrap();
+        assert_eq!(
+            resolved_raw.field, raw_text_field,
+            "raw text field should resolve to its schema Field"
+        );
+        let resolved_u64 = super::validate_tag("indexed_u64", &schema).unwrap();
+        assert_eq!(
+            resolved_u64.field, indexed_u64_field,
+            "indexed u64 field should resolve to its schema Field"
+        );
+        let resolved_i64 = super::validate_tag("indexed_i64", &schema).unwrap();
+        assert_eq!(
+            resolved_i64.field, indexed_i64_field,
+            "indexed i64 field should resolve to its schema Field"
+        );
+
+        for invalid_field_name in [
+            "missing_field",
+            "default_text",
+            "unindexed_u64",
+            "indexed_f64",
+            "indexed_bool",
+            ".leading_dot",
+            "trailing_dot.",
+        ] {
+            assert!(
+                super::validate_tag(invalid_field_name, &schema).is_err(),
+                "field `{invalid_field_name}` should be rejected by validate_tag"
+            );
+        }
     }
 }

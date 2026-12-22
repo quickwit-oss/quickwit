@@ -725,6 +725,194 @@ mod tests {
         Ok(())
     }
 
+    /// Regression test for quickwit-oss/quickwit#7080: splits written under doc mapping A are
+    /// merged and packaged with a newer doc mapping B that adds a new tag field, reorders existing
+    /// fields, and marks previously ineligible fields (unindexed, non-raw text, f64) as tags.
+    #[tokio::test]
+    async fn test_merge_with_doc_mapper_mismatch_tag_fields() -> anyhow::Result<()> {
+        use quickwit_actors::ActorExitStatus;
+        use quickwit_config::{ConfigFormat, SearchSettings, build_doc_mapper};
+        use quickwit_doc_mapper::DocMapping;
+
+        use crate::actors::Packager;
+        use crate::models::PackagedSplitBatch;
+
+        let doc_mapping_a_yaml = r#"
+            field_mappings:
+              - name: ts
+                type: datetime
+                input_formats:
+                  - unix_timestamp
+                fast: true
+              - name: priority
+                type: u64
+                indexed: true
+              - name: region_id
+                type: u64
+                indexed: true
+              - name: unindexed_id
+                type: u64
+                fast: true
+                indexed: false
+              - name: env
+                type: text
+                tokenizer: default
+              - name: score
+                type: f64
+                indexed: true
+            timestamp_field: ts
+        "#;
+        let doc_mapping_b_yaml = r#"
+            field_mappings:
+              - name: ts
+                type: datetime
+                input_formats:
+                  - unix_timestamp
+                fast: true
+              - name: region_id
+                type: u64
+                indexed: true
+              - name: priority
+                type: u64
+                indexed: true
+              - name: unindexed_id
+                type: u64
+                fast: true
+                indexed: true
+              - name: env
+                type: text
+                tokenizer: raw
+              - name: score
+                type: text
+                tokenizer: raw
+              - name: tenant
+                type: text
+                tokenizer: raw
+            timestamp_field: ts
+            tag_fields:
+              - region_id
+              - unindexed_id
+              - env
+              - score
+              - tenant
+        "#;
+        let test_sandbox =
+            TestSandbox::create("test-index-7080", doc_mapping_a_yaml, "", &["env"]).await?;
+        for split_idx in 0..4u64 {
+            let single_doc = std::iter::once(serde_json::json!({
+                "ts": 1631072713u64 + split_idx,
+                "priority": 3u64,
+                "region_id": 41u64,
+                "unindexed_id": 99u64,
+                "env": "US-EAST-1",
+                "score": 0.1f64,
+            }));
+            test_sandbox.add_documents(single_doc).await?;
+        }
+        let doc_mapping_b: DocMapping = ConfigFormat::Yaml.parse(doc_mapping_b_yaml.as_bytes())?;
+        let doc_mapper_b = build_doc_mapper(&doc_mapping_b, &SearchSettings::default())?;
+
+        let metastore = test_sandbox.metastore();
+        let index_uid = test_sandbox.index_uid();
+        let list_splits_request = ListSplitsRequest::try_from_index_uid(index_uid.clone()).unwrap();
+        let split_metas: Vec<SplitMetadata> = metastore
+            .list_splits(list_splits_request)
+            .await
+            .unwrap()
+            .collect_splits_metadata()
+            .await
+            .unwrap();
+        assert_eq!(
+            split_metas.len(),
+            4,
+            "four splits should be published before merging"
+        );
+
+        let merge_scratch_directory = TempDirectory::for_test();
+        let downloaded_splits_directory =
+            merge_scratch_directory.named_temp_child("downloaded-splits-")?;
+        let mut tantivy_dirs: Vec<Box<dyn Directory>> = Vec::new();
+        for split_meta in &split_metas {
+            let split_filename = split_file(split_meta.split_id());
+            let dest_filepath = downloaded_splits_directory.path().join(&split_filename);
+            test_sandbox
+                .storage()
+                .copy_to_file(Path::new(&split_filename), &dest_filepath)
+                .await?;
+            tantivy_dirs.push(get_tantivy_directory_from_split_bundle(&dest_filepath).unwrap());
+        }
+        let merge_operation = MergeOperation::new_merge_operation(split_metas);
+        let merge_task = MergeTask::from_merge_operation_for_test(merge_operation);
+        let merge_scratch = MergeScratch {
+            merge_source: MergeSource::Task(merge_task),
+            tantivy_dirs,
+            merge_scratch_directory,
+            downloaded_splits_directory,
+        };
+        let pipeline_id = MergePipelineId {
+            node_id: test_sandbox.node_id(),
+            index_uid,
+            source_id: test_sandbox.source_id(),
+        };
+
+        let universe = test_sandbox.universe();
+        let (uploader_mailbox, uploader_inbox) = universe.create_test_mailbox();
+        let packager = Packager::new(
+            "MergePackager",
+            doc_mapper_b.tag_field_names(),
+            uploader_mailbox,
+        );
+        let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
+        let merge_executor = MergeExecutor::new(
+            pipeline_id,
+            metastore,
+            doc_mapper_b,
+            IoControls::default(),
+            packager_mailbox,
+            None,
+        );
+        let (merge_executor_mailbox, merge_executor_handle) =
+            universe.spawn_builder().spawn(merge_executor);
+        merge_executor_mailbox.send_message(merge_scratch).await?;
+        merge_executor_handle.process_pending_and_observe().await;
+        packager_handle.process_pending_and_observe().await;
+
+        let uploader_msgs = uploader_inbox.drain_for_test();
+        assert_eq!(
+            uploader_msgs.len(),
+            1,
+            "packager should forward one merged split batch to uploader"
+        );
+        let packaged_split_batch = uploader_msgs[0]
+            .downcast_ref::<PackagedSplitBatch>()
+            .unwrap();
+        assert_eq!(
+            packaged_split_batch.splits.len(),
+            1,
+            "merged batch should contain one packaged split"
+        );
+        let merged_split = &packaged_split_batch.splits[0];
+        assert_eq!(
+            merged_split.split_attrs.num_docs, 4,
+            "merged split should retain all four documents"
+        );
+        let emitted_tags: Vec<&str> = merged_split.tags.iter().map(String::as_str).collect();
+        assert_eq!(
+            emitted_tags,
+            vec!["region_id!", "region_id:41"],
+            "reordered region_id should extract its own values while missing and ineligible \
+             fields emit no tags or `!` markers"
+        );
+
+        let (packager_exit_status, _) = packager_handle.quit().await;
+        assert!(
+            !matches!(packager_exit_status, ActorExitStatus::Panicked),
+            "packager should exit cleanly without panicking"
+        );
+        test_sandbox.assert_quit().await;
+        Ok(())
+    }
+
     #[test]
     fn test_combine_partition_ids_singleton_unchanged() {
         assert_eq!(combine_partition_ids_aux([17]), 17);

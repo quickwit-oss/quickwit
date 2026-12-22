@@ -294,8 +294,9 @@ impl MergePipeline {
             .spawn(merge_uploader);
 
         // Merge Packager
-        let tag_fields = self.params.doc_mapper.tag_named_fields()?;
-        let merge_packager = Packager::new("MergePackager", tag_fields, merge_uploader_mailbox);
+        let tag_field_names = self.params.doc_mapper.tag_field_names();
+        let merge_packager =
+            Packager::new("MergePackager", tag_field_names, merge_uploader_mailbox);
         let (merge_packager_mailbox, merge_packager_handle) = ctx
             .spawn_actor()
             .set_kill_switch(self.kill_switch.clone())
