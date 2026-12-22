@@ -18,12 +18,11 @@ use itertools::Itertools;
 use quickwit_metastore::SplitMetadata;
 use quickwit_proto::types::{IndexUid, SplitId};
 
-use crate::models::{SplitBatchContext, SplitStats};
+use crate::models::SplitBatchContext;
 
 pub struct SplitsUpdate {
     pub index_uid: IndexUid,
     pub new_splits: Vec<SplitMetadata>,
-    pub new_split_stats: Vec<SplitStats>,
     pub replaced_split_ids: Vec<SplitId>,
     pub context: SplitBatchContext,
 }

@@ -370,14 +370,6 @@ quickwit_indexing_docs_cluster_group_size:
   module: quickwit_indexing::metrics
   kind: histogram
   description: Document cluster group size when finalizing an indexed split.
-quickwit_indexing_docs_cluster_level_groups_total:
-  module: quickwit_indexing::metrics
-  kind: counter
-  description: Number of distinct document cluster groups created per fingerprint policy level.
-quickwit_indexing_docs_cluster_policy_absent_docs_total:
-  module: quickwit_indexing::metrics
-  kind: counter
-  description: Documents where all configured fields at a clustering policy level were absent.
 quickwit_indexing_indexing_pipelines:
   module: quickwit_indexing::metrics
   kind: gauge
@@ -410,10 +402,6 @@ quickwit_indexing_published_split_bytes_total:
   module: quickwit_indexing::metrics
   kind: counter
   description: Compressed bytes in successfully published splits.
-quickwit_indexing_published_split_component_bytes_total:
-  module: quickwit_indexing::metrics
-  kind: counter
-  description: Compressed bytes in successfully published splits by split component.
 quickwit_indexing_published_split_docs_total:
   module: quickwit_indexing::metrics
   kind: counter

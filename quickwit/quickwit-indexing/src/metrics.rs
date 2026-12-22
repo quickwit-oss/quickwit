@@ -21,17 +21,12 @@ use quickwit_metrics::{
     label_values, lazy_counter, lazy_gauge, lazy_histogram,
 };
 
-use crate::models::SplitStats;
-
 pub(crate) const ACTOR_NAME: LabelNames<1> = label_names!("actor_name");
 pub(crate) const COMPONENT: LabelNames<1> = label_names!("component");
 pub(crate) const DOCS_CLUSTER_BUCKET: LabelNames<3> =
     label_names!("index", "source", "size_bucket");
-pub(crate) const DOCS_CLUSTER_LEVEL: LabelNames<3> = label_names!("index", "source", "level");
 pub(crate) const INDEX_SOURCE: LabelNames<2> = label_names!("index", "source");
 pub(crate) const PUBLISHED_SPLIT: LabelNames<3> = label_names!("index", "source", "merge_ops");
-pub(crate) const PUBLISHED_SPLIT_COMPONENT: LabelNames<4> =
-    label_names!("index", "source", "merge_ops", "component");
 
 pub(crate) static PROCESSED_DOCS_TOTAL: LazyCounter = lazy_counter!(
         name: "processed_docs_total",
@@ -64,18 +59,6 @@ pub(crate) static DOCS_CLUSTER_BYTES_TOTAL: LazyCounter = lazy_counter!(
     subsystem: "indexing",
 );
 
-pub(crate) static DOCS_CLUSTER_LEVEL_GROUPS_TOTAL: LazyCounter = lazy_counter!(
-    name: "docs_cluster_level_groups_total",
-    description: "Number of distinct document cluster groups created per fingerprint policy level.",
-    subsystem: "indexing",
-);
-
-pub(crate) static DOCS_CLUSTER_POLICY_ABSENT_DOCS_TOTAL: LazyCounter = lazy_counter!(
-    name: "docs_cluster_policy_absent_docs_total",
-    description: "Documents where all configured fields at a clustering policy level were absent.",
-    subsystem: "indexing",
-);
-
 pub(crate) fn record_docs_cluster_bucket(
     index: &str,
     source: &str,
@@ -99,12 +82,6 @@ pub(crate) fn record_docs_cluster_bucket(
 pub(crate) static PUBLISHED_SPLIT_BYTES_TOTAL: LazyCounter = lazy_counter!(
     name: "published_split_bytes_total",
     description: "Compressed bytes in successfully published splits.",
-    subsystem: "indexing",
-);
-
-pub(crate) static PUBLISHED_SPLIT_COMPONENT_BYTES_TOTAL: LazyCounter = lazy_counter!(
-    name: "published_split_component_bytes_total",
-    description: "Compressed bytes in successfully published splits by split component.",
     subsystem: "indexing",
 );
 
@@ -173,18 +150,13 @@ pub(crate) fn record_time_to_search(
 ///
 /// All metrics deliberately use the same labels so ratios computed over a time
 /// window describe the same set of splits.
-pub(crate) fn record_published_split(
-    index_id: &str,
-    split: &SplitMetadata,
-    stats_opt: Option<&SplitStats>,
-) {
+pub(crate) fn record_published_split(index_id: &str, split: &SplitMetadata) {
     let index = quickwit_common::metrics::index_label(index_id);
-    let merge_ops = split.num_merge_ops.to_string();
     let labels = label_values!(
         PUBLISHED_SPLIT =>
         index.to_string(),
         split.source_id.to_string(),
-        merge_ops.clone()
+        split.num_merge_ops.to_string()
     );
     let split_size_bytes = split.footer_offsets.end;
 
@@ -197,36 +169,6 @@ pub(crate) fn record_published_split(
         .inc_by(split.uncompressed_docs_size_in_bytes);
     histogram!(parent: PUBLISHED_SPLIT_SIZE_BYTES, labels: [labels])
         .observe(split_size_bytes as f64);
-
-    if let Some(stats) = stats_opt {
-        let tracked_bytes = stats.store_bytes
-            + stats.fast_bytes
-            + stats.term_bytes
-            + stats.postings_bytes
-            + stats.positions_bytes;
-        let other_bytes = split_size_bytes.saturating_sub(tracked_bytes);
-        let components = [
-            ("store", stats.store_bytes),
-            ("fast", stats.fast_bytes),
-            ("term", stats.term_bytes),
-            ("postings", stats.postings_bytes),
-            ("positions", stats.positions_bytes),
-            ("other", other_bytes),
-        ];
-        for (component, bytes) in components {
-            if bytes > 0 {
-                let comp_labels = label_values!(
-                    PUBLISHED_SPLIT_COMPONENT =>
-                    index.to_string(),
-                    split.source_id.to_string(),
-                    merge_ops.clone(),
-                    component.to_string()
-                );
-                counter!(parent: PUBLISHED_SPLIT_COMPONENT_BYTES_TOTAL, labels: [comp_labels])
-                    .inc_by(bytes);
-            }
-        }
-    }
 }
 
 pub(crate) static INDEXING_PIPELINES: LazyGauge = lazy_gauge!(
@@ -281,65 +223,12 @@ pub(crate) static KAFKA_REBALANCE_TOTAL: LazyCounter = lazy_counter!(
 
 #[cfg(test)]
 mod tests {
-    use quickwit_metastore::SplitMetadata;
     use quickwit_metrics::{counter, label_values};
 
     use super::{
         DOCS_CLUSTER_BUCKET, DOCS_CLUSTER_BYTES_TOTAL, DOCS_CLUSTER_DOCS_TOTAL,
-        PUBLISHED_SPLIT_COMPONENT, PUBLISHED_SPLIT_COMPONENT_BYTES_TOTAL,
-        record_docs_cluster_bucket, record_published_split,
+        record_docs_cluster_bucket,
     };
-    use crate::models::SplitStats;
-
-    #[test]
-    fn record_published_split_emits_component_bytes() {
-        let mut split = SplitMetadata::for_test("split-comp-metrics".into());
-        split.source_id = "test-comp-source".to_string();
-        split.num_merge_ops = 2;
-        split.num_docs = 500;
-        split.uncompressed_docs_size_in_bytes = 50_000;
-        split.footer_offsets = 15_200..15_450;
-
-        let stats = SplitStats {
-            store_bytes: 1_000,
-            fast_bytes: 2_000,
-            term_bytes: 3_000,
-            postings_bytes: 4_000,
-            positions_bytes: 5_000,
-            fieldnorm_bytes: 100,
-            meta_bytes: 50,
-            other_files_bytes: 25,
-            split_fields_bytes: 15,
-            hotcache_bytes: 10,
-            ..Default::default()
-        };
-
-        let index = "test-comp-index";
-        let get_comp = |component: &str| {
-            let labels = label_values!(
-                PUBLISHED_SPLIT_COMPONENT =>
-                index.to_string(),
-                split.source_id.clone(),
-                "2".to_string(),
-                component.to_string()
-            );
-            counter!(parent: PUBLISHED_SPLIT_COMPONENT_BYTES_TOTAL, labels: [labels]).get()
-        };
-
-        let before_store = get_comp("store");
-        let before_other = get_comp("other");
-
-        record_published_split(index, &split, Some(&stats));
-
-        assert_eq!(get_comp("store") - before_store, 1_000);
-        assert_eq!(get_comp("fast"), 2_000);
-        assert_eq!(get_comp("term"), 3_000);
-        assert_eq!(get_comp("postings"), 4_000);
-        assert_eq!(get_comp("positions"), 5_000);
-        // other = fieldnorm(100) + meta(50) + other_files(25) + split_fields(15) + hotcache(10) +
-        // footer(250)
-        assert_eq!(get_comp("other") - before_other, 450);
-    }
 
     #[test]
     fn record_docs_clustering_disabled_records_disabled_bucket() {

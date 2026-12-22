@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use fail::fail_point;
+use itertools::Itertools;
 use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, QueueCapacity};
 use quickwit_common::pubsub::EventBroker;
 use quickwit_common::spawn_named_task;
@@ -522,7 +523,6 @@ impl Handler<EmptySplit> for Uploader {
         let splits_update = SplitsUpdate {
             index_uid: empty_split.index_uid,
             new_splits: Vec::new(),
-            new_split_stats: Vec::new(),
             replaced_split_ids: Vec::new(),
             context: SplitBatchContext {
                 checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
@@ -548,14 +548,12 @@ fn make_publish_operation(
         .iter()
         .flat_map(|(split, _)| split.split_attrs.replaced_split_ids.clone())
         .collect::<HashSet<_>>();
-    let (new_split_stats, new_splits): (Vec<_>, Vec<_>) = packaged_splits_and_metadatas
-        .into_iter()
-        .map(|(split, meta)| (split.split_stats, meta))
-        .unzip();
     SplitsUpdate {
         index_uid,
-        new_splits,
-        new_split_stats,
+        new_splits: packaged_splits_and_metadatas
+            .into_iter()
+            .map(|split_and_meta| split_and_meta.1)
+            .collect_vec(),
         replaced_split_ids: Vec::from_iter(replaced_split_ids),
         context,
     }

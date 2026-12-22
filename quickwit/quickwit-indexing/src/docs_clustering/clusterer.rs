@@ -46,16 +46,13 @@ use std::cmp::Reverse;
 use std::mem;
 
 use fnv::FnvHashMap;
-use quickwit_metrics::{counter, histogram, label_values};
+use quickwit_metrics::{histogram, label_values};
 use smallvec::SmallVec;
 use tantivy::DocId;
 use tantivy::indexer::DocIdMapping;
 
 use super::Fingerprint;
-use crate::metrics::{
-    DOCS_CLUSTER_GROUP_SIZE, DOCS_CLUSTER_LEVEL, DOCS_CLUSTER_LEVEL_GROUPS_TOTAL,
-    DOCS_CLUSTER_POLICY_ABSENT_DOCS_TOTAL, INDEX_SOURCE, record_docs_cluster_bucket,
-};
+use crate::metrics::{DOCS_CLUSTER_GROUP_SIZE, INDEX_SOURCE, record_docs_cluster_bucket};
 
 const CLUSTER_SIZE_BUCKETS: [&str; 6] = ["1", "2..8", "9..64", "65..256", "257..1024", "1025+"];
 
@@ -84,8 +81,6 @@ pub struct DocIdClusterer {
     root: ClusterGroup,
     unclustered_docs: ClusterDocIds,
     unclustered_bytes: u64,
-    /// Number of documents whose policy level `i` had no present fields (indexed by level).
-    absent_docs_by_level: SmallVec<[u64; 4]>,
 }
 
 /// Summary of clustering behavior for a single split, used to emit metrics at finalization.
@@ -93,7 +88,6 @@ pub struct DocIdClusterer {
 struct ClusterMetricsSummary {
     docs_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
     bytes_by_bucket: [u64; CLUSTER_SIZE_BUCKETS.len()],
-    groups_by_level: SmallVec<[u64; 4]>,
 }
 
 /// A group of documents that share the same fingerprint prefix.
@@ -111,18 +105,7 @@ struct ClusterGroup {
 impl DocIdClusterer {
     pub fn push(&mut self, fingerprint_opt: Option<Fingerprint>, doc_id: DocId, num_bytes: u64) {
         match fingerprint_opt {
-            Some(fingerprint) => {
-                let mut mask = fingerprint.absent_levels_mask();
-                while mask != 0 {
-                    let level = mask.trailing_zeros() as usize;
-                    if self.absent_docs_by_level.len() <= level {
-                        self.absent_docs_by_level.resize(level + 1, 0);
-                    }
-                    self.absent_docs_by_level[level] += 1;
-                    mask &= mask - 1;
-                }
-                self.root.push(&fingerprint, doc_id, num_bytes);
-            }
+            Some(fingerprint) => self.root.push(&fingerprint, doc_id, num_bytes),
             None => {
                 self.unclustered_docs.push(doc_id);
                 self.unclustered_bytes += num_bytes;
@@ -139,7 +122,7 @@ impl DocIdClusterer {
     #[cfg(test)]
     fn summarize(&self) -> ClusterMetricsSummary {
         let mut summary = ClusterMetricsSummary::default();
-        self.root.collect_summary(0, &mut summary, &mut |_| {});
+        self.root.collect_summary(&mut summary, &mut |_| {});
         summary
     }
 
@@ -147,10 +130,9 @@ impl DocIdClusterer {
         let hist_labels = label_values!(INDEX_SOURCE => index.to_string(), source.to_string());
         let h = histogram!(parent: DOCS_CLUSTER_GROUP_SIZE, labels: [hist_labels]);
         let mut summary = ClusterMetricsSummary::default();
-        self.root
-            .collect_summary(0, &mut summary, &mut |leaf_size| {
-                h.observe(leaf_size as f64);
-            });
+        self.root.collect_summary(&mut summary, &mut |leaf_size| {
+            h.observe(leaf_size as f64);
+        });
 
         for (bucket_idx, bucket_label) in CLUSTER_SIZE_BUCKETS.iter().enumerate() {
             record_docs_cluster_bucket(
@@ -168,30 +150,6 @@ impl DocIdClusterer {
             self.unclustered_docs.len() as u64,
             self.unclustered_bytes,
         );
-        for (level, &num_groups) in summary.groups_by_level.iter().enumerate() {
-            if num_groups > 0 {
-                let labels = label_values!(
-                    DOCS_CLUSTER_LEVEL =>
-                    index.to_string(),
-                    source.to_string(),
-                    level.to_string()
-                );
-                counter!(parent: DOCS_CLUSTER_LEVEL_GROUPS_TOTAL, labels: [labels])
-                    .inc_by(num_groups);
-            }
-        }
-        for (level, &absent_docs) in self.absent_docs_by_level.iter().enumerate() {
-            if absent_docs > 0 {
-                let labels = label_values!(
-                    DOCS_CLUSTER_LEVEL =>
-                    index.to_string(),
-                    source.to_string(),
-                    level.to_string()
-                );
-                counter!(parent: DOCS_CLUSTER_POLICY_ABSENT_DOCS_TOTAL, labels: [labels])
-                    .inc_by(absent_docs);
-            }
-        }
     }
 
     fn into_sorted_doc_ids(self) -> Vec<DocId> {
@@ -231,7 +189,6 @@ impl ClusterGroup {
 
     fn collect_summary(
         &self,
-        depth: usize,
         summary: &mut ClusterMetricsSummary,
         on_leaf: &mut impl FnMut(usize),
     ) {
@@ -242,14 +199,8 @@ impl ClusterGroup {
             summary.docs_by_bucket[bucket] += leaf_size as u64;
             summary.bytes_by_bucket[bucket] += self.uncompressed_bytes;
         }
-        if !self.children.is_empty() {
-            if summary.groups_by_level.len() <= depth {
-                summary.groups_by_level.resize(depth + 1, 0);
-            }
-            summary.groups_by_level[depth] += self.children.len() as u64;
-            for child in self.children.values() {
-                child.collect_summary(depth + 1, summary, on_leaf);
-            }
+        for child in self.children.values() {
+            child.collect_summary(summary, on_leaf);
         }
     }
 }
@@ -349,31 +300,15 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_buckets_bytes_levels_and_absent_docs() {
+    fn summarizes_buckets_and_bytes() {
         let mut clusterer = DocIdClusterer::default();
-        // Group [1, 10, 100] has 3 docs (bucket "2..8", idx 1), bytes = 100 + 200 + 300 = 600.
-        clusterer.push(
-            Some(Fingerprint::with_absent_levels_mask([1, 10, 100], 1 << 2)),
-            0,
-            100,
-        );
-        clusterer.push(
-            Some(Fingerprint::with_absent_levels_mask([1, 10, 100], 1 << 2)),
-            1,
-            200,
-        );
-        clusterer.push(
-            Some(Fingerprint::with_absent_levels_mask([1, 10, 100], 0)),
-            2,
-            300,
-        );
-        // Singleton [1, 10, 101] has 1 doc (bucket "1", idx 0), bytes = 4096.
-        clusterer.push(
-            Some(Fingerprint::with_absent_levels_mask([1, 10, 101], 1 << 0)),
-            3,
-            4096,
-        );
-        // Singleton [2, 20, 200] has 1 doc (bucket "1", idx 0), bytes = 512.
+        // Group [1, 10, 100] has 3 docs (bucket "2..8"), bytes = 100 + 200 + 300 = 600.
+        clusterer.push(Some(fingerprint([1, 10, 100])), 0, 100);
+        clusterer.push(Some(fingerprint([1, 10, 100])), 1, 200);
+        clusterer.push(Some(fingerprint([1, 10, 100])), 2, 300);
+        // Singleton [1, 10, 101] has 1 doc (bucket "1"), bytes = 4096.
+        clusterer.push(Some(fingerprint([1, 10, 101])), 3, 4096);
+        // Singleton [2, 20, 200] has 1 doc (bucket "1"), bytes = 512.
         clusterer.push(Some(fingerprint([2, 20, 200])), 4, 512);
         // Unclustered doc: 256 bytes.
         clusterer.push(None, 5, 256);
@@ -384,12 +319,9 @@ mod tests {
         expected.bytes_by_bucket[size_bucket_index(1)] = 4096 + 512;
         expected.docs_by_bucket[size_bucket_index(3)] = 3;
         expected.bytes_by_bucket[size_bucket_index(3)] = 600;
-        // Level 0: {1, 2} = 2 groups; Level 1: {10, 20} = 2 groups; Level 2: {100, 101, 200} = 3.
-        expected.groups_by_level = smallvec::smallvec![2, 2, 3];
 
         assert_eq!(summary, expected);
         assert_eq!(clusterer.unclustered_docs.len(), 1);
         assert_eq!(clusterer.unclustered_bytes, 256);
-        assert_eq!(clusterer.absent_docs_by_level.as_slice(), &[1, 0, 2]);
     }
 }
