@@ -124,6 +124,18 @@ where D: Deserializer<'de> {
     Ok(SortBy::from(sort_by_mini_dsl))
 }
 
+/// Deserializes a JSON value that is passed either as is, in a request body, or as a string holding
+/// JSON, in a query string.
+fn from_json_or_json_string<'de, D>(deserializer: D) -> Result<Option<JsonValue>, D::Error>
+where D: Deserializer<'de> {
+    match Option::<JsonValue>::deserialize(deserializer)? {
+        Some(JsonValue::String(json)) => {
+            serde_json::from_str(&json).map_err(serde::de::Error::custom)
+        }
+        json_value_opt => Ok(json_value_opt),
+    }
+}
+
 impl Serialize for SortBy {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
@@ -153,9 +165,13 @@ fn default_max_hits() -> u64 {
 pub struct SearchRequestQueryString {
     /// Query text. The query language is that of tantivy.
     pub query: String,
-    #[param(value_type = Object)]
+    // Swagger UI expands an `Object` query parameter into one parameter per key, so `aggs` is
+    // documented as a string for GET requests.
+    #[param(value_type = Option<String>)]
     #[schema(value_type = Object)]
-    /// The aggregation JSON string.
+    /// The aggregation request, as a JSON object. In a query string, pass it as a JSON string.
+    #[serde(default)]
+    #[serde(deserialize_with = "from_json_or_json_string")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggs: Option<JsonValue>,
     // Fields to search on
@@ -455,8 +471,10 @@ pub fn search_plan_post_handler(
 mod tests {
     use assert_json_diff::{assert_json_eq, assert_json_include};
     use mockall::predicate;
+    use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
     use quickwit_search::{MockSearchService, SearchError};
     use serde_json::{Value as JsonValue, json};
+    use utoipa::OpenApi;
 
     use super::*;
     use crate::recover_fn;
@@ -627,6 +645,65 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn test_rest_search_api_route_aggs() {
+        let aggs = json!({"resolution": {"terms": {"field": "ResolutionWidth"}}});
+        let aggs_json = aggs.to_string();
+        let encoded_aggs = percent_encode(aggs_json.as_bytes(), NON_ALPHANUMERIC);
+
+        for path in ["search", "search-plan"] {
+            let (_, req) = warp::test::request()
+                .path(&format!(
+                    "/quickwit-demo-index/{path}?query=*&aggs={encoded_aggs}"
+                ))
+                .filter(&search_get_filter().or(search_plan_get_filter()).unify())
+                .await
+                .unwrap();
+            assert_eq!(req.aggs, Some(aggs.clone()));
+
+            // The root searcher expects a serialized JSON object, not a JSON string.
+            let search_request = search_request_from_api_request(Vec::new(), req).unwrap();
+            assert_eq!(search_request.aggregation_request, Some(aggs_json.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rest_search_api_route_null_aggs() {
+        let (_, req) = warp::test::request()
+            .path("/quickwit-demo-index/search?query=*&aggs=null")
+            .filter(&search_get_filter())
+            .await
+            .unwrap();
+        assert_eq!(req.aggs, None);
+    }
+
+    #[tokio::test]
+    async fn test_rest_search_api_route_invalid_aggs() {
+        for aggs in ["", "%7B", "not-json"] {
+            let resp = warp::test::request()
+                .path(&format!("/quickwit-demo-index/search?query=*&aggs={aggs}"))
+                .reply(&search_handler(MockSearchService::new()))
+                .await;
+            assert_eq!(resp.status(), 400);
+        }
+    }
+
+    #[test]
+    fn test_search_api_documents_aggs_query_param_as_string() {
+        let openapi = serde_json::to_value(SearchApi::openapi()).unwrap();
+        for path in ["/{index_id}/search", "/{index_id}/search-plan"] {
+            let parameters = openapi["paths"][path]["get"]["parameters"]
+                .as_array()
+                .unwrap();
+            let aggs_param = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "aggs")
+                .unwrap();
+            assert_eq!(aggs_param["schema"]["type"], "string");
+            assert_eq!(aggs_param["required"], false);
+        }
     }
 
     #[tokio::test]
