@@ -46,13 +46,42 @@ use std::cmp::Reverse;
 use std::mem;
 
 use fnv::FnvHashMap;
-use quickwit_metrics::{Labels, histogram};
+use quickwit_metrics::Labels;
 use smallvec::SmallVec;
 use tantivy::DocId;
 use tantivy::indexer::DocIdMapping;
 
 use super::Fingerprint;
-use crate::metrics::DOCS_CLUSTER_GROUP_SIZE;
+use crate::metrics::{DocsClusterBucketTotals, record_docs_cluster_bucket};
+
+const CLUSTER_SIZE_BUCKETS: [&str; 10] = [
+    "1",
+    "2..4",
+    "5..16",
+    "17..64",
+    "65..256",
+    "257..1024",
+    "1025..4096",
+    "4097..16384",
+    "16385..65536",
+    "65537+",
+];
+
+fn size_bucket_index(group_size: usize) -> usize {
+    debug_assert!(group_size > 0);
+    match group_size {
+        0..=1 => 0,
+        2..=4 => 1,
+        5..=16 => 2,
+        17..=64 => 3,
+        65..=256 => 4,
+        257..=1024 => 5,
+        1025..=4096 => 6,
+        4097..=16384 => 7,
+        16385..=65536 => 8,
+        _ => 9,
+    }
+}
 
 // We inline as many DocIds as possible to avoid heap allocations.
 // This is done by calculating the inline capacity based on the size of the Vec<DocId> and the
@@ -67,6 +96,7 @@ const _: () = assert!(mem::size_of::<ClusterDocIds>() == mem::size_of::<Vec<DocI
 pub struct DocIdClusterer {
     root: ClusterGroup,
     unclustered_docs: ClusterDocIds,
+    unclustered_bytes: u64,
 }
 
 /// A group of documents that share the same fingerprint prefix.
@@ -76,15 +106,20 @@ pub struct DocIdClusterer {
 #[derive(Default)]
 struct ClusterGroup {
     num_docs: usize,
+    /// Leaf-only uncompressed byte total for `doc_ids` (not aggregated into ancestor nodes).
+    uncompressed_bytes: u64,
     doc_ids: ClusterDocIds,
     children: FnvHashMap<u64, ClusterGroup>,
 }
 
 impl DocIdClusterer {
-    pub fn push(&mut self, fingerprint_opt: Option<Fingerprint>, doc_id: DocId) {
+    pub fn push(&mut self, fingerprint_opt: Option<Fingerprint>, doc_id: DocId, num_bytes: u64) {
         match fingerprint_opt {
-            Some(fingerprint) => self.root.push(&fingerprint, doc_id),
-            None => self.unclustered_docs.push(doc_id),
+            Some(fingerprint) => self.root.push(&fingerprint, doc_id, num_bytes),
+            None => {
+                self.unclustered_docs.push(doc_id);
+                self.unclustered_bytes += num_bytes;
+            }
         }
     }
 
@@ -94,11 +129,31 @@ impl DocIdClusterer {
         Ok(doc_id_mapping)
     }
 
-    pub(crate) fn observe_cluster_group_sizes<const N: usize>(&self, labels: Labels<N>) {
-        let h = histogram!(parent: DOCS_CLUSTER_GROUP_SIZE, labels: [labels]);
-        self.root.for_each_leaf(&mut |cluster_group_doc_ids| {
-            h.observe(cluster_group_doc_ids.len() as f64);
+    fn summarize(&self) -> [DocsClusterBucketTotals; CLUSTER_SIZE_BUCKETS.len()] {
+        let mut buckets = [DocsClusterBucketTotals::default(); CLUSTER_SIZE_BUCKETS.len()];
+        self.root.for_each_leaf(&mut |doc_ids, uncompressed_bytes| {
+            let bucket = &mut buckets[size_bucket_index(doc_ids.len())];
+            bucket.groups += 1;
+            bucket.docs += doc_ids.len() as u64;
+            bucket.bytes += uncompressed_bytes;
         });
+        buckets
+    }
+
+    pub(crate) fn observe_cluster_metrics(&self, index_source: &Labels<2>) {
+        let buckets = self.summarize();
+        for (&bucket_label, totals) in CLUSTER_SIZE_BUCKETS.iter().zip(buckets) {
+            record_docs_cluster_bucket(index_source, bucket_label, totals);
+        }
+        record_docs_cluster_bucket(
+            index_source,
+            "unclustered",
+            DocsClusterBucketTotals {
+                groups: 0,
+                docs: self.unclustered_docs.len() as u64,
+                bytes: self.unclustered_bytes,
+            },
+        );
     }
 
     fn into_sorted_doc_ids(self) -> Vec<DocId> {
@@ -110,16 +165,19 @@ impl DocIdClusterer {
 }
 
 impl ClusterGroup {
-    fn push(&mut self, fingerprint: &[u64], doc_id: DocId) {
+    fn push(&mut self, fingerprint: &[u64], doc_id: DocId, num_bytes: u64) {
         self.num_docs += 1;
         match fingerprint.split_first() {
             Some((fingerprint_hash, rest)) => {
                 self.children
                     .entry(*fingerprint_hash)
                     .or_default()
-                    .push(rest, doc_id);
+                    .push(rest, doc_id, num_bytes);
             }
-            None => self.doc_ids.push(doc_id),
+            None => {
+                self.doc_ids.push(doc_id);
+                self.uncompressed_bytes += num_bytes;
+            }
         }
     }
 
@@ -133,9 +191,9 @@ impl ClusterGroup {
         }
     }
 
-    fn for_each_leaf(&self, f: &mut impl FnMut(&[DocId])) {
+    fn for_each_leaf(&self, f: &mut impl FnMut(&[DocId], u64)) {
         if !self.doc_ids.is_empty() {
-            f(&self.doc_ids);
+            f(&self.doc_ids, self.uncompressed_bytes);
         }
         for child in self.children.values() {
             child.for_each_leaf(f);
@@ -145,7 +203,10 @@ impl ClusterGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocIdClusterer, Fingerprint};
+    use super::{
+        CLUSTER_SIZE_BUCKETS, DocIdClusterer, DocsClusterBucketTotals, Fingerprint,
+        size_bucket_index,
+    };
 
     fn fingerprint<const N: usize>(hashes: [u64; N]) -> Fingerprint {
         Fingerprint::new(hashes)
@@ -154,11 +215,11 @@ mod tests {
     #[test]
     fn emits_largest_schema_groups_first() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(Some(fingerprint([1, 1])), 0);
-        clusterer.push(Some(fingerprint([2, 1])), 1);
-        clusterer.push(Some(fingerprint([1, 2])), 2);
-        clusterer.push(Some(fingerprint([2, 1])), 3);
-        clusterer.push(Some(fingerprint([1, 1])), 4);
+        clusterer.push(Some(fingerprint([1, 1])), 0, 100);
+        clusterer.push(Some(fingerprint([2, 1])), 1, 100);
+        clusterer.push(Some(fingerprint([1, 2])), 2, 100);
+        clusterer.push(Some(fingerprint([2, 1])), 3, 100);
+        clusterer.push(Some(fingerprint([1, 1])), 4, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [0, 4, 2, 1, 3]);
     }
@@ -166,11 +227,11 @@ mod tests {
     #[test]
     fn emits_largest_sort_groups_first_within_schema() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(Some(fingerprint([1, 1])), 0);
-        clusterer.push(Some(fingerprint([1, 2])), 1);
-        clusterer.push(Some(fingerprint([1, 2])), 2);
-        clusterer.push(Some(fingerprint([1, 1])), 3);
-        clusterer.push(Some(fingerprint([1, 2])), 4);
+        clusterer.push(Some(fingerprint([1, 1])), 0, 100);
+        clusterer.push(Some(fingerprint([1, 2])), 1, 100);
+        clusterer.push(Some(fingerprint([1, 2])), 2, 100);
+        clusterer.push(Some(fingerprint([1, 1])), 3, 100);
+        clusterer.push(Some(fingerprint([1, 2])), 4, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [1, 2, 4, 0, 3]);
     }
@@ -178,12 +239,12 @@ mod tests {
     #[test]
     fn emits_largest_groups_first_with_one_fingerprint_level() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(Some(fingerprint([1])), 0);
-        clusterer.push(Some(fingerprint([2])), 1);
-        clusterer.push(Some(fingerprint([1])), 2);
-        clusterer.push(Some(fingerprint([3])), 3);
-        clusterer.push(Some(fingerprint([3])), 4);
-        clusterer.push(Some(fingerprint([3])), 5);
+        clusterer.push(Some(fingerprint([1])), 0, 100);
+        clusterer.push(Some(fingerprint([2])), 1, 100);
+        clusterer.push(Some(fingerprint([1])), 2, 100);
+        clusterer.push(Some(fingerprint([3])), 3, 100);
+        clusterer.push(Some(fingerprint([3])), 4, 100);
+        clusterer.push(Some(fingerprint([3])), 5, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [3, 4, 5, 0, 2, 1]);
     }
@@ -191,14 +252,14 @@ mod tests {
     #[test]
     fn emits_largest_groups_first_at_each_fingerprint_level() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(Some(fingerprint([1, 1, 1])), 0);
-        clusterer.push(Some(fingerprint([1, 1, 2])), 1);
-        clusterer.push(Some(fingerprint([1, 2, 1])), 2);
-        clusterer.push(Some(fingerprint([1, 2, 1])), 3);
-        clusterer.push(Some(fingerprint([2, 1, 1])), 4);
-        clusterer.push(Some(fingerprint([1, 2, 2])), 5);
-        clusterer.push(Some(fingerprint([1, 2, 1])), 6);
-        clusterer.push(Some(fingerprint([1, 1, 1])), 7);
+        clusterer.push(Some(fingerprint([1, 1, 1])), 0, 100);
+        clusterer.push(Some(fingerprint([1, 1, 2])), 1, 100);
+        clusterer.push(Some(fingerprint([1, 2, 1])), 2, 100);
+        clusterer.push(Some(fingerprint([1, 2, 1])), 3, 100);
+        clusterer.push(Some(fingerprint([2, 1, 1])), 4, 100);
+        clusterer.push(Some(fingerprint([1, 2, 2])), 5, 100);
+        clusterer.push(Some(fingerprint([1, 2, 1])), 6, 100);
+        clusterer.push(Some(fingerprint([1, 1, 1])), 7, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [2, 3, 6, 5, 0, 7, 1, 4]);
     }
@@ -206,11 +267,11 @@ mod tests {
     #[test]
     fn appends_unsorted_docs_in_insertion_order() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(None, 0);
-        clusterer.push(Some(fingerprint([1, 1])), 1);
-        clusterer.push(None, 2);
-        clusterer.push(Some(fingerprint([1, 1])), 3);
-        clusterer.push(None, 4);
+        clusterer.push(None, 0, 100);
+        clusterer.push(Some(fingerprint([1, 1])), 1, 100);
+        clusterer.push(None, 2, 100);
+        clusterer.push(Some(fingerprint([1, 1])), 3, 100);
+        clusterer.push(None, 4, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [1, 3, 0, 2, 4]);
     }
@@ -218,9 +279,9 @@ mod tests {
     #[test]
     fn preserves_order_when_all_docs_are_unsorted() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(None, 0);
-        clusterer.push(None, 1);
-        clusterer.push(None, 2);
+        clusterer.push(None, 0, 100);
+        clusterer.push(None, 1, 100);
+        clusterer.push(None, 2, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [0, 1, 2]);
     }
@@ -228,12 +289,75 @@ mod tests {
     #[test]
     fn preserves_split_doc_ids_across_batches() {
         let mut clusterer = DocIdClusterer::default();
-        clusterer.push(Some(fingerprint([1, 1])), 0);
-        clusterer.push(Some(fingerprint([2, 1])), 1);
+        clusterer.push(Some(fingerprint([1, 1])), 0, 100);
+        clusterer.push(Some(fingerprint([2, 1])), 1, 100);
         // Simulate a second batch appended to the same split: doc IDs must keep increasing.
-        clusterer.push(Some(fingerprint([1, 1])), 2);
-        clusterer.push(None, 3);
+        clusterer.push(Some(fingerprint([1, 1])), 2, 100);
+        clusterer.push(None, 3, 100);
 
         assert_eq!(clusterer.into_sorted_doc_ids(), [0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn summarizes_buckets_and_bytes() {
+        let mut clusterer = DocIdClusterer::default();
+        // Group [1, 10, 100] has 3 docs (bucket "2..4"), bytes = 100 + 200 + 300 = 600.
+        clusterer.push(Some(fingerprint([1, 10, 100])), 0, 100);
+        clusterer.push(Some(fingerprint([1, 10, 100])), 1, 200);
+        clusterer.push(Some(fingerprint([1, 10, 100])), 2, 300);
+        // Singleton [1, 10, 101] has 1 doc (bucket "1"), bytes = 4096.
+        clusterer.push(Some(fingerprint([1, 10, 101])), 3, 4096);
+        // Singleton [2, 20, 200] has 1 doc (bucket "1"), bytes = 512.
+        clusterer.push(Some(fingerprint([2, 20, 200])), 4, 512);
+        // Unclustered doc: 256 bytes.
+        clusterer.push(None, 5, 256);
+
+        let summary = clusterer.summarize();
+        let mut expected = [DocsClusterBucketTotals::default(); CLUSTER_SIZE_BUCKETS.len()];
+        expected[size_bucket_index(1)] = DocsClusterBucketTotals {
+            groups: 2,
+            docs: 2,
+            bytes: 4096 + 512,
+        };
+        expected[size_bucket_index(3)] = DocsClusterBucketTotals {
+            groups: 1,
+            docs: 3,
+            bytes: 600,
+        };
+
+        assert_eq!(summary, expected);
+        assert_eq!(clusterer.unclustered_docs.len(), 1);
+        assert_eq!(clusterer.unclustered_bytes, 256);
+    }
+
+    #[test]
+    fn size_bucket_boundaries() {
+        for (size, expected_label) in [
+            (1, "1"),
+            (2, "2..4"),
+            (4, "2..4"),
+            (5, "5..16"),
+            (16, "5..16"),
+            (17, "17..64"),
+            (64, "17..64"),
+            (65, "65..256"),
+            (256, "65..256"),
+            (257, "257..1024"),
+            (1024, "257..1024"),
+            (1025, "1025..4096"),
+            (4096, "1025..4096"),
+            (4097, "4097..16384"),
+            (16384, "4097..16384"),
+            (16385, "16385..65536"),
+            (65536, "16385..65536"),
+            (65537, "65537+"),
+            (1_000_000, "65537+"),
+        ] {
+            assert_eq!(
+                CLUSTER_SIZE_BUCKETS[size_bucket_index(size)],
+                expected_label,
+                "size={size}"
+            );
+        }
     }
 }
