@@ -30,6 +30,7 @@ mod counting_storage;
 mod debounced_storage;
 mod file_descriptor_cache;
 pub mod metrics;
+mod split_component_ranges;
 mod storage;
 mod timeout_and_retry_storage;
 pub(crate) use debounced_storage::DebouncedStorage;
@@ -73,7 +74,7 @@ pub use self::cache::MockStorageCache;
 pub use self::cache::{
     ByteRangeCache, FileByteRangeCache, MemorySizedCache, StorageCache, wrap_storage_with_cache,
 };
-pub use self::counting_storage::{CountingStorage, DownloadCounters};
+pub use self::counting_storage::{CountingStorage, DownloadCounters, DownloadSnapshot};
 pub use self::local_file_storage::{LocalFileStorage, LocalFileStorageFactory};
 #[cfg(feature = "azure")]
 pub use self::object_storage::{AzureBlobStorage, AzureBlobStorageFactory};
