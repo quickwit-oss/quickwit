@@ -35,7 +35,10 @@ pub(crate) fn quickwit_telemetry_info(config: &NodeConfig) -> QuickwitTelemetryI
         build: BuildTelemetryInfo {
             commit: build_info.commit_short_hash.to_string(),
             target: build_info.build_target.to_string(),
-            release: !build_info.version.ends_with("-nightly"),
+            release: build_info
+                .commit_tags
+                .iter()
+                .any(|tag| tag.starts_with('v')),
         },
         ..Default::default()
     }

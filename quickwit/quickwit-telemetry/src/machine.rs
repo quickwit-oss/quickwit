@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use sysinfo::{
+    MemoryRefreshKind, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
+};
 
 const GIB: u64 = 1 << 30;
 
@@ -43,10 +45,21 @@ pub(crate) fn memory_bucket(num_bytes: u64) -> &'static str {
 }
 
 pub(crate) fn available_memory_num_bytes() -> Option<u64> {
-    let system = System::new_with_specifics(
+    let mut system = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
     )
     .ok()?;
+    if cfg!(target_os = "linux") {
+        let pid = Pid::from_u32(std::process::id());
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        if let Some(limits) = system.process(pid).and_then(Process::cgroup_limits) {
+            return Some(limits.total_memory);
+        }
+    }
     let num_bytes = match system.cgroup_limits() {
         Some(cgroup_limits) => cgroup_limits.total_memory,
         None => system.total_memory(),
