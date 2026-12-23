@@ -41,8 +41,8 @@ use crate::query_builder::build_query;
 use crate::routing_expression::RoutingExpr;
 use crate::{
     Cardinality, DOCUMENT_SIZE_FIELD_NAME, DYNAMIC_FIELD_NAME, DocMapping, DocParsingError,
-    FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, NamedField, QueryParserError, SOURCE_FIELD_NAME,
-    TokenizerEntry, WarmupInfo,
+    FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, QueryParserError, SOURCE_FIELD_NAME, TokenizerEntry,
+    WarmupInfo,
 };
 
 const FIELD_PRESENCE_FIELD: Field = Field::from_field_id(0u32);
@@ -306,7 +306,7 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
 /// - the field must be str, u64, or i64
 /// - if str, the field must use the `raw` tokenizer for indexing.
 /// - the field must be indexed.
-fn validate_tag(tag_field_name: &str, schema: &Schema) -> Result<(), anyhow::Error> {
+pub fn validate_tag(tag_field_name: &str, schema: &Schema) -> Result<(), anyhow::Error> {
     if tag_field_name.starts_with('.') || tag_field_name.starts_with("\\.") {
         bail!("tag field `{tag_field_name}` should not start with a `.`");
     }
@@ -682,27 +682,7 @@ impl DocMapper {
         self.timestamp_field_name.as_deref()
     }
 
-    /// Returns the tag `NameField`s on the current schema.
-    /// Returns an error if a tag field is not found in this schema.
-    pub fn tag_named_fields(&self) -> anyhow::Result<Vec<NamedField>> {
-        let index_schema = self.schema();
-        self.tag_field_names()
-            .iter()
-            .map(|field_name| {
-                index_schema
-                    .get_field(field_name)
-                    .context(format!("field `{field_name}` must exist in the schema"))
-                    .map(|field| NamedField {
-                        name: field_name.clone(),
-                        field,
-                        field_type: index_schema.get_field_entry(field).field_type().clone(),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()
-    }
-
-    /// Returns the tag `NameField`s on the current schema.
-    /// Returns an error if a tag field is not found in this schema.
+    /// Returns the configured tag field names.
     pub fn tag_field_names(&self) -> BTreeSet<String> {
         self.tag_field_names.clone()
     }
@@ -2769,5 +2749,52 @@ mod tests {
         let new_mapper = builder.try_build().unwrap();
 
         assert_eq!(new_mapper.doc_to_json(named_doc.0).unwrap(), doc);
+    }
+
+    #[test]
+    fn test_validate_tag() {
+        let mut schema_builder = tantivy::schema::Schema::builder();
+        schema_builder.add_text_field("raw_text", tantivy::schema::STRING);
+        schema_builder.add_u64_field(
+            "indexed_u64",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        schema_builder.add_i64_field(
+            "indexed_i64",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        schema_builder.add_text_field("default_text", tantivy::schema::TEXT);
+        schema_builder.add_u64_field("unindexed_u64", tantivy::schema::FAST);
+        schema_builder.add_f64_field(
+            "indexed_f64",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        schema_builder.add_bool_field(
+            "indexed_bool",
+            tantivy::schema::NumericOptions::default().set_indexed(),
+        );
+        let schema = schema_builder.build();
+
+        for valid_field_name in ["raw_text", "indexed_u64", "indexed_i64"] {
+            assert!(
+                super::validate_tag(valid_field_name, &schema).is_ok(),
+                "field `{valid_field_name}` should be accepted by validate_tag"
+            );
+        }
+
+        for invalid_field_name in [
+            "missing_field",
+            "default_text",
+            "unindexed_u64",
+            "indexed_f64",
+            "indexed_bool",
+            ".leading_dot",
+            "trailing_dot.",
+        ] {
+            assert!(
+                super::validate_tag(invalid_field_name, &schema).is_err(),
+                "field `{invalid_field_name}` should be rejected by validate_tag"
+            );
+        }
     }
 }

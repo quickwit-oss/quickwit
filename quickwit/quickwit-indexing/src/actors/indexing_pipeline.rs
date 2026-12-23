@@ -379,8 +379,8 @@ impl IndexingPipeline {
             .spawn(uploader);
 
         // Packager
-        let tag_fields = self.params.doc_mapper.tag_named_fields()?;
-        let packager = Packager::new("Packager", tag_fields, uploader_mailbox);
+        let tag_field_names = self.params.doc_mapper.tag_field_names();
+        let packager = Packager::new("Packager", tag_field_names, uploader_mailbox);
         let (packager_mailbox, packager_handle) = ctx
             .spawn_actor()
             .set_kill_switch(self.kill_switch.clone())

@@ -25,8 +25,8 @@ use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, Qu
 use quickwit_common::runtimes::RuntimeType;
 use quickwit_common::temp_dir::TempDirectory;
 use quickwit_directories::write_hotcache;
-use quickwit_doc_mapper::NamedField;
 use quickwit_doc_mapper::tag_pruning::append_to_tag_set;
+use quickwit_doc_mapper::{NamedField, validate_tag};
 use quickwit_proto::search::{ListFieldsEntry, ListFieldsMetadata, ListFieldsType};
 use tantivy::index::FieldMetadata;
 use tantivy::schema::{FieldType, Type};
@@ -61,20 +61,21 @@ use crate::models::{
 pub struct Packager {
     actor_name: &'static str,
     uploader_mailbox: Mailbox<Uploader>,
-    /// List of tag fields ([`Vec<NamedField>`]) defined in the index config.
-    tag_fields: Vec<NamedField>,
+    /// Tag field names from the index config, resolved against each split's own schema because
+    /// splits being merged or deleted may come from an older doc mapping.
+    tag_field_names: BTreeSet<String>,
 }
 
 impl Packager {
     pub fn new(
         actor_name: &'static str,
-        tag_fields: Vec<NamedField>,
+        tag_field_names: BTreeSet<String>,
         uploader_mailbox: Mailbox<Uploader>,
     ) -> Packager {
         Packager {
             actor_name,
             uploader_mailbox,
-            tag_fields,
+            tag_field_names,
         }
     }
 
@@ -85,7 +86,7 @@ impl Packager {
     ) -> anyhow::Result<PackagedSplit> {
         let index_meta = split.index.load_metas()?;
         assert_eq!(index_meta.segments.len(), 1);
-        let packaged_split = create_packaged_split(&index_meta, split, &self.tag_fields, ctx)?;
+        let packaged_split = create_packaged_split(&index_meta, split, &self.tag_field_names, ctx)?;
         Ok(packaged_split)
     }
 }
@@ -266,7 +267,7 @@ fn try_extract_terms(
 fn create_packaged_split(
     index_meta: &IndexMeta,
     split: IndexedSplit,
-    tag_fields: &[NamedField],
+    tag_field_names: &BTreeSet<String>,
     ctx: &ActorContext<Packager>,
 ) -> anyhow::Result<PackagedSplit> {
     debug!(split_id = %split.split_id(), "create-packaged-split");
@@ -274,7 +275,7 @@ fn create_packaged_split(
 
     // Extracts tag values from inverted indexes only when a field cardinality is less
     // than `MAX_VALUES_PER_TAG_FIELD`.
-    debug!(split_id = %split.split_id(), tag_fields =? tag_fields, "extract-tags-values");
+    debug!(split_id = %split.split_id(), tag_field_names = ?tag_field_names, "extract-tags-values");
     let index_reader = split
         .index
         .reader_builder()
@@ -282,9 +283,30 @@ fn create_packaged_split(
         .try_into()?;
 
     let fields_metadata = split.index.fields_metadata()?;
+    let schema = split.index.schema();
 
     let mut tags = BTreeSet::default();
-    for named_field in tag_fields {
+    for tag_field_name in tag_field_names {
+        // Re-validate against this split's own schema because it may come from an older doc
+        // mapping where the field was missing, unindexed, non-raw text, or another type.
+        // Skipping avoids emitting `<field>!`, which would otherwise prune valid matches.
+        if let Err(validation_err) = validate_tag(tag_field_name, &schema) {
+            debug!(
+                split_id = %split.split_id(),
+                tag_field = %tag_field_name,
+                reason = %validation_err,
+                "skipping tag extraction for split"
+            );
+            continue;
+        }
+        let Ok(field) = schema.get_field(tag_field_name) else {
+            continue;
+        };
+        let named_field = NamedField {
+            name: tag_field_name.clone(),
+            field,
+            field_type: schema.get_field_entry(field).field_type().clone(),
+        };
         let inverted_indexes = index_reader
             .searcher()
             .segment_readers()
@@ -292,7 +314,7 @@ fn create_packaged_split(
             .map(|segment| segment.inverted_index(named_field.field))
             .collect::<Result<Vec<_>, _>>()?;
 
-        match try_extract_terms(named_field, &inverted_indexes, MAX_VALUES_PER_TAG_FIELD) {
+        match try_extract_terms(&named_field, &inverted_indexes, MAX_VALUES_PER_TAG_FIELD) {
             Ok(terms) => {
                 append_to_tag_set(&named_field.name, &terms, &mut tags);
             }
@@ -379,7 +401,7 @@ fn tantivy_type_to_list_field_type(typ: Type) -> ListFieldsType {
 
 /// Reads u64 from stored term data.
 fn u64_from_term_data(data: &[u8]) -> anyhow::Result<u64> {
-    let u64_bytes: [u8; 8] = data[0..8]
+    let u64_bytes: [u8; 8] = data
         .try_into()
         .context("could not interpret term bytes as u64")?;
     Ok(u64::from_be_bytes(u64_bytes))
@@ -549,18 +571,10 @@ mod tests {
         Ok(indexed_split)
     }
 
-    fn get_tag_fields(schema: Schema, field_names: &[&str]) -> Vec<NamedField> {
+    fn get_tag_field_names(field_names: &[&str]) -> BTreeSet<String> {
         field_names
             .iter()
-            .map(|field_name| {
-                let field = schema.get_field(field_name).unwrap();
-                let field_type = schema.get_field_entry(field).field_type().clone();
-                NamedField {
-                    name: field_name.to_string(),
-                    field,
-                    field_type,
-                }
-            })
+            .map(|field_name| (*field_name).to_string())
             .collect()
     }
 
@@ -573,13 +587,10 @@ mod tests {
             DateTime::from_timestamp_secs(1628203589),
             DateTime::from_timestamp_secs(1628203640),
         ])?;
-        let tag_fields = get_tag_fields(
-            indexed_split.index.schema(),
-            &[
-                "tag_str", "tag_many", "tag_u64", "tag_i64", "tag_f64", "tag_bool",
-            ],
-        );
-        let packager = Packager::new("TestPackager", tag_fields, mailbox);
+        let tag_field_names = get_tag_field_names(&[
+            "tag_str", "tag_many", "tag_u64", "tag_i64", "tag_f64", "tag_bool",
+        ]);
+        let packager = Packager::new("TestPackager", tag_field_names, mailbox);
         let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
         packager_mailbox
             .send_message(IndexedSplitBatch {
@@ -601,20 +612,18 @@ mod tests {
             .downcast_ref::<PackagedSplitBatch>()
             .unwrap();
         let split = &packaged_split.splits[0];
+        let emitted_tags: Vec<&str> = split.tags.iter().map(String::as_str).collect();
         assert_eq!(
-            &split.tags.iter().map(|s| s.as_str()).collect::<Vec<&str>>(),
-            &[
-                "tag_bool!",
-                "tag_bool:true",
-                "tag_f64!",
-                "tag_f64:-42.02",
+            emitted_tags,
+            vec![
                 "tag_i64!",
                 "tag_i64:-42",
                 "tag_str!",
                 "tag_str:value",
                 "tag_u64!",
-                "tag_u64:42"
-            ]
+                "tag_u64:42",
+            ],
+            "only indexed raw-text, u64, and i64 fields within cardinality limit should emit tags"
         );
         assert_eq!(
             split.split_attrs.time_range,
@@ -625,5 +634,80 @@ mod tests {
         );
         universe.assert_quit().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_packager_skips_missing_and_ineligible_tag_fields_on_split_schema()
+    -> anyhow::Result<()> {
+        quickwit_common::setup_logging_for_test();
+        let indexed_split =
+            make_indexed_split_for_test(&[DateTime::from_timestamp_secs(1628203589)])?;
+        let universe = Universe::with_accelerated_time();
+        let (uploader_mailbox, uploader_inbox) = universe.create_test_mailbox();
+        let tag_field_names = get_tag_field_names(&[
+            "tag_u64",
+            "missing_tag",
+            "timestamp",
+            "text",
+            "tag_f64",
+            "tag_bool",
+        ]);
+        let packager = Packager::new("TestPackager", tag_field_names, uploader_mailbox);
+        let (packager_mailbox, packager_handle) = universe.spawn_builder().spawn(packager);
+        packager_mailbox
+            .send_message(IndexedSplitBatch {
+                splits: vec![indexed_split],
+                context: SplitBatchContext::default(),
+            })
+            .await?;
+        assert_eq!(
+            packager_handle.process_pending_and_observe().await.obs_type,
+            ObservationType::Alive
+        );
+
+        let packaged_batches = uploader_inbox.drain_for_test();
+        assert_eq!(
+            packaged_batches.len(),
+            1,
+            "packager should emit one packaged split batch"
+        );
+        let packaged_batch = packaged_batches[0]
+            .downcast_ref::<PackagedSplitBatch>()
+            .unwrap();
+        let emitted_tags: Vec<&str> = packaged_batch.splits[0]
+            .tags
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            emitted_tags,
+            vec!["tag_u64!", "tag_u64:42"],
+            "only tag-eligible fields present in the split schema should emit tags or `!` markers"
+        );
+
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[test]
+    fn test_u64_from_term_data() {
+        let valid_bytes = 42u64.to_be_bytes();
+        assert_eq!(
+            u64_from_term_data(&valid_bytes).unwrap(),
+            42u64,
+            "8-byte big-endian slice should decode to its u64 value"
+        );
+        assert!(
+            u64_from_term_data(&[]).is_err(),
+            "empty slice should return an error instead of panicking"
+        );
+        assert!(
+            u64_from_term_data(b"short").is_err(),
+            "slice shorter than 8 bytes should return an error instead of panicking"
+        );
+        assert!(
+            u64_from_term_data(&[0u8; 9]).is_err(),
+            "slice longer than 8 bytes should return an error instead of truncating"
+        );
     }
 }
