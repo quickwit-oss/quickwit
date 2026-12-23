@@ -109,8 +109,20 @@ impl FullTextParams {
             return Ok(self.zero_terms_query.into());
         }
         if terms.len() == 1 {
-            let term = terms.pop().unwrap().1;
-            return Ok(TantivyTermQuery::new(term, IndexRecordOption::WithFreqs).into());
+            let term_with_pos = terms.pop().unwrap();
+            return match self.mode {
+                FullTextMode::BoolPrefix { max_expansions, .. } => {
+                    let mut phrase_prefix_query =
+                        TantivyPhrasePrefixQuery::new_with_offset(vec![term_with_pos]);
+                    phrase_prefix_query.set_max_expansions(max_expansions);
+                    Ok(phrase_prefix_query.into())
+                }
+                FullTextMode::Bool { .. }
+                | FullTextMode::Phrase { .. }
+                | FullTextMode::PhraseFallbackToIntersection => {
+                    Ok(TantivyTermQuery::new(term_with_pos.1, IndexRecordOption::WithFreqs).into())
+                }
+            };
         }
         match self.mode {
             FullTextMode::Bool { operator } => {
@@ -209,8 +221,9 @@ impl From<BooleanOperand> for FullTextMode {
 /// The tokens might be transformed into a phrase queries,
 /// into a disjunction, or into a conjunction.
 ///
-/// If after tokenization, a single term is emitted, it will naturally be
-/// produce a tantivy TermQuery.
+/// If after tokenization, a single term is emitted, it will naturally
+/// produce a tantivy TermQuery (except for `FullTextMode::BoolPrefix`, which
+/// produces a single-term `PhrasePrefixQuery`).
 ///
 /// If no terms is emitted, it will produce a query that match all or no documents,
 /// depending on `full_text_params.zero_terms_query`.
@@ -301,11 +314,14 @@ impl FullTextQuery {
 
 #[cfg(test)]
 mod tests {
-    use tantivy::schema::{DateOptions, DateTimePrecision, Schema, TEXT};
+    use tantivy::collector::Count;
+    use tantivy::query::Query as TantivyQuery;
+    use tantivy::schema::{DateOptions, DateTimePrecision, FAST, Schema, TEXT};
+    use tantivy::{Index, doc};
 
-    use crate::BooleanOperand;
     use crate::query_ast::tantivy_query_ast::TantivyQueryAst;
     use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, FullTextMode, FullTextQuery};
+    use crate::{BooleanOperand, InvalidQuery, MatchAllOrNone};
 
     #[test]
     fn test_zero_terms() {
@@ -452,5 +468,157 @@ mod tests {
             .unwrap();
         let bool_query = ast.as_bool_query().unwrap();
         assert_eq!(bool_query.must.len(), 2);
+    }
+
+    #[test]
+    fn test_full_text_bool_prefix_single_term() {
+        let mut schema_builder = Schema::builder();
+        let body_field = schema_builder.add_text_field("body", TEXT);
+        let schema = schema_builder.build();
+
+        let make_query = |text: &str, tokenizer: Option<&str>| FullTextQuery {
+            field: "body".to_string(),
+            text: text.to_string(),
+            params: super::FullTextParams {
+                tokenizer: tokenizer.map(str::to_string),
+                mode: FullTextMode::BoolPrefix {
+                    operator: BooleanOperand::And,
+                    max_expansions: 50,
+                },
+                zero_terms_query: MatchAllOrNone::MatchNone,
+            },
+            lenient: false,
+        };
+
+        // Default tokenizer, single token.
+        let query = make_query("Hel", None);
+        let ast = query
+            .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap();
+        let leaf = ast.as_leaf().unwrap();
+        assert_eq!(
+            &format!("{leaf:?}"),
+            r#"PhrasePrefixQuery { field: Field(0), phrase_terms: [], prefix: (0, Term(field=0, type=Str, "hel")), max_expansions: 50 }"#
+        );
+
+        // Raw tokenizer always emits a single token.
+        let raw_query = make_query("Hello w", Some("raw"));
+        let raw_ast = raw_query
+            .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap();
+        let raw_leaf = raw_ast.as_leaf().unwrap();
+        assert_eq!(
+            &format!("{raw_leaf:?}"),
+            r#"PhrasePrefixQuery { field: Field(0), phrase_terms: [], prefix: (0, Term(field=0, type=Str, "Hello w")), max_expansions: 50 }"#
+        );
+
+        // Verify actual prefix matching against a Tantivy index.
+        let index = Index::create_in_ram(schema.clone());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        writer
+            .add_document(doc!(body_field => "hello world"))
+            .unwrap();
+        writer.add_document(doc!(body_field => "help me")).unwrap();
+        writer.add_document(doc!(body_field => "goodbye")).unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+
+        let tantivy_query: Box<dyn TantivyQuery> = ast.simplify().into();
+        let count = searcher.search(&tantivy_query, &Count).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn test_full_text_bool_prefix_multi_term_and_zero_terms() {
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field("body", TEXT);
+        let schema = schema_builder.build();
+
+        let multi_term_query = FullTextQuery {
+            field: "body".to_string(),
+            text: "Hello wo".to_string(),
+            params: super::FullTextParams {
+                tokenizer: None,
+                mode: FullTextMode::BoolPrefix {
+                    operator: BooleanOperand::And,
+                    max_expansions: 25,
+                },
+                zero_terms_query: MatchAllOrNone::MatchNone,
+            },
+            lenient: false,
+        };
+        let ast = multi_term_query
+            .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap();
+        let bool_query = ast.as_bool_query().unwrap();
+        assert_eq!(bool_query.must.len(), 2);
+        assert_eq!(
+            &format!("{:?}", bool_query.must[0].as_leaf().unwrap()),
+            r#"TermQuery(Term(field=0, type=Str, "hello"))"#
+        );
+        assert_eq!(
+            &format!("{:?}", bool_query.must[1].as_leaf().unwrap()),
+            r#"PhrasePrefixQuery { field: Field(0), phrase_terms: [], prefix: (1, Term(field=0, type=Str, "wo")), max_expansions: 25 }"#
+        );
+
+        let zero_term_query = FullTextQuery {
+            field: "body".to_string(),
+            text: "".to_string(),
+            params: super::FullTextParams {
+                tokenizer: None,
+                mode: FullTextMode::BoolPrefix {
+                    operator: BooleanOperand::Or,
+                    max_expansions: 25,
+                },
+                zero_terms_query: MatchAllOrNone::MatchAll,
+            },
+            lenient: false,
+        };
+        let zero_ast = zero_term_query
+            .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap();
+        assert_eq!(zero_ast.const_predicate(), Some(MatchAllOrNone::MatchAll));
+    }
+
+    #[test]
+    fn test_full_text_bool_prefix_rejects_fast_only_field() {
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field("fast_only", FAST);
+        let schema = schema_builder.build();
+
+        let bool_prefix_query = FullTextQuery {
+            field: "fast_only".to_string(),
+            text: "hel".to_string(),
+            params: super::FullTextParams {
+                tokenizer: None,
+                mode: FullTextMode::BoolPrefix {
+                    operator: BooleanOperand::Or,
+                    max_expansions: 50,
+                },
+                zero_terms_query: MatchAllOrNone::MatchNone,
+            },
+            lenient: false,
+        };
+        let err = bool_prefix_query
+            .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+            .unwrap_err();
+        assert!(matches!(err, InvalidQuery::SchemaError(_)));
+
+        // Non-prefix modes still allow fast-only text fields.
+        let bool_query = FullTextQuery {
+            field: "fast_only".to_string(),
+            text: "hello".to_string(),
+            params: super::FullTextParams {
+                tokenizer: None,
+                mode: BooleanOperand::Or.into(),
+                zero_terms_query: MatchAllOrNone::MatchNone,
+            },
+            lenient: false,
+        };
+        assert!(
+            bool_query
+                .build_tantivy_ast_call(&BuildTantivyAstContext::for_test(&schema))
+                .is_ok()
+        );
     }
 }

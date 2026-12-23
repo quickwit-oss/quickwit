@@ -23,7 +23,7 @@ use tantivy::schema::{
 use crate::InvalidQuery;
 use crate::MatchAllOrNone::MatchNone as TantivyEmptyQuery;
 use crate::json_literal::InterpretUserInput;
-use crate::query_ast::full_text_query::FullTextParams;
+use crate::query_ast::full_text_query::{FullTextMode, FullTextParams};
 use crate::query_ast::tantivy_query_ast::{TantivyBoolQuery, TantivyQueryAst};
 use crate::tokenizers::{RAW_TOKENIZER_NAME, TokenizerManager};
 
@@ -154,9 +154,15 @@ fn compute_query_with_field(
             let columnar_opt = TextFieldIndexing::default()
                 .set_fieldnorms(false)
                 .set_tokenizer(RAW_TOKENIZER_NAME);
+            // `BoolPrefix` emits a `PhrasePrefixQuery` (inverted-index range query),
+            // which silently returns empty results on non-indexed fast-only fields.
+            let allow_fast_field_fallback =
+                !matches!(full_text_params.mode, FullTextMode::BoolPrefix { .. });
             let text_field_indexing = text_options
                 .get_indexing_options()
-                .or_else(|| text_options.is_fast().then_some(&columnar_opt))
+                .or_else(|| {
+                    (allow_fast_field_fallback && text_options.is_fast()).then_some(&columnar_opt)
+                })
                 .ok_or_else(|| {
                     InvalidQuery::SchemaError(format!(
                         "field {} is not full-text searchable",
