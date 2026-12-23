@@ -30,6 +30,7 @@ mod debug_proxy_directory;
 mod hot_directory;
 mod storage_directory;
 mod union_directory;
+mod whole_file_read;
 
 pub use self::bundle_directory::{BundleDirectory, get_hotcache_from_split, read_split_footer};
 pub use self::caching_directory::{

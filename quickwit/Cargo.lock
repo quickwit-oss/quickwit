@@ -7648,6 +7648,7 @@ dependencies = [
  "futures",
  "postcard",
  "quickwit-common",
+ "quickwit-metrics",
  "quickwit-storage",
  "rand 0.10.3",
  "serde",
