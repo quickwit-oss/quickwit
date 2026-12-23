@@ -15,6 +15,7 @@
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -211,6 +212,9 @@ fn configure_storage_retries(
 /// If `warmup_memory` is provided, every buffered read that misses the hotcache and the ephemeral
 /// cache first reserves memory in it, and fails if the warmup memory limit would be exceeded.
 /// Streaming reads bypass the ephemeral cache and its reservations.
+///
+/// With an ephemeral cache, the small split files selected by [`whole_file_lengths`] are fetched
+/// whole on their first cache miss.
 pub(crate) async fn open_index_with_caches(
     searcher_context: &SearcherContext,
     index_storage: Arc<dyn Storage>,
@@ -228,6 +232,7 @@ pub(crate) async fn open_index_with_caches(
         split_and_footer_offsets,
     )
     .await?;
+    let whole_file_lengths = whole_file_lengths(searcher_context, &bundle_storage).await?;
 
     let directory = StorageDirectory::new(Arc::new(bundle_storage));
 
@@ -236,6 +241,9 @@ pub(crate) async fn open_index_with_caches(
         // Storage cache hits are also kept in the ephemeral cache, so they count too.
         if let Some(warmup_memory) = warmup_memory {
             caching_directory = caching_directory.with_memory_reserver(warmup_memory);
+        }
+        if !whole_file_lengths.is_empty() {
+            caching_directory = caching_directory.with_whole_file_reads(whole_file_lengths);
         }
         HotDirectory::open(caching_directory, hotcache_bytes)?
     } else {
@@ -253,6 +261,41 @@ pub(crate) async fn open_index_with_caches(
     );
     set_expr_compilation_cache(&mut index);
     Ok((index, hot_directory))
+}
+
+/// Returns the lengths of the split files to fetch whole on their first cache miss: the ones of at
+/// most `whole_file_fetch_max_size` with an extension in `whole_file_fetch_extensions`.
+///
+/// Empty without the storage cache: every request would then fetch the whole files again.
+async fn whole_file_lengths(
+    searcher_context: &SearcherContext,
+    bundle_storage: &BundleStorage,
+) -> anyhow::Result<HashMap<PathBuf, usize>> {
+    let searcher_config = &searcher_context.searcher_config;
+    let max_num_bytes = searcher_config
+        .effective_whole_file_fetch_max_size()
+        .as_u64();
+    let mut file_lengths = HashMap::new();
+    if searcher_context.storage_cache_opt.is_none() || max_num_bytes == 0 {
+        return Ok(file_lengths);
+    }
+    for path in bundle_storage.iter_files() {
+        let Some(extension) = path.extension().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !searcher_config
+            .whole_file_fetch_extensions
+            .iter()
+            .any(|eligible_extension| eligible_extension == extension)
+        {
+            continue;
+        }
+        let file_num_bytes = bundle_storage.file_num_bytes(path).await?;
+        if file_num_bytes <= max_num_bytes {
+            file_lengths.insert(path.clone(), usize::try_from(file_num_bytes)?);
+        }
+    }
+    Ok(file_lengths)
 }
 
 /// Runs `fut`, racing it against `cancel`. If cancellation fires first, the

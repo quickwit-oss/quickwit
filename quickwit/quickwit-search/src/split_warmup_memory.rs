@@ -151,6 +151,21 @@ impl MemoryReserver for SplitWarmupMemory {
         }
     }
 
+    /// Refuses, rather than failing or waiting, past half of the per-split limit, so that
+    /// whole-file reads never take the memory the required reads need, or if the global warmup
+    /// memory is full.
+    fn try_reserve_optional_memory(&self, num_bytes: u64) -> Option<MemoryReservation<'_>> {
+        let mut state = self.lock_state();
+        let needed_num_bytes = state.in_use + num_bytes;
+        if needed_num_bytes > state.reservation.max_num_bytes() / 2
+            || !state.grow_reservation(needed_num_bytes)
+        {
+            return None;
+        }
+        state.in_use = needed_num_bytes;
+        Some(MemoryReservation::new(self, num_bytes))
+    }
+
     /// Gives back memory reserved for a read that failed. The reservation itself is not shrunk:
     /// `release_unused_memory` does it after the warmup.
     ///
@@ -538,5 +553,29 @@ mod tests {
             join_result.unwrap();
         }
         assert_eq!(global.allocated(), 0);
+    }
+
+    #[test]
+    fn test_try_reserve_optional_memory() {
+        let global = global_warmup_memory_with_split_max(100, 40);
+        let split_memory = split_warmup_memory(&global, 10 * MB);
+        let _required_reservation = reserve_now(&split_memory, 5 * MB).unwrap();
+        // Up to half of the 40MB per-split limit.
+        let _optional_reservation = split_memory.try_reserve_optional_memory(15 * MB).unwrap();
+        assert!(split_memory.try_reserve_optional_memory(MB).is_none());
+        assert!(!split_memory.has_run_out_of_memory());
+        // Required reads can still use the other half.
+        let _other_required_reservation = reserve_now(&split_memory, 20 * MB).unwrap();
+    }
+
+    #[test]
+    fn test_try_reserve_optional_memory_never_waits() {
+        let global = global_warmup_memory_with_split_max(100, 80);
+        let _oldest_reservation = global.try_allocate(0).unwrap();
+        // Not the oldest split search: limited to 100MB - 80MB = 20MB.
+        let split_memory = split_warmup_memory(&global, 10 * MB);
+        // Below half of the per-split limit, but over the global memory left.
+        assert!(split_memory.try_reserve_optional_memory(25 * MB).is_none());
+        assert_eq!(split_memory.reserved_num_bytes(), 10 * MB);
     }
 }

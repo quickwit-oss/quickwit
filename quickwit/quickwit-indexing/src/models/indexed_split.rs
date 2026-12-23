@@ -154,11 +154,12 @@ impl IndexedSplitBuilder {
         let index = if let Some(doc_id_clusterer) = self.doc_id_clusterer_opt {
             // Update metrics for document clustering.
             let index_label = index_label(&split_attrs.index_uid.index_id);
-            let labels = label_values!(
-                INDEX_SOURCE => index_label.to_string(),
-                split_attrs.source_id.to_string()
+            let index_source = label_values!(
+                INDEX_SOURCE =>
+                index_label.to_string(),
+                split_attrs.source_id.clone()
             );
-            doc_id_clusterer.observe_cluster_group_sizes(labels);
+            doc_id_clusterer.observe_cluster_metrics(&index_source);
 
             // Finalize the index with the doc id mapping.
             let doc_id_mapping = doc_id_clusterer

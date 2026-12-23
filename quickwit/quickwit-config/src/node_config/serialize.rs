@@ -946,6 +946,10 @@ mod tests {
                 split_cache: None,
                 storage_cache: None,
                 storage_cache_directory: None,
+                whole_file_fetch_max_size: ByteSize::mib(32),
+                whole_file_fetch_extensions: ["term", "idx", "pos", "fast", "fieldnorm"]
+                    .map(String::from)
+                    .to_vec(),
                 request_timeout_secs: NonZeroU64::new(30).unwrap(),
                 leaf_request_timeout_secs: NonZeroU64::new(30).unwrap(),
                 storage_timeout_policy: Some(crate::StorageTimeoutPolicy {
