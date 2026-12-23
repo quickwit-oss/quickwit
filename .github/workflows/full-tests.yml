@@ -161,7 +161,7 @@ jobs:
       - name: Build Quickwit
         run: |
           sudo apt-get update && sudo apt-get -y --no-install-recommends install protobuf-compiler mold
-          cargo build --features=postgres --bin quickwit
+          cargo build --locked --features=postgres --bin quickwit
         working-directory: ./quickwit
       - name: Run e2e tests
         run: |

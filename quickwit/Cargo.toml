@@ -378,16 +378,17 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "ce201d5ed094d9fc220d872f3ee48f28a77839e3", default-features = false, features = [
+tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
+  "plain_codec",
   "quickwit",
   "zstd-compression",
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "ce201d5ed094d9fc220d872f3ee48f28a77839e3" }
+tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16" }
 tantivy-fst = "0.5"
 
 [patch.crates-io]

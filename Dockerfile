@@ -17,11 +17,14 @@ ARG CARGO_PROFILE=release
 ARG QW_COMMIT_DATE
 ARG QW_COMMIT_HASH
 ARG QW_COMMIT_TAGS
+# Optional compile-time override for BuildInfo::version (takes precedence over QW_COMMIT_TAGS).
+ARG QW_BUILD_VERSION
 ARG LAMBDA_ZIP_PATH
 
 ENV QW_COMMIT_DATE=$QW_COMMIT_DATE
 ENV QW_COMMIT_HASH=$QW_COMMIT_HASH
 ENV QW_COMMIT_TAGS=$QW_COMMIT_TAGS
+ENV QW_BUILD_VERSION=$QW_BUILD_VERSION
 ENV LAMBDA_ZIP_PATH=$LAMBDA_ZIP_PATH
 
 RUN apt-get -y update \
@@ -43,7 +46,7 @@ RUN rustup toolchain install
 
 RUN echo "Building workspace with feature(s) '$CARGO_FEATURES' and profile '$CARGO_PROFILE'" \
     && RUSTFLAGS="--cfg tokio_unstable" \
-    cargo build \
+    cargo build --locked \
     -p quickwit-cli \
     --features $CARGO_FEATURES \
     --bin quickwit \

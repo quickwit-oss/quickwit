@@ -111,7 +111,7 @@ and object-storage traffic. Invalid cache configuration still prevents startup.
 
 Learn more about cache parameters in the [searcher configuration docs](../../configuration/node-config.md#searcher-configuration).
 For diagnostics, see [cache metrics](../../reference/metrics.md#feuer-cache-metrics)
-and [access traces](../../internals/feuer-access-trace.md).
+and [access traces](https://github.com/quickwit-oss/quickwit/blob/main/docs/internals/feuer-access-trace.md).
 
 ### Scoring
 
