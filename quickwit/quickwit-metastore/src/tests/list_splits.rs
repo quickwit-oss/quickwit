@@ -17,6 +17,7 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use itertools::Itertools;
 use quickwit_common::rand::append_random_suffix;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::IndexConfig;
 use quickwit_doc_mapper::tag_pruning::{TagFilterAst, no_tag, tag};
 use quickwit_proto::metastore::{
@@ -257,7 +258,7 @@ pub async fn test_metastore_stream_splits<MetastoreToTest: MetastoreServiceExt +
 pub async fn test_metastore_list_splits<MetastoreToTest: MetastoreServiceExt + DefaultForTest>() {
     let mut metastore = MetastoreToTest::default_for_test().await;
 
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
 
     let index_id = append_random_suffix("test-list-splits");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
@@ -750,7 +751,7 @@ pub async fn test_metastore_list_splits<MetastoreToTest: MetastoreServiceExt + D
             split_id: split_id_6.clone().into(),
             index_uid: index_uid.clone(),
             time_range: None,
-            create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+            create_timestamp: now_unix_timestamp_secs(),
             ..Default::default()
         };
         let stage_splits_request = StageSplitsRequest::try_from_splits_metadata(
@@ -920,7 +921,7 @@ pub async fn test_metastore_list_splits_by_node_id<
 >() {
     let metastore = MetastoreToTest::default_for_test().await;
 
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
     let index_id = append_random_suffix("test-list-splits-by-node-id");
     let index_uri = format!("ram:///indexes/{index_id}");
     let index_config = IndexConfig::for_test(&index_id, &index_uri);
@@ -981,7 +982,7 @@ pub async fn test_metastore_list_stale_splits<
     MetastoreToTest: MetastoreServiceExt + DefaultForTest,
 >() {
     let mut metastore = MetastoreToTest::default_for_test().await;
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
     let index_id = append_random_suffix("test-list-stale-splits");
     let index_uid = IndexUid::new_with_random_ulid(&index_id);
     let index_uri = format!("ram:///indexes/{index_id}");

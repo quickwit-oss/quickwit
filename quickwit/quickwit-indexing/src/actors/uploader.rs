@@ -705,6 +705,7 @@ impl Handler<EmptySplit> for Uploader {
             replaced_split_ids: Vec::new(),
             context: SplitBatchContext {
                 checkpoint_delta_opt: Some(empty_split.checkpoint_delta),
+                min_arrival_timestamp_millis_opt: None,
                 publish_lock: empty_split.publish_lock,
                 merge_task_opt: None,
                 batch_parent_span: empty_split.batch_parent_span,
@@ -805,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_uploader_with_sequencer() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
 
         let node_id = NodeId::from_str("test-node");
         let index_uid = IndexUid::new_with_random_ulid("test-index");
@@ -1248,7 +1249,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_uploader_notifies_event_broker() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         const SPLIT_ULID_STR: &str = "01HAV29D4XY3D462FS3D8K5Q2H";
         let event_broker = EventBroker::default();
         let (report_splits_tx, report_splits_rx) = flume::unbounded();

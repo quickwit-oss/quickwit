@@ -38,6 +38,22 @@ fn make_doc(size: usize) -> Bytes {
     Bytes::from(vec![b'x'; size])
 }
 
+/// A doc without arrival timestamp, encoded with header v0.
+fn doc_v0(doc: &Bytes) -> MRecord {
+    MRecord::Doc {
+        doc: doc.clone(),
+        arrival_timestamp_millis_opt: None,
+    }
+}
+
+/// A doc with an arrival timestamp, encoded with header v1.
+fn doc_v1(doc: &Bytes) -> MRecord {
+    MRecord::Doc {
+        doc: doc.clone(),
+        arrival_timestamp_millis_opt: Some(1_764_000_000_000),
+    }
+}
+
 /// Encodes a `Doc` and drains the result into a reused buffer, modelling the cost of producing the
 /// bytes handed to the WAL plus the single copy the WAL performs on append. This is the fair
 /// apples-to-apples comparison: v0 builds a header+doc chain that is copied once into the sink,
@@ -48,11 +64,11 @@ fn bench_encode(criterion: &mut Criterion) {
 
     for doc_size in DOC_SIZES {
         let doc = make_doc(doc_size);
-        group.throughput(Throughput::Bytes(doc_size as u64));
+        group.throughput(Throughput::BytesDecimal(doc_size as u64));
 
         group.bench_with_input(BenchmarkId::new("v0", doc_size), &doc, |bencher, doc| {
             bencher.iter(|| {
-                let mut encoded = MRecord::Doc(doc.clone()).encode();
+                let mut encoded = doc_v0(doc).encode();
                 sink.clear();
                 sink.put(&mut encoded);
                 black_box(&sink);
@@ -61,7 +77,7 @@ fn bench_encode(criterion: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("v1", doc_size), &doc, |bencher, doc| {
             bencher.iter(|| {
-                let encoded = MRecord::Doc(doc.clone()).encode_v1();
+                let encoded = doc_v1(doc).encode_v1();
                 sink.clear();
                 sink.put_slice(&encoded);
                 black_box(&sink);
@@ -78,10 +94,10 @@ fn bench_decode(criterion: &mut Criterion) {
 
     for doc_size in DOC_SIZES {
         let doc = make_doc(doc_size);
-        group.throughput(Throughput::Bytes(doc_size as u64));
+        group.throughput(Throughput::BytesDecimal(doc_size as u64));
 
         let mut v0_buf: Vec<u8> = Vec::new();
-        v0_buf.put(MRecord::Doc(doc.clone()).encode());
+        v0_buf.put(doc_v0(&doc).encode());
         let v0_bytes = Bytes::from(v0_buf);
         group.bench_with_input(
             BenchmarkId::new("v0", doc_size),
@@ -91,7 +107,7 @@ fn bench_decode(criterion: &mut Criterion) {
             },
         );
 
-        let v1_bytes = MRecord::Doc(doc.clone()).encode_v1();
+        let v1_bytes = doc_v1(&doc).encode_v1();
         group.bench_with_input(
             BenchmarkId::new("v1", doc_size),
             &v1_bytes,
@@ -141,7 +157,7 @@ fn open_bench_wal() -> (tempfile::TempDir, MultiRecordLog) {
 fn bench_append_batch(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("mrecord_append_batch");
     let (docs, total_bytes) = make_batch();
-    group.throughput(Throughput::Bytes(total_bytes));
+    group.throughput(Throughput::BytesDecimal(total_bytes));
     // The WAL is re-created (untimed) on every iteration, so keep the iteration count modest.
     group.sample_size(20);
 
@@ -151,7 +167,7 @@ fn bench_append_batch(criterion: &mut Criterion) {
             for _ in 0..iters {
                 let (_tempdir, mut wal) = open_bench_wal();
                 let start = Instant::now();
-                let encoded_mrecords = docs.iter().map(|doc| MRecord::Doc(doc.clone()).encode());
+                let encoded_mrecords = docs.iter().map(|doc| doc_v0(doc).encode());
                 let outcome = wal
                     .append_records(BENCH_QUEUE, None, encoded_mrecords)
                     .expect("failed to append records");
@@ -168,7 +184,7 @@ fn bench_append_batch(criterion: &mut Criterion) {
             for _ in 0..iters {
                 let (_tempdir, mut wal) = open_bench_wal();
                 let start = Instant::now();
-                let encoded_mrecords = docs.iter().map(|doc| MRecord::Doc(doc.clone()).encode_v1());
+                let encoded_mrecords = docs.iter().map(|doc| doc_v1(doc).encode_v1());
                 let outcome = wal
                     .append_records(BENCH_QUEUE, None, encoded_mrecords)
                     .expect("failed to append records");
@@ -188,7 +204,7 @@ fn bench_doc_batch_builder(criterion: &mut Criterion) {
         .map(|index| make_doc(BATCH_DOC_SIZES[index % BATCH_DOC_SIZES.len()]))
         .collect();
     let total_bytes: usize = docs.iter().map(Bytes::len).sum();
-    group.throughput(Throughput::Bytes(total_bytes as u64));
+    group.throughput(Throughput::BytesDecimal(total_bytes as u64));
 
     group.bench_function("default", |bencher| {
         bencher.iter(|| {

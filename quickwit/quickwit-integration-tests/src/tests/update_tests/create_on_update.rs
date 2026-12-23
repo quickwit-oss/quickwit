@@ -24,7 +24,7 @@ use crate::test_utils::{ClusterSandboxBuilder, ingest};
 
 #[tokio::test]
 async fn test_update_missing_no_create() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])
@@ -89,7 +89,7 @@ async fn test_update_missing_no_create() {
 
 #[tokio::test]
 async fn test_update_missing_create() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])
@@ -151,7 +151,7 @@ async fn test_update_missing_create() {
 
 #[tokio::test]
 async fn test_update_create_existing_doesnt_clear() {
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     let sandbox = ClusterSandboxBuilder::default()
         .add_node([QuickwitService::Searcher])
         .add_node([QuickwitService::Metastore])

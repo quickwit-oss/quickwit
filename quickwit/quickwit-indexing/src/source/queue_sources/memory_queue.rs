@@ -44,12 +44,12 @@ impl fmt::Debug for InnerState {
 
 /// A simple in-memory queue
 #[derive(Clone, Debug)]
-pub struct MemoryQueueForTests {
+pub struct MemoryQueueForTest {
     inner_state: Arc<Mutex<InnerState>>,
     receive_sleep: Duration,
 }
 
-impl MemoryQueueForTests {
+impl MemoryQueueForTest {
     pub fn new() -> Self {
         let inner_state = Arc::new(Mutex::new(InnerState::default()));
         let inner_weak = Arc::downgrade(&inner_state);
@@ -73,7 +73,7 @@ impl MemoryQueueForTests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
-        MemoryQueueForTests {
+        MemoryQueueForTest {
             inner_state: Arc::new(Mutex::new(InnerState::default())),
             receive_sleep: Duration::from_millis(50),
         }
@@ -103,7 +103,7 @@ impl MemoryQueueForTests {
 }
 
 #[async_trait]
-impl Queue for MemoryQueueForTests {
+impl Queue for MemoryQueueForTest {
     async fn receive(
         self: Arc<Self>,
         max_messages: usize,
@@ -167,8 +167,8 @@ impl Queue for MemoryQueueForTests {
 mod tests {
     use super::*;
 
-    fn prefilled_queue(nb_message: usize) -> Arc<MemoryQueueForTests> {
-        let memory_queue = MemoryQueueForTests::new();
+    fn prefilled_queue(nb_message: usize) -> Arc<MemoryQueueForTest> {
+        let memory_queue = MemoryQueueForTest::new();
         for i in 0..nb_message {
             let payload = format!("Test message {i}");
             let ack_id = i.to_string();

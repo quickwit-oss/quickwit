@@ -118,7 +118,7 @@ jemalloc-profiled = [
   "quickwit-common/jemalloc-profiled"
 ]
 testsuite = []
-sqs-for-tests = [
+sqs-for-test = [
   "quickwit-indexing/sqs",
   "quickwit-indexing/sqs-test-helpers"
 ]

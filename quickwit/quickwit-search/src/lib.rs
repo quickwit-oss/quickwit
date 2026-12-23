@@ -50,6 +50,8 @@ mod warmup_memory;
 mod storage_cache_layer_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod whole_file_fetch_tests;
 
 pub use collector::QuickwitAggregations;
 use quickwit_common::thread_pool::with_priority::ThreadPoolWithPriority;

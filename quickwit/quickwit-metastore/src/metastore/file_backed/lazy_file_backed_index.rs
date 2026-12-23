@@ -62,6 +62,10 @@ impl LazyFileBackedIndex {
         }
     }
 
+    pub fn get_if_loaded(&self) -> Option<Arc<Mutex<FileBackedIndex>>> {
+        self.lazy_index.get().cloned()
+    }
+
     /// Gets a synchronized `FileBackedIndex`. If the index wasn't provided on creation, we load it
     /// lazily on the first call of this method.
     pub async fn get(&self) -> MetastoreResult<Arc<Mutex<FileBackedIndex>>> {

@@ -137,17 +137,19 @@ export function TimeRangeSelect(props: TimeRangeSelectProps): JSX.Element {
           vertical: "top",
           horizontal: "center",
         }}
-        PaperProps={{
-          style: { width: state.width },
+        slotProps={{
+          paper: {
+            style: { width: state.width },
+          },
         }}
       >
-        <Box display="flex" flexDirection="column">
-          <Box p={1.5}>
+        <Box sx={{ display: "flex", flexDirection: "column" }}>
+          <Box sx={{ p: 1.5 }}>
             <b>Select a period</b>
           </Box>
           <Divider />
-          <Box display="flex" flexDirection="row">
-            <Box flexGrow={1} borderRight={1} borderColor="grey.300">
+          <Box sx={{ display: "flex", flexDirection: "row" }}>
+            <Box sx={{ flexGrow: 1, borderRight: 1, borderColor: "grey.300" }}>
               <List disablePadding>
                 {TIME_RANGE_CHOICES.map((value, idx) => {
                   return (
@@ -224,13 +226,15 @@ function CustomDatesPanel(props: TimeRangeSelectProps): JSX.Element {
   return (
     <LocalizationProvider dateAdapter={AdapterDayjs}>
       <Box
-        display="flex"
-        flexDirection="column"
-        p={2}
-        sx={{ minWidth: "300px" }}
+        sx={{
+          display: "flex",
+          flexDirection: "column",
+          p: 2,
+          minWidth: "300px",
+        }}
       >
-        <Box flexGrow={1}>
-          <Box pb={1.5}>
+        <Box sx={{ flexGrow: 1 }}>
+          <Box sx={{ pb: 1.5 }}>
             <DateTimePicker
               label="Start Date"
               value={startDate}
@@ -269,7 +273,7 @@ function CustomDatesPanel(props: TimeRangeSelectProps): JSX.Element {
             />
           </Box>
         </Box>
-        <Box display="flex">
+        <Box sx={{ display: "flex" }}>
           <Button
             variant="outlined"
             color="primary"

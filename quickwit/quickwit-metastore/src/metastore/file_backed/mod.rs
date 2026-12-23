@@ -87,7 +87,7 @@ pub(crate) enum LazyIndexStatus {
     /// The index is being created but its metadata have yet to be written on the storage.
     Creating,
     /// The index is created and available.
-    Active(LazyFileBackedIndex),
+    Active(Arc<LazyFileBackedIndex>),
     /// The index is being deleted and but its index metadata file has not yet been removed from
     /// storage.
     Deleting,
@@ -250,12 +250,12 @@ impl FileBackedMetastore {
                         // At this point, we hold both locks.
                         state_wlock_guard.indexes.insert(
                             index_id.clone(),
-                            LazyIndexStatus::Active(LazyFileBackedIndex::new(
+                            LazyIndexStatus::Active(Arc::new(LazyFileBackedIndex::new(
                                 storage,
                                 index_id,
                                 polling_interval_opt,
                                 None,
-                            )),
+                            ))),
                         );
                         locked_index.discarded = true;
                         Err(error)
@@ -326,51 +326,63 @@ impl FileBackedMetastore {
     ///
     /// If `index_id` is in a transitioning state `Creating` or `Deleting`, it will
     /// trigger an error.
-    /// If `index_id` is not yet in `per_index_metastores` map,
+    /// If `index_id` is not yet in the index map,
     /// a fetch to the storage will be initiated and might trigger an error.
     ///
     /// For a given index_id, only copies of the same index_view are returned.
     async fn index(&self, index_id: &str) -> MetastoreResult<Arc<Mutex<FileBackedIndex>>> {
-        {
-            // Happy path!
-            // If the object is already in our cache then we just return a copy
-            let inner_rlock_guard = self.state.read().await;
-            if let Some(index_state) = inner_rlock_guard.indexes.get(index_id) {
-                return get_index_mutex(index_id, index_state).await;
+        loop {
+            let lazy_index_opt = {
+                let state_rlock_guard = self.state.read().await;
+                if let Some(index_state) = state_rlock_guard.indexes.get(index_id) {
+                    let lazy_index = resolve_lazy_index(index_id, index_state)?;
+                    if let Some(index) = lazy_index.get_if_loaded() {
+                        return Ok(index);
+                    }
+                    Some(lazy_index.clone())
+                } else {
+                    None
+                }
+            };
+            let lazy_index = if let Some(lazy_index) = lazy_index_opt {
+                lazy_index
+            } else {
+                // Recheck the map even if the storage load failed, since a concurrent caller may
+                // have already populated the entry.
+                let index_result = load_index(&*self.storage, index_id).await;
+                let mut state_wlock_guard = self.state.write().await;
+                match state_wlock_guard.indexes.entry(index_id.to_string()) {
+                    Entry::Occupied(entry) => resolve_lazy_index(index_id, entry.get())?.clone(),
+                    Entry::Vacant(entry) => {
+                        let lazy_index = Arc::new(LazyFileBackedIndex::new(
+                            self.storage.clone(),
+                            index_id.to_string(),
+                            self.polling_interval_opt,
+                            Some(index_result?),
+                        ));
+                        entry.insert(LazyIndexStatus::Active(lazy_index.clone()));
+                        lazy_index
+                    }
+                }
+            };
+
+            // Load outside the state lock and use the result only if the handle is still current.
+            let index_result = lazy_index.get().await;
+            let state_rlock_guard = self.state.read().await;
+            match state_rlock_guard.indexes.get(index_id) {
+                Some(LazyIndexStatus::Active(current_index))
+                    if Arc::ptr_eq(current_index, &lazy_index) =>
+                {
+                    return index_result;
+                }
+                Some(_) => {}
+                None => {
+                    return Err(MetastoreError::NotFound(EntityKind::Index {
+                        index_id: index_id.to_string(),
+                    }));
+                }
             }
         }
-        // At this point we do not hold our mutex, so we need to do a little dance
-        // to make sure we return the same instance.
-        //
-        // If there is an error here, note we do not return right away.
-        // That's because we want to observe the property that after one success
-        // all subsequent calls will succeed.
-        let index_result = load_index(&*self.storage, index_id).await;
-
-        // Here we retake the lock, still no io ongoing.
-        let mut state_wlock_guard = self.state.write().await;
-
-        // At this point, some other client might have added another instance of the Metadataet in
-        // the map. We want to avoid two copies to exist in the application, so we keep only
-        // one.
-        if let Some(index_state) = state_wlock_guard.indexes.get(index_id) {
-            return get_index_mutex(index_id, index_state).await;
-        }
-
-        // We need to instantiate a `LazyFileBackedIndex` that will hold the mutex
-        // and take care of spawning the polling if needed.
-        let index = index_result?;
-        let lazy_index = LazyFileBackedIndex::new(
-            self.storage.clone(),
-            index_id.to_string(),
-            self.polling_interval_opt,
-            Some(index),
-        );
-        let index_mutex = lazy_index.get().await?;
-        state_wlock_guard
-            .indexes
-            .insert(index_id.to_string(), LazyIndexStatus::Active(lazy_index));
-        Ok(index_mutex)
     }
 
     async fn index_metadata_inner(
@@ -483,10 +495,6 @@ impl MetastoreService for FileBackedMetastore {
         Ok(())
     }
 
-    fn endpoints(&self) -> Vec<quickwit_common::uri::Uri> {
-        vec![self.storage.uri().clone()]
-    }
-
     // -------------------------------------------------------------------------------
     // Mutations over the high-level index.
 
@@ -547,12 +555,12 @@ impl MetastoreService for FileBackedMetastore {
 
         state_wlock_guard.indexes.insert(
             index_id.clone(),
-            LazyIndexStatus::Active(LazyFileBackedIndex::new(
+            LazyIndexStatus::Active(Arc::new(LazyFileBackedIndex::new(
                 self.storage.clone(),
                 index_id.clone(),
                 self.polling_interval_opt,
                 Some(index),
-            )),
+            ))),
         );
         // Set state to `Active` and rollback on metastore error.
         let manifest = state_wlock_guard.as_manifest();
@@ -1325,12 +1333,16 @@ impl MetastoreService for FileBackedMetastore {
 
 impl MetastoreServiceExt for FileBackedMetastore {}
 
-async fn get_index_mutex(
+/// Resolves an index status to its lazy index handle.
+///
+/// Deliberately synchronous: callers hold the metastore state lock, and loading the index
+/// has to happen after that guard is dropped. See [`FileBackedMetastore::index`].
+fn resolve_lazy_index<'a>(
     index_id: &str,
-    lazy_index_status: &LazyIndexStatus,
-) -> MetastoreResult<Arc<Mutex<FileBackedIndex>>> {
+    lazy_index_status: &'a LazyIndexStatus,
+) -> MetastoreResult<&'a Arc<LazyFileBackedIndex>> {
     match lazy_index_status {
-        LazyIndexStatus::Active(lazy_index) => lazy_index.get().await,
+        LazyIndexStatus::Active(lazy_index) => Ok(lazy_index),
         LazyIndexStatus::Creating => Err(MetastoreError::Internal {
             message: format!("index `{index_id}` cannot be retrieved"),
             cause: "index `{index_id}` is in transitioning state `creating` and this should not \
@@ -1384,13 +1396,13 @@ impl crate::tests::DefaultForTest for FileBackedMetastore {
 
 #[cfg(test)]
 mod tests {
-
     use std::ops::RangeInclusive;
     use std::path::Path;
     use std::sync::Arc;
 
     use futures::executor::block_on;
-    use quickwit_common::uri::{Protocol, Uri};
+    use quickwit_common::time::now_unix_timestamp_secs;
+    use quickwit_common::uri::Uri;
     use quickwit_config::IndexConfig;
     use quickwit_proto::ingest::Shard;
     use quickwit_proto::metastore::{DeleteQuery, MetastoreError};
@@ -1399,7 +1411,6 @@ mod tests {
     use quickwit_storage::{MockStorage, RamStorage, Storage, StorageErrorKind};
     use rand::RngExt;
     use tests::manifest::{IndexStatus, Manifest};
-    use time::OffsetDateTime;
     use tokio::time::Duration;
 
     use super::store_operations::{metastore_filepath, put_index_given_index_id};
@@ -1438,10 +1449,9 @@ mod tests {
     metastore_test_suite!(crate::FileBackedMetastore);
 
     #[tokio::test]
-    async fn test_metastore_connectivity_and_endpoints() {
+    async fn test_metastore_connectivity() {
         let metastore = FileBackedMetastore::default_for_test().await;
         metastore.check_connectivity().await.unwrap();
-        assert_eq!(metastore.endpoints()[0].protocol(), Protocol::Ram);
     }
 
     #[tokio::test]
@@ -1535,7 +1545,7 @@ mod tests {
         // The file-backed metastore should not update its internal state if the storage fails.
         let mut mock_storage = MockStorage::default();
 
-        let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let current_timestamp = now_unix_timestamp_secs();
 
         let ram_storage = RamStorage::default();
         let ram_storage_clone = ram_storage.clone();
@@ -1793,7 +1803,7 @@ mod tests {
         for i in 1..=20 {
             let sleep_duration = Duration::from_millis(random_generator.random_range(0..=200));
             let metastore = metastore.clone();
-            let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+            let current_timestamp = now_unix_timestamp_secs();
             let handle = tokio::spawn({
                 let index_uid = index_uid.clone();
                 async move {

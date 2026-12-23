@@ -49,7 +49,6 @@ mod ui_handler;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -227,36 +226,41 @@ impl QuickwitServices {
 async fn balance_channel_for_service(
     cluster: &Cluster,
     service: QuickwitService,
-) -> BalanceChannel<SocketAddr> {
-    let cluster_change_stream = cluster.change_stream();
+) -> BalanceChannel {
+    balance_channel_from_change_stream(cluster.change_stream(), service)
+}
+
+fn balance_channel_from_change_stream(
+    cluster_change_stream: ClusterChangeStream,
+    service: QuickwitService,
+) -> BalanceChannel {
     let service_change_stream = cluster_change_stream.filter_map(move |cluster_change| {
-        Box::pin(async move {
-            match cluster_change {
-                ClusterChange::Add(node) if node.is_service_enabled(service) => {
-                    let chitchat_id = node.chitchat_id();
-                    info!(
-                        remote_node_id = %chitchat_id.node_id,
-                        generation_id = %chitchat_id.generation_id,
-                        "adding node `{}` to {} pool",
-                        chitchat_id.node_id,
-                        service.as_str().replace('_', " "),
-                    );
-                    Some(Change::Insert(node.grpc_advertise_addr, node.channel()))
-                }
-                ClusterChange::Remove(node) if node.is_service_enabled(service) => {
-                    let chitchat_id = node.chitchat_id();
-                    info!(
-                        remote_node_id = %chitchat_id.node_id,
-                        generation_id = %chitchat_id.generation_id,
-                        "removing node `{}` from {} pool",
-                        chitchat_id.node_id,
-                        service.as_str().replace('_', " "),
-                    );
-                    Some(Change::Remove(node.grpc_advertise_addr))
-                }
-                _ => None,
+        let change_opt = match cluster_change {
+            ClusterChange::Add(node) if node.is_service_enabled(service) => {
+                let chitchat_id = node.chitchat_id();
+                info!(
+                    remote_node_id = %chitchat_id.node_id,
+                    generation_id = %chitchat_id.generation_id,
+                    "adding node `{}` to {} pool",
+                    chitchat_id.node_id,
+                    service.as_str().replace('_', " "),
+                );
+                Some(Change::Insert(node.node_id.clone(), node.channel()))
             }
-        })
+            ClusterChange::Remove(node) if node.is_service_enabled(service) => {
+                let chitchat_id = node.chitchat_id();
+                info!(
+                    remote_node_id = %chitchat_id.node_id,
+                    generation_id = %chitchat_id.generation_id,
+                    "removing node `{}` from {} pool",
+                    chitchat_id.node_id,
+                    service.as_str().replace('_', " "),
+                );
+                Some(Change::Remove(node.node_id.clone()))
+            }
+            _ => None,
+        };
+        std::future::ready(change_opt)
     });
     BalanceChannel::from_stream(service_change_stream)
 }
@@ -299,8 +303,8 @@ async fn get_compaction_planner_client_if_needed(
     // Compactor-only node: connect to the planner on a remote janitor.
     let balance_channel = balance_channel_for_service(cluster, QuickwitService::Janitor).await;
     let found = balance_channel
-        .wait_for(COMPACTION_SERVICE_DISCOVERY_TIMEOUT, |connections| {
-            !connections.is_empty()
+        .wait_for(COMPACTION_SERVICE_DISCOVERY_TIMEOUT, |num_connections| {
+            num_connections > 0
         })
         .await;
     if !found {
@@ -357,7 +361,7 @@ async fn start_ingest_client_if_needed(
 ) -> anyhow::Result<IngestServiceClient> {
     if disable_ingest_v1() {
         debug!("returning no-op ingest service because ingest v1 is disabled");
-        let (balance_channel, _change_tx) = BalanceChannel::new();
+        let (balance_channel, _change_tx) = BalanceChannel::new::<NodeId>();
         let ingest_service = IngestServiceClient::from_balance_channel(
             balance_channel,
             node_config.grpc_config.max_message_size,
@@ -415,6 +419,7 @@ async fn start_control_plane_if_needed(
         check_cluster_configuration(
             &node_config.enabled_services,
             &node_config.peer_seeds,
+            &node_config.metastore_uri,
             primary_metastore_client.clone(),
         )
         .await?;
@@ -454,8 +459,8 @@ async fn start_control_plane_if_needed(
             info!("connecting to control plane");
 
             if !balance_channel
-                .wait_for(Duration::from_mins(5), |connections| {
-                    !connections.is_empty()
+                .wait_for(Duration::from_mins(5), |num_connections| {
+                    num_connections > 0
                 })
                 .await
             {
@@ -1311,7 +1316,6 @@ fn build_ingester_service(
         .stack_layer(INGEST_GRPC_CLIENT_METRICS_LAYER.clone())
         .stack_layer(TimeoutLayer::new(GRPC_INGESTER_SERVICE_TIMEOUT))
         .build_from_channel(
-            node.grpc_advertise_addr,
             node.channel(),
             max_message_size,
             grpc_compression_encoding_opt,
@@ -1537,12 +1541,7 @@ fn build_indexing_service(
     IndexingServiceClient::tower()
         .stack_layer(INDEXING_GRPC_CLIENT_METRICS_LAYER.clone())
         .stack_layer(TimeoutLayer::new(GRPC_INDEXING_SERVICE_TIMEOUT))
-        .build_from_channel(
-            node.grpc_advertise_addr,
-            node.channel(),
-            max_message_size,
-            None,
-        )
+        .build_from_channel(node.channel(), max_message_size, None)
 }
 
 fn require<T: Clone + Send>(
@@ -1601,18 +1600,15 @@ async fn advertise_node_readiness(
 async fn check_cluster_configuration(
     services: &HashSet<QuickwitService>,
     peer_seeds: &[String],
+    metastore_uri: &Uri,
     metastore: MetastoreServiceClient,
 ) -> anyhow::Result<()> {
     if !services.contains(&QuickwitService::Metastore) || peer_seeds.is_empty() {
         return Ok(());
     }
-    if metastore
-        .endpoints()
-        .iter()
-        .any(|uri| !uri.protocol().is_database())
-    {
+    if !metastore_uri.protocol().is_database() {
         warn!(
-            metastore_endpoints=?metastore.endpoints(),
+            %metastore_uri,
             "Using a file-backed metastore in cluster mode is not recommended for production use.
             Running multiple file-backed metastores simultaneously can lead to data loss.");
     }
@@ -1666,11 +1662,8 @@ mod tests {
     async fn test_check_cluster_configuration() {
         let services = HashSet::from_iter([QuickwitService::Metastore]);
         let peer_seeds = ["192.168.0.12:7280".to_string()];
+        let metastore_uri = Uri::for_test("file:///qwdata/indexes");
         let mut mock_metastore = MockMetastoreService::new();
-
-        mock_metastore
-            .expect_endpoints()
-            .return_const(vec![Uri::for_test("file:///qwdata/indexes")]);
         mock_metastore
             .expect_list_indexes_metadata()
             .return_once(|_| {
@@ -1682,6 +1675,7 @@ mod tests {
         check_cluster_configuration(
             &services,
             &peer_seeds,
+            &metastore_uri,
             MetastoreServiceClient::from_mock(mock_metastore),
         )
         .await
@@ -1980,6 +1974,58 @@ mod tests {
             .await
             .unwrap();
         assert!(!searcher_client.is_local());
+    }
+
+    #[tokio::test]
+    async fn test_balance_channel_keeps_live_node_on_addr_reuse() {
+        let (change_stream, change_stream_tx) = ClusterChangeStream::new_unbounded();
+        let balance_channel =
+            balance_channel_from_change_stream(change_stream, QuickwitService::Metastore);
+        // The dead and live nodes advertise the same gRPC address.
+        let dead_node = ClusterNode::for_test(
+            "dead-node",
+            1337,
+            false,
+            &["metastore"],
+            &[],
+            IngesterStatus::Unspecified,
+        )
+        .await;
+        let live_node = ClusterNode::for_test(
+            "live-node",
+            1337,
+            false,
+            &["metastore"],
+            &[],
+            IngesterStatus::Unspecified,
+        )
+        .await;
+        assert_eq!(dead_node.grpc_advertise_addr, live_node.grpc_advertise_addr);
+
+        let wait_for_num_connections = |expected_num_connections: usize| {
+            balance_channel.wait_for(Duration::from_secs(5), move |num_connections| {
+                num_connections == expected_num_connections
+            })
+        };
+        change_stream_tx
+            .send(ClusterChange::Add(dead_node.clone()))
+            .unwrap();
+        assert!(wait_for_num_connections(1).await);
+
+        change_stream_tx
+            .send(ClusterChange::Add(live_node.clone()))
+            .unwrap();
+        assert!(wait_for_num_connections(2).await);
+
+        change_stream_tx
+            .send(ClusterChange::Remove(dead_node))
+            .unwrap();
+        assert!(wait_for_num_connections(1).await);
+
+        change_stream_tx
+            .send(ClusterChange::Remove(live_node))
+            .unwrap();
+        assert!(wait_for_num_connections(0).await);
     }
 
     #[tokio::test]

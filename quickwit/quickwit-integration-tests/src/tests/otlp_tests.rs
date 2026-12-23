@@ -39,7 +39,7 @@ fn initialize_tests() {
     // as this is only a test, and it would be extremly inconvenient to run it in a different way,
     // we are keeping it that way
 
-    quickwit_common::setup_logging_for_tests();
+    quickwit_common::setup_logging_for_test();
     unsafe { std::env::set_var("QW_ENABLE_INGEST_V2", "true") };
 }
 

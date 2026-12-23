@@ -109,7 +109,7 @@ pub(crate) static OBJECT_STORAGE_GET_ERRORS_TOTAL: LazyCounter = lazy_counter!(
 
 pub(crate) static OBJECT_STORAGE_GET_ATTEMPT_ERRORS_TOTAL: LazyCounter = lazy_counter!(
         name: "object_storage_get_attempt_errors_total",
-        description: "Number of failed GetObject attempts, counted per attempt (retried attempts included), labeled by error class (throttled, transient, timeout, other). Use class=\"throttled\" to measure S3 rate limiting.",
+        description: "Number of failed GetObject attempts, counted per attempt (retried attempts included), labeled by error class (throttling, transient, timeout, io, response, other). Use class=\"throttling\" to measure S3 rate limiting.",
         subsystem: "storage",
 );
 

@@ -15,6 +15,7 @@
 use anyhow::Context as _;
 use regex_syntax::ast::{self, AssertionKind, Ast};
 use serde::{Deserialize, Serialize};
+use tantivy::columnar::StrColumnCodec;
 use tantivy::jitexpr::ast::{Function, Literal, UntypedExpr};
 use tantivy::query::doc_predicate_query::{DocPredicateQuery, JitExprPredicate};
 use tantivy::schema::{FieldType, Schema as TantivySchema, TextFieldIndexing};
@@ -22,7 +23,7 @@ use tantivy::schema::{FieldType, Schema as TantivySchema, TextFieldIndexing};
 use super::regex_extract_eq::{PostingsTarget, RegexExtractEqSpec};
 use super::regex_query::json_str_term_prefix;
 use super::{BuildTantivyAst, BuildTantivyAstContext, QueryAst, RegexQuery, TantivyQueryAst};
-use crate::tokenizers::RAW_TOKENIZER_NAME;
+use crate::tokenizers::{RAW_TOKENIZER_NAME, VERBATIM_TOKENIZER_NAME};
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
 
 /// A boolean predicate expressed as a calculated-field expression.
@@ -35,15 +36,21 @@ use crate::{InvalidQuery, find_field_or_hit_dynamic};
 ///
 /// Eligible predicates of the form
 /// `(EQ (REGEXP_EXTRACT field "prefix(capture)suffix" 1u64) "literal")` (or the swapped
-/// literal/extract form, with any capture index or none for the whole match) on a string fast
-/// field or a fast JSON subfield are evaluated once per distinct value instead of once per
-/// document: the dictionary is walked with an FST *prefilter* regex, each accepted value is checked
-/// exactly, and documents are selected by their first value. When every matching value is indexed,
-/// the scorer prefers the postings of those terms over scanning every document. They match the
-/// same documents as the JIT path.
+/// literal/extract form, with any capture index or none for the whole match) on a
+/// dictionary-encoded string fast field or a fast JSON subfield are evaluated once per distinct
+/// value instead of once per document: the dictionary is walked with an FST *prefilter* regex,
+/// each accepted value is checked exactly, and documents are selected by their first value. When
+/// every matching value is indexed, the scorer prefers the postings of those terms over scanning
+/// every document. They match the same documents as the JIT path.
 ///
 /// In particular, `REGEXP_EXTRACT` sees only the first value of a multivalued field. A matching
 /// later value does not make the predicate match.
+///
+/// A string fast field using the plain codec has no fast-field dictionary. These predicates use
+/// the postings of the matching terms when the field is raw-indexed with a `raw` or `verbatim`
+/// fast field, and stay on the JIT path otherwise. The scorer cannot check that every matching
+/// value is indexed: with a `verbatim` fast field, a document whose matching first value is too
+/// long to be indexed (more than 255 bytes) does not match, unlike on the JIT path.
 ///
 /// On raw-indexed fields, including JSON subfields, segments where every matching value is indexed
 /// visit only the postings of the matching terms. Other segments fall back to checking every
@@ -65,9 +72,9 @@ impl CalcFieldQuery {
     /// Builds an FST [`RegexQuery`] accepting a *superset* of the values matching
     /// `(EQ (REGEXP_EXTRACT field pattern capture_index) "literal")` (or the swapped form).
     ///
-    /// Available only for fields, or JSON subfields, indexed with the raw tokenizer and a raw fast
-    /// field. Compilation is shared with query construction and other splits by a bounded
-    /// process-wide cache.
+    /// Available only for fields, or JSON subfields, indexed with the raw tokenizer and a `raw` or
+    /// `verbatim` fast field. Compilation is shared with query construction and other splits by a
+    /// bounded process-wide cache.
     ///
     /// Returns `None` whenever the expression shape or field is not eligible.
     pub fn try_prefilter_regex_query(&self, schema: &TantivySchema) -> Option<RegexQuery> {
@@ -90,9 +97,9 @@ impl CalcFieldQuery {
             return None;
         }
         // The fast-field scorer remains valid without indexing. Postings are safe only when raw
-        // indexing preserves the values of a raw fast field, so that every term is verbatim one
-        // of the fast-field values. The scorer checks per segment that the matching values are
-        // all indexed.
+        // indexing preserves the values of a `raw` or `verbatim` fast field, so that every term is
+        // verbatim one of the fast-field values. With the dictionary codec, the scorer checks per
+        // segment that the matching values are all indexed.
         let postings_target = match field_entry.field_type() {
             FieldType::Str(text_options) if json_path.is_empty() => is_raw_fast_and_indexed(
                 text_options.get_fast_field_tokenizer_name(),
@@ -114,28 +121,49 @@ impl CalcFieldQuery {
             }
             _ => return None,
         };
+        // JSON fields only support the dictionary codec. `get_fast_field_codec` returns `None` only
+        // for non-fast fields, rejected above.
+        let codec = match field_entry.field_type() {
+            FieldType::Str(text_options) => text_options.get_fast_field_codec()?,
+            _ => StrColumnCodec::Dictionary,
+        };
+        // Without a fast-field dictionary, only the postings of the matching terms can avoid
+        // decoding the first value of every document.
+        if codec != StrColumnCodec::Dictionary && postings_target.is_none() {
+            return None;
+        }
         // Normalize the requested capture to group 1 so the exact matcher can keep the same
         // capture semantics regardless of the original capture index.
         let isolated_pattern = isolate_capture(pattern, capture_index)?;
         // Replace the isolated capture with the literal to build an FST superset prefilter.
         let prefilter_regex = substitute_single_capture(&isolated_pattern, literal)?;
-        Some(RegexExtractEqSpec::new(
-            field_name,
-            prefilter_regex,
-            isolated_pattern,
-            literal,
-            postings_target,
-        ))
+        Some(
+            RegexExtractEqSpec::new(
+                field_name,
+                prefilter_regex,
+                isolated_pattern,
+                literal,
+                postings_target,
+            )
+            .with_codec(codec),
+        )
     }
 }
 
 /// Returns whether a field with these options indexes its string values with the raw tokenizer
 /// and stores them unnormalized in its fast field.
+///
+/// The raw tokenizer drops values longer than 255 bytes. A `raw` fast field drops the same
+/// values. Without tokenizer or with `verbatim`, the fast field keeps them: some fast-field values
+/// then have no term.
 fn is_raw_fast_and_indexed(
     fast_field_tokenizer_name: Option<&str>,
     indexing_options: Option<&TextFieldIndexing>,
 ) -> bool {
-    let fast_field_is_raw = matches!(fast_field_tokenizer_name, None | Some(RAW_TOKENIZER_NAME));
+    let fast_field_is_raw = matches!(
+        fast_field_tokenizer_name,
+        None | Some(RAW_TOKENIZER_NAME) | Some(VERBATIM_TOKENIZER_NAME)
+    );
     let indexing_is_raw = matches!(
         indexing_options,
         Some(text_indexing) if text_indexing.tokenizer() == RAW_TOKENIZER_NAME

@@ -321,6 +321,8 @@ This section contains the configuration options for a Searcher.
 | `split_cache` | Searcher split cache configuration options defined in the section below. Cache disabled if unspecified. | |
 | `storage_cache` | Caches split footers, hotcache, fast fields, and other body ranges in memory, with an optional disk tier. Configuration options are defined below. | Memory-only, `1500M` |
 | `storage_cache_directory` | Shared directory for storage, partial-request, and predicate cache files. Created if missing. Required when any cache has a positive disk capacity. | |
+| `whole_file_fetch_max_size` | Split files of at most this size, with an extension in `whole_file_fetch_extensions`, are fetched whole on their first read, so that the `storage_cache` serves all later reads of the file from a single entry. Only active with the `storage_cache`. Capped to half of `warmup_single_split_max_allocation`. Set to `0` to disable. See [whole-file fetches](#whole-file-fetches). | `32MiB` |
+| `whole_file_fetch_extensions` | Extensions (without the dot) of the split files eligible to whole-file fetches. | `[term, idx, pos, fast, fieldnorm]` |
 | `request_timeout_secs` | The time before a search request is cancelled. This should match the timeout of the stack calling into quickwit if there is one set.  | `30` |
 | `use_metastore_read_replica` | If true, routes read-only metastore requests from searchers to nodes running the `metastore_read_replica` service. Searchers require at least one `metastore_read_replica` node at startup and do not fall back to the primary metastore. | `false` |
 
@@ -375,6 +377,13 @@ searcher:
     memory_capacity: 256MiB
     disk_capacity: 100GiB
 ```
+
+#### Whole-file fetches
+
+Young splits are small, numerous, and when using scheduled monitors or auto-refresh dashboards, they are they represent a substential part of leaf search. They are also usually short-lived, getting merged in a mater of seconds to minutes.
+Without whole-file fetches, each query reads different ranges of their files, and each range is a separate `storage_cache` entry and object storage request. With them, the first read of an eligible file fetches it whole, and the `storage_cache` serves every later read of the file. The doc store (`store`) is not eligible by default: only the top hits are read from it.
+
+By default the doc-store (`store`) is not subject to whole file fetch, it often represent abour 1/3 of a split by volume, but very little in number of ranges being read.
 
 #### Deprecated cache budgets
 

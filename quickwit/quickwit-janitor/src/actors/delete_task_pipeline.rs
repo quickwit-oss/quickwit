@@ -322,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_pipeline_simple() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let index_id = "test-delete-pipeline-simple";
         let doc_mapping_yaml = r#"
             field_mappings:
@@ -460,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_pipeline_shut_down() -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let index_id = "test-delete-pipeline-shut-down";
         let doc_mapping_yaml = r#"
             field_mappings:

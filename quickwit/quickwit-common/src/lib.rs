@@ -46,6 +46,7 @@ pub mod temp_dir;
 #[cfg(any(test, feature = "testsuite"))]
 pub mod test_utils;
 pub mod thread_pool;
+pub mod time;
 pub mod tower;
 pub mod tracing_utils;
 pub mod type_map;
@@ -100,7 +101,7 @@ pub fn into_u64_range(range: Range<usize>) -> Range<u64> {
     range.start as u64..range.end as u64
 }
 
-pub fn setup_logging_for_tests() {
+pub fn setup_logging_for_test() {
     let _ = env_logger::builder().format_timestamp(None).try_init();
 }
 

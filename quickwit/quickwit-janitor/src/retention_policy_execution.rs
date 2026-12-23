@@ -14,6 +14,7 @@
 
 use quickwit_actors::ActorContext;
 use quickwit_common::pretty::PrettySample;
+use quickwit_common::time::now_unix_timestamp_secs;
 use quickwit_config::RetentionPolicy;
 use quickwit_metastore::{
     ListSplitsQuery, ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitMetadata,
@@ -23,7 +24,6 @@ use quickwit_proto::metastore::{
     ListSplitsRequest, MarkSplitsForDeletionRequest, MetastoreService, MetastoreServiceClient,
 };
 use quickwit_proto::types::{IndexUid, SplitId};
-use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use crate::actors::RetentionPolicyExecutor;
@@ -44,7 +44,7 @@ pub async fn run_execute_retention_policy(
 ) -> anyhow::Result<Vec<SplitMetadata>> {
     // Select splits that are published and older than the retention period.
     let retention_period = retention_policy.retention_period()?;
-    let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let current_timestamp = now_unix_timestamp_secs();
     let max_retention_timestamp = current_timestamp - retention_period.as_secs() as i64;
     let query = ListSplitsQuery::for_index(index_uid.clone())
         .with_split_state(SplitState::Published)

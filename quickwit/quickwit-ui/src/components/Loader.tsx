@@ -38,10 +38,12 @@ const SpinningLoadingIcon = styled(LoadingIcon)`
 export default function Loader() {
   return (
     <Box
-      display="flex"
-      justifyContent="center"
-      alignItems="center"
-      minHeight="40vh"
+      sx={{
+        display: "flex",
+        justifyContent: "center",
+        alignItems: "center",
+        minHeight: "40vh",
+      }}
     >
       <SpinningLoadingIcon></SpinningLoadingIcon>
     </Box>

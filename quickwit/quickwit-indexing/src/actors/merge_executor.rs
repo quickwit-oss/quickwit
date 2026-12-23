@@ -178,6 +178,7 @@ impl Handler<MergeScratch> for MergeExecutor {
                     splits: vec![indexed_split],
                     context: SplitBatchContext {
                         checkpoint_delta_opt: None,
+                        min_arrival_timestamp_millis_opt: None,
                         publish_lock: PublishLock::default(),
                         merge_task_opt,
                         batch_parent_span,
@@ -759,7 +760,7 @@ mod tests {
         delete_query: &str,
         result_docs: Vec<JsonValue>,
     ) -> anyhow::Result<()> {
-        quickwit_common::setup_logging_for_tests();
+        quickwit_common::setup_logging_for_test();
         let doc_mapping_yaml = r#"
             field_mappings:
               - name: body

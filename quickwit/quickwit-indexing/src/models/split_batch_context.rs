@@ -23,6 +23,8 @@ use crate::models::PublishLock;
 #[derive(Debug)]
 pub struct SplitBatchContext {
     pub checkpoint_delta_opt: Option<IndexCheckpointDelta>,
+    /// Earliest router arrival timestamp of the batch docs, in milliseconds since the Unix epoch.
+    pub min_arrival_timestamp_millis_opt: Option<i64>,
     pub publish_lock: PublishLock,
     /// A [`MergeTask`] tracked by either the `MergePlanner` or the `DeleteTaskPlanner`
     /// in the `MergePipeline` or `DeleteTaskPipeline`.
@@ -37,6 +39,7 @@ impl Default for SplitBatchContext {
     fn default() -> Self {
         Self {
             checkpoint_delta_opt: None,
+            min_arrival_timestamp_millis_opt: None,
             publish_lock: PublishLock::default(),
             merge_task_opt: None,
             batch_parent_span: Span::none(),

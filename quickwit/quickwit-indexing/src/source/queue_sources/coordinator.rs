@@ -331,13 +331,13 @@ mod tests {
     use crate::actors::DocProcessor;
     use crate::models::RawDocBatch;
     use crate::source::doc_file_reader::file_test_helpers::{DUMMY_DOC, generate_dummy_doc_file};
-    use crate::source::queue_sources::memory_queue::MemoryQueueForTests;
+    use crate::source::queue_sources::memory_queue::MemoryQueueForTest;
     use crate::source::queue_sources::message::PreProcessedPayload;
-    use crate::source::queue_sources::shared_state::shared_state_for_tests::init_state;
+    use crate::source::queue_sources::shared_state::shared_state_for_test::init_state;
     use crate::source::{BATCH_NUM_BYTES_LIMIT, SourceActor};
 
     fn setup_coordinator(
-        queue: Arc<MemoryQueueForTests>,
+        queue: Arc<MemoryQueueForTest>,
         shared_state: QueueSharedState,
     ) -> QueueCoordinator {
         let pipeline_id = IndexingPipelineId {
@@ -367,7 +367,7 @@ mod tests {
 
     async fn process_messages(
         coordinator: &mut QueueCoordinator,
-        queue: Arc<MemoryQueueForTests>,
+        queue: Arc<MemoryQueueForTest>,
         messages: &[(&Uri, &str)],
     ) -> Vec<RawDocBatch> {
         let universe = Universe::with_accelerated_time();
@@ -414,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_empty_queue() {
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state("test-index", Default::default());
         let mut coordinator = setup_coordinator(queue.clone(), shared_state);
         let batches = process_messages(&mut coordinator, queue, &[]).await;
@@ -423,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_one_small_message() {
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state("test-index", Default::default());
         let mut coordinator = setup_coordinator(queue.clone(), shared_state.clone());
         let (dummy_doc_file, _) = generate_dummy_doc_file(false, 10).await;
@@ -437,7 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_one_big_message() {
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state("test-index", Default::default());
         let mut coordinator = setup_coordinator(queue.clone(), shared_state);
         let lines = BATCH_NUM_BYTES_LIMIT as usize / DUMMY_DOC.len() + 1;
@@ -450,7 +450,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_two_messages_different_compression() {
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state("test-index", Default::default());
         let mut coordinator = setup_coordinator(queue.clone(), shared_state);
         let (dummy_doc_file_1, _) = generate_dummy_doc_file(false, 10).await;
@@ -469,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_local_duplicate_message() {
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state("test-index", Default::default());
         let mut coordinator = setup_coordinator(queue.clone(), shared_state);
         let (dummy_doc_file, _) = generate_dummy_doc_file(false, 10).await;
@@ -490,7 +490,7 @@ mod tests {
         let test_uri = Uri::from_str(dummy_doc_file.path().to_str().unwrap()).unwrap();
         let partition_id = PreProcessedPayload::ObjectUri(test_uri.clone()).partition_id();
 
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state(
             "test-index",
             &[(
@@ -524,7 +524,7 @@ mod tests {
         let test_uri_3 = Uri::from_str(dummy_doc_file_3.path().to_str().unwrap()).unwrap();
         let partition_id_3 = PreProcessedPayload::ObjectUri(test_uri_3.clone()).partition_id();
 
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state(
             "test-index",
             &[
@@ -569,7 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_multiple_coordinator() {
-        let queue = Arc::new(MemoryQueueForTests::new());
+        let queue = Arc::new(MemoryQueueForTest::new());
         let shared_state = init_state("test-index", Default::default());
         let mut coord_1 = setup_coordinator(queue.clone(), shared_state.clone());
         let mut coord_2 = setup_coordinator(queue.clone(), shared_state.clone());

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,8 @@ use quickwit_storage::{ByteRangeCache, FileByteRangeCache};
 use tantivy::directory::error::OpenReadError;
 use tantivy::directory::{FileHandle, OwnedBytes};
 use tantivy::{Directory, HasLen};
+
+use crate::whole_file_read::WholeFileReads;
 
 /// Returned when reserving memory would go over the warmup memory limit of a split search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +110,11 @@ pub trait MemoryReserver: Send + Sync + 'static {
         num_bytes: u64,
     ) -> Result<MemoryReservation<'_>, OutOfMemoryError>;
 
+    /// Reserves memory for bytes a read would like to cache but does not need (see
+    /// [`CachingDirectory::with_whole_file_reads`]). Never waits: returns `None` if the memory is
+    /// not available right now.
+    fn try_reserve_optional_memory(&self, num_bytes: u64) -> Option<MemoryReservation<'_>>;
+
     /// Gives back `num_bytes` reserved by `reserve_memory` that a read did not add to the cache:
     /// the read failed, panicked, its future was dropped, or the bytes were already cached.
     ///
@@ -127,6 +135,10 @@ impl MemoryReserver for NoopMemoryReserver {
         Ok(MemoryReservation::new(self, num_bytes))
     }
 
+    fn try_reserve_optional_memory(&self, num_bytes: u64) -> Option<MemoryReservation<'_>> {
+        Some(MemoryReservation::new(self, num_bytes))
+    }
+
     fn release_memory(&self, _num_bytes: u64) {}
 }
 
@@ -138,6 +150,7 @@ pub struct CachingDirectory {
     // TODO fixme: that's a pretty ugly cache we have here.
     cache: ByteRangeCache,
     memory_reserver: Arc<dyn MemoryReserver>,
+    whole_file_reads_opt: Option<Arc<WholeFileReads>>,
 }
 
 impl CachingDirectory {
@@ -159,6 +172,7 @@ impl CachingDirectory {
             underlying,
             cache,
             memory_reserver: Arc::new(NoopMemoryReserver),
+            whole_file_reads_opt: None,
         }
     }
 
@@ -172,6 +186,17 @@ impl CachingDirectory {
         self.memory_reserver = memory_reserver;
         self
     }
+
+    /// Widens the async cache misses of the files in `file_lengths` to the whole file, so that a
+    /// cross-request cache keyed on byte ranges serves every later read of the file from one entry.
+    ///
+    /// Concurrent misses on a file share one read. The whole file is reserved with
+    /// [`MemoryReserver::try_reserve_optional_memory`]; on refusal, only the requested range is
+    /// read. Sync and streaming reads are never widened.
+    pub fn with_whole_file_reads(mut self, file_lengths: HashMap<PathBuf, usize>) -> Self {
+        self.whole_file_reads_opt = Some(Arc::new(WholeFileReads::new(file_lengths)));
+        self
+    }
 }
 
 impl fmt::Debug for CachingDirectory {
@@ -180,11 +205,12 @@ impl fmt::Debug for CachingDirectory {
     }
 }
 
-struct CachingFileHandle {
-    path: PathBuf,
-    cache: FileByteRangeCache,
-    underlying_filehandle: Arc<dyn FileHandle>,
-    memory_reserver: Arc<dyn MemoryReserver>,
+pub(crate) struct CachingFileHandle {
+    pub(crate) path: PathBuf,
+    pub(crate) cache: FileByteRangeCache,
+    pub(crate) underlying_filehandle: Arc<dyn FileHandle>,
+    pub(crate) memory_reserver: Arc<dyn MemoryReserver>,
+    pub(crate) whole_file_reads_opt: Option<Arc<WholeFileReads>>,
 }
 
 impl fmt::Debug for CachingFileHandle {
@@ -212,6 +238,9 @@ impl FileHandle for CachingFileHandle {
 
     async fn read_bytes_async(&self, byte_range: Range<usize>) -> io::Result<OwnedBytes> {
         if let Some(owned_bytes) = self.cache.get_slice(byte_range.clone()) {
+            return Ok(owned_bytes);
+        }
+        if let Some(owned_bytes) = self.read_whole_file_slice(byte_range.clone()).await? {
             return Ok(owned_bytes);
         }
         let read_reservation = self
@@ -256,6 +285,7 @@ impl Directory for CachingDirectory {
             cache: self.cache.get_file_cache(path),
             underlying_filehandle,
             memory_reserver: self.memory_reserver.clone(),
+            whole_file_reads_opt: self.whole_file_reads_opt.clone(),
         };
         Ok(Arc::new(caching_file_handle))
     }
@@ -273,7 +303,7 @@ impl Directory for CachingDirectory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     use std::io;
     use std::ops::Range;
@@ -291,20 +321,20 @@ mod tests {
     use crate::{DebugProxyDirectory, MemoryReservation};
 
     /// Reserves memory up to `limit` bytes.
-    struct LimitedMemoryReserver {
+    pub(crate) struct LimitedMemoryReserver {
         limit: u64,
         reserved: AtomicU64,
     }
 
     impl LimitedMemoryReserver {
-        fn new(limit: u64) -> Arc<Self> {
+        pub(crate) fn new(limit: u64) -> Arc<Self> {
             Arc::new(LimitedMemoryReserver {
                 limit,
                 reserved: AtomicU64::new(0),
             })
         }
 
-        fn reserved(&self) -> u64 {
+        pub(crate) fn reserved(&self) -> u64 {
             self.reserved.load(Ordering::Relaxed)
         }
     }
@@ -315,13 +345,18 @@ mod tests {
             &self,
             num_bytes: u64,
         ) -> Result<MemoryReservation<'_>, OutOfMemoryError> {
+            self.try_reserve_optional_memory(num_bytes)
+                .ok_or(OutOfMemoryError)
+        }
+
+        fn try_reserve_optional_memory(&self, num_bytes: u64) -> Option<MemoryReservation<'_>> {
             self.reserved
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                     let new_reserved = reserved + num_bytes;
                     (new_reserved <= self.limit).then_some(new_reserved)
                 })
-                .map_err(|_| OutOfMemoryError)?;
-            Ok(MemoryReservation::new(self, num_bytes))
+                .ok()?;
+            Some(MemoryReservation::new(self, num_bytes))
         }
 
         fn release_memory(&self, num_bytes: u64) {
@@ -375,6 +410,7 @@ mod tests {
             cache: ByteRangeCache::with_infinite_capacity().get_file_cache(path),
             underlying_filehandle: Arc::new(FailingFileHandle(read_failure)),
             memory_reserver,
+            whole_file_reads_opt: None,
         }
     }
 
@@ -410,7 +446,7 @@ mod tests {
         assert_eq!(memory_reserver.reserved(), 0);
     }
 
-    fn debug_proxy_directory_with_file(
+    pub(crate) fn debug_proxy_directory_with_file(
         path: &Path,
         content: &[u8],
     ) -> Arc<DebugProxyDirectory<RamDirectory>> {

@@ -365,6 +365,7 @@ mod tests {
 
     use itertools::Itertools;
     use quickwit_actors::{ActorExitStatus, Command, QueueCapacity, Universe};
+    use quickwit_common::time::now_unix_timestamp_secs;
     use quickwit_config::IndexingSettings;
     use quickwit_config::merge_policy_config::{
         ConstWriteAmplificationMergePolicyConfig, MergePolicyConfig, StableLogMergePolicyConfig,
@@ -372,7 +373,6 @@ mod tests {
     use quickwit_metastore::{SplitMaturity, SplitMetadata};
     use quickwit_proto::indexing::MergePipelineId;
     use quickwit_proto::types::{DocMappingUid, IndexUid, NodeId};
-    use time::OffsetDateTime;
 
     use crate::actors::MergePlanner;
     use crate::merge_policy::{
@@ -396,7 +396,7 @@ mod tests {
             num_docs,
             partition_id,
             num_merge_ops,
-            create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+            create_timestamp: now_unix_timestamp_secs(),
             maturity: SplitMaturity::Immature {
                 maturation_period: Duration::from_hours(1),
             },

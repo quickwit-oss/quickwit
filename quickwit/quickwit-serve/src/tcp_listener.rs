@@ -40,7 +40,7 @@ impl TcpListenerResolver for DefaultTcpListenerResolver {
 }
 
 #[cfg(any(test, feature = "testsuite"))]
-pub mod for_tests {
+pub mod for_test {
     use std::collections::HashMap;
     use std::sync::Arc;
 

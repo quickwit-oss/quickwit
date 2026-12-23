@@ -35,11 +35,10 @@ pub struct MRecordBatch {
 /// version: `0x00` selects the legacy raw encoding, `0x01` is followed by a
 /// protobuf-encoded `MRecordV1` message.
 ///
-/// The format is forward and backward compatible: new fields can be added to
-/// the record messages below, and an older binary that does not know a field or
-/// a new `mrecord` variant simply ignores it. Adding per-record data (e.g. an
-/// arrival timestamp) MUST be done by adding a field to an existing message
-/// here, never by introducing a new top-level mrecord type.
+/// Forward and backward compatible: older binaries ignore unknown fields but
+/// skip records with an unknown `mrecord` variant. Add per-doc data as a new
+/// field on an existing message. Add a new variant only for records that are
+/// safe to drop, or roll it out in two phases (readers first, then writers).
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MRecordV1 {
@@ -63,6 +62,10 @@ pub mod m_record_v1 {
 pub struct DocMRecord {
     #[prost(bytes = "bytes", tag = "1")]
     pub doc: ::prost::bytes::Bytes,
+    /// Time at which the ingest API handler received the doc, in milliseconds
+    /// since the Unix epoch. Used to measure time to search.
+    #[prost(int64, optional, tag = "2")]
+    pub arrival_timestamp_millis: ::core::option::Option<i64>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
