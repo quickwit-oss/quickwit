@@ -30,7 +30,7 @@ use quickwit_proto::search::search_service_server::SearchServiceServer;
 use quickwit_proto::tonic::codegen::CompressionEncoding;
 use quickwit_proto::tonic::transport::Server;
 use quickwit_proto::tonic::transport::server::TcpIncoming;
-use quickwit_telemetry::ApiKind;
+use quickwit_usage_telemetry::ApiKind;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tonic::service::interceptor::InterceptedService;

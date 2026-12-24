@@ -7341,9 +7341,9 @@ dependencies = [
  "quickwit-search",
  "quickwit-serve",
  "quickwit-storage",
- "quickwit-telemetry",
  "quickwit-telemetry-exporters",
  "quickwit-transport",
+ "quickwit-usage-telemetry",
  "reqwest 0.13.5",
  "rustls 0.23.46",
  "serde_json",
@@ -8215,9 +8215,9 @@ dependencies = [
  "quickwit-query",
  "quickwit-search",
  "quickwit-storage",
- "quickwit-telemetry",
  "quickwit-telemetry-exporters",
  "quickwit-transport",
+ "quickwit-usage-telemetry",
  "regex",
  "rust-embed",
  "serde",
@@ -8309,26 +8309,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quickwit-telemetry"
-version = "0.9.3"
-dependencies = [
- "anyhow",
- "async-trait",
- "enum-iterator",
- "hostname",
- "md5",
- "quickwit-common",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sysinfo",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "quickwit-telemetry-exporters"
 version = "0.9.3"
 dependencies = [
@@ -8369,6 +8349,26 @@ dependencies = [
  "tonic 0.14.6",
  "tower 0.5.3",
  "tracing",
+]
+
+[[package]]
+name = "quickwit-usage-telemetry"
+version = "0.9.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "enum-iterator",
+ "hostname",
+ "md5",
+ "quickwit-common",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

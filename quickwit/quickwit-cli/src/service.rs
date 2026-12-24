@@ -25,7 +25,7 @@ use quickwit_common::uri::Uri;
 use quickwit_config::service::QuickwitService;
 use quickwit_serve::tcp_listener::DefaultTcpListenerResolver;
 use quickwit_serve::{BuildInfo, EnvFilterReloadFn, reload_tls_cert, serve_quickwit};
-use quickwit_telemetry::payload::TelemetryEvent;
+use quickwit_usage_telemetry::payload::TelemetryEvent;
 use tokio::signal;
 use tracing::{debug, info};
 
@@ -126,10 +126,11 @@ impl RunCliCommand {
         let (storage_resolver, metastore_resolver) =
             get_resolvers(&node_config.storage_configs, &node_config.metastore_configs);
         crate::busy_detector::set_enabled(true);
-        let telemetry_info = quickwit_telemetry_info(&node_config);
-        let telemetry_handle_opt =
-            quickwit_telemetry::start_telemetry_loop(telemetry_info, &node_config.data_dir_path);
-        quickwit_telemetry::send_telemetry_event(TelemetryEvent::RunCommand);
+        let usage_telemetry_handle_opt = quickwit_usage_telemetry::start_telemetry_loop(
+            quickwit_telemetry_info(&node_config),
+            &node_config.data_dir_path,
+            TelemetryEvent::RunCommand,
+        );
         // TODO move in serve quickwit?
         let runtimes_config = RuntimesConfig::get();
         start_actor_runtimes(runtimes_config, &node_config.enabled_services)?;
@@ -152,9 +153,9 @@ impl RunCliCommand {
             Ok(_) => 0,
             Err(_) => 1,
         };
-        quickwit_telemetry::send_telemetry_event(TelemetryEvent::end_command(return_code));
-        if let Some(telemetry_handle) = telemetry_handle_opt {
-            telemetry_handle.terminate_telemetry().await;
+        quickwit_usage_telemetry::send_telemetry_event(TelemetryEvent::end_command(return_code));
+        if let Some(usage_telemetry_handle) = usage_telemetry_handle_opt {
+            usage_telemetry_handle.terminate_telemetry().await;
         }
         serve_result?;
         info!("quickwit successfully terminated");

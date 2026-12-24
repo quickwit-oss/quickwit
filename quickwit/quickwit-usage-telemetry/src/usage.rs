@@ -24,6 +24,7 @@ use crate::payload::TelemetryEvent;
     Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize, Sequence,
 )]
 #[serde(rename_all = "snake_case")]
+#[repr(usize)]
 pub enum ApiKind {
     ElasticsearchSearch,
     ElasticsearchIngest,

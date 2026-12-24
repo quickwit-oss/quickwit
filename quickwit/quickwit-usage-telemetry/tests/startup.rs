@@ -15,18 +15,19 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use quickwit_telemetry::payload::QuickwitTelemetryInfo;
+use quickwit_usage_telemetry::payload::{QuickwitTelemetryInfo, TelemetryEvent};
 
 #[tokio::test]
 async fn test_startup_disables_telemetry_without_install_id() {
     // Isolate the process-global sender and telemetry opt-out in child processes.
     if let Some(data_dir) = std::env::var_os("QW_TELEMETRY_TEST_DATA_DIR") {
-        let handle = quickwit_telemetry::start_telemetry_loop(
+        let handle = quickwit_usage_telemetry::start_telemetry_loop(
             QuickwitTelemetryInfo::default(),
             &PathBuf::from(data_dir),
+            TelemetryEvent::RunCommand,
         );
         assert!(handle.is_none());
-        assert!(!quickwit_telemetry::is_telemetry_enabled());
+        assert!(!quickwit_usage_telemetry::is_telemetry_enabled());
         return;
     }
 
@@ -45,8 +46,9 @@ async fn test_startup_disables_telemetry_without_install_id() {
                 "test_startup_disables_telemetry_without_install_id",
                 "--nocapture",
             ])
+            .env_remove("QW_DISABLE_USAGE_TELEMETRY")
             .env_remove("QW_DISABLE_TELEMETRY")
-            .env("TELEMETRY_INGEST_API", "http://127.0.0.1:9/")
+            .env("QW_USAGE_TELEMETRY_URL", "http://127.0.0.1:9/")
             .env("QW_TELEMETRY_TEST_DATA_DIR", data_dir)
             .output()
             .unwrap();

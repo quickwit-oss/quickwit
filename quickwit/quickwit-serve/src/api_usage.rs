@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use quickwit_telemetry::ApiKind;
+use quickwit_usage_telemetry::ApiKind;
 use warp::http::Method;
 
 pub(crate) fn classify_rest_request(method: &Method, path: &str) -> Option<ApiKind> {
@@ -56,7 +56,7 @@ pub(crate) fn grpc_request_counter(
     api_kind: ApiKind,
 ) -> impl FnMut(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> + Clone {
     move |request| {
-        quickwit_telemetry::record_api_request(api_kind);
+        quickwit_usage_telemetry::record_api_request(api_kind);
         Ok(request)
     }
 }

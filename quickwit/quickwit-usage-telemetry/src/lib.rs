@@ -37,15 +37,22 @@ pub use crate::usage::{ApiKind, record_api_request};
 
 static TELEMETRY_SENDER: OnceLock<Option<TelemetrySender>> = OnceLock::new();
 
-/// Starts telemetry and queues `install` when a new install ID is created.
+/// Queues the initial event, preceded by `install` for new installations, then starts telemetry.
 /// Returns `None` when disabled, initialization fails, or startup was already attempted.
 /// Must be called from a Tokio runtime.
 pub fn start_telemetry_loop(
     mut quickwit_info: QuickwitTelemetryInfo,
     data_dir: &Path,
+    initial_event: TelemetryEvent,
 ) -> Option<TelemetryLoopHandle> {
+    if std::env::var_os("QW_DISABLE_TELEMETRY").is_some() {
+        warn!(
+            "environment variable QW_DISABLE_TELEMETRY is deprecated, use \
+             QW_DISABLE_USAGE_TELEMETRY instead"
+        );
+    }
     if is_telemetry_disabled() {
-        info!("telemetry is disabled");
+        info!("usage telemetry is disabled");
         return None;
     }
     let http_client = match HttpClient::try_new() {
@@ -72,18 +79,18 @@ pub fn start_telemetry_loop(
             }
         };
         is_new_install_opt = Some(is_new_install);
-        info!("telemetry to {} is enabled", http_client.endpoint_origin());
+        info!("usage telemetry to {} is enabled", http_client.endpoint_origin());
         Some(TelemetrySender::new(quickwit_info, http_client))
     }).as_ref()?;
     let Some(is_new_install) = is_new_install_opt else {
         info!("telemetry loop already started. please disable telemetry during tests");
         return None;
     };
-    let telemetry_loop_handle = telemetry_sender.start_loop();
     if is_new_install {
         telemetry_sender.send(TelemetryEvent::Install);
     }
-    Some(telemetry_loop_handle)
+    telemetry_sender.send(initial_event);
+    Some(telemetry_sender.start_loop())
 }
 
 /// Queues an event if telemetry has started. Events are dropped when the queue is full.
@@ -99,10 +106,8 @@ pub fn is_telemetry_enabled() -> bool {
     TELEMETRY_SENDER.get().and_then(Option::as_ref).is_some()
 }
 
-/// Setting this environment variable to any value, even empty or `false`, disables telemetry, as
-/// in releases 0.6.0 to 0.8.x.
-pub const DISABLE_TELEMETRY_ENV_KEY: &str = "QW_DISABLE_TELEMETRY";
-
+/// Setting either variable to any value, even empty or `false`, disables usage telemetry.
 pub fn is_telemetry_disabled() -> bool {
-    std::env::var_os(DISABLE_TELEMETRY_ENV_KEY).is_some()
+    std::env::var_os("QW_DISABLE_USAGE_TELEMETRY").is_some()
+        || std::env::var_os("QW_DISABLE_TELEMETRY").is_some()
 }

@@ -7,31 +7,31 @@ Quickwit collects anonymous usage data to learn which versions are running, on w
 
 ## Disabling telemetry
 
-Telemetry is on by default. To turn it off, set `QW_DISABLE_TELEMETRY` before starting Quickwit:
+Usage telemetry is on by default. To turn it off, set `QW_DISABLE_USAGE_TELEMETRY` before starting Quickwit.
 
 ```bash
-export QW_DISABLE_TELEMETRY=1
+export QW_DISABLE_USAGE_TELEMETRY=1
 ```
 
-Any value disables telemetry, even an empty value or `false`.
+The deprecated `QW_DISABLE_TELEMETRY` variable still works. Setting either variable to any value, even an empty value or `false`, disables usage telemetry. This leaves OpenTelemetry, metrics and logging unchanged.
 
-To check whether telemetry is on, run `quickwit --help`. While it is on, the output includes a `Telemetry: enabled` line:
+Run `quickwit --help` to check the opt-out setting. If neither variable is set, the output includes the following line.
 
 ```bash
 quickwit --help
 Sub-second search & analytics engine on cloud storage.
   Find more information at https://quickwit.io/docs
 
-Telemetry: enabled
+Usage telemetry: enabled
 ```
 
-The line disappears when telemetry is off. If the node can't set up HTTPS, for example because no CA certificates are installed, `quickwit run` logs a warning and sends nothing even though the line is shown. It also disables telemetry with a warning if it can't read or create a valid install ID in the data directory.
+Even when this line appears, `quickwit run` logs a warning and disables usage telemetry if the URL is invalid, HTTPS setup fails or the node can't read or create a valid install ID in the data directory.
 
 Only `quickwit run` sends telemetry. Other CLI commands never do.
 
 ## What is sent
 
-Each time a node starts, it sends a request right away. After that, it sends at most one request per minute, plus one last request with the pending events when it shuts down. Each request holds up to 10 events.
+Each time a node starts, it sends `run_command` right away. If it creates an install ID, it includes `install` before `run_command` in the same request. After that, it sends at most one request per minute, plus one last request with the pending events when it shuts down. Each request holds up to 10 events.
 
 Delivery is best effort. A request that fails isn't retried, and the last request is cancelled if it takes more than one second. The events in a lost request are lost with it, including the one-time `install` event, along with the request counts described below. The statistics are therefore estimates, not complete totals.
 
@@ -45,7 +45,8 @@ Events, each with the time it happened, in seconds since the Unix epoch:
 Each request also includes:
 
 - The version of the request format.
-- The Quickwit version, and how the binary was built: the commit, the target platform, and whether it was built from a release tag.
+- The Quickwit build version, including the `-nightly` suffix or a compile-time `QW_BUILD_VERSION` override. If the version falls outside the relay's format (1–64 ASCII letters, digits, periods, plus signs or hyphens), Quickwit reports the package version.
+- The commit, target platform and whether the commit has a final release tag of the form `vX.Y.Z`. Release candidates and version overrides alone do not qualify.
 - The services the node runs, such as `indexer`, `searcher` or `metastore`.
 - The features in use:
   - the metastore type, file-backed or PostgreSQL, if the node runs the metastore or a metastore read replica;
@@ -79,7 +80,7 @@ By default, Quickwit sends the data over HTTPS to `telemetry.quickwit.io`, which
 
 For nodes running in the cloud, the country and city are usually those of the data center.
 
-To send the data somewhere else instead, for example to a local HTTP server to see exactly what is sent, set `TELEMETRY_INGEST_API` to a URL before starting Quickwit. Nothing then goes to `telemetry.quickwit.io`, and the relay is bypassed: the receiver gets the requests as Quickwit sends them, unencrypted with an `http://` URL. This does not turn telemetry off, but a value that is not an `http://` or `https://` URL does, with a warning.
+To inspect the requests locally or use a different receiver, set `QW_USAGE_TELEMETRY_URL` before starting Quickwit. This takes precedence over the deprecated `TELEMETRY_INGEST_API` variable. A custom receiver gets the original requests directly, bypassing the relay. An `http://` URL sends data unencrypted. If the selected URL is invalid or uses another scheme besides HTTP or HTTPS, Quickwit logs a warning and disables usage telemetry.
 
 Releases 0.6.0 to 0.8.x send an older version of this data to the same address: the `run_command`, `end_command` and `running` events without the API counts, and a `ui_index_page_load` event each time the node serves the Quickwit UI page, each event with its time, plus the version, services, OS, architecture, Kubernetes flag, session ID, host hash, number of dropped events, and the metastore, OTLP and Jaeger features. Their AWS Lambda indexer and searcher send `run_command` with only the `aws_lambda` feature.
 

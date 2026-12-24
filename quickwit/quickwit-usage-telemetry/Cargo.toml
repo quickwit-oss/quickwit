@@ -1,5 +1,5 @@
 [package]
-name = "quickwit-telemetry"
+name = "quickwit-usage-telemetry"
 description = "Anonymous usage telemetry"
 
 version.workspace = true

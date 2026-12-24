@@ -27,7 +27,7 @@ use quickwit_common::tower::BoxFutureInfaillible;
 use quickwit_config::{disable_ingest_v1, enable_ingest_v2};
 use quickwit_metrics::{counter, histogram, labels};
 use quickwit_search::SearchService;
-use quickwit_telemetry::ApiKind;
+use quickwit_usage_telemetry::ApiKind;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
@@ -150,7 +150,8 @@ pub(crate) async fn start_rest_server(
     readiness_trigger: BoxFutureInfaillible<()>,
     shutdown_signal: BoxFutureInfaillible<()>,
 ) -> anyhow::Result<()> {
-    let is_otlp_enabled = quickwit_services.otlp_logs_service_opt.is_some();
+    let is_otlp_logs_enabled = quickwit_services.otlp_logs_service_opt.is_some();
+    let is_otlp_traces_enabled = quickwit_services.otlp_traces_service_opt.is_some();
     let is_jaeger_enabled = quickwit_services.jaeger_service_opt.is_some();
     let request_counter = warp::log::custom(move |info: Info| {
         let elapsed = info.elapsed();
@@ -168,13 +169,14 @@ pub(crate) async fn start_rest_server(
             labels: [labels],
         )
         .inc();
-        if !quickwit_telemetry::is_telemetry_enabled() {
+        if !quickwit_usage_telemetry::is_telemetry_enabled() {
             return;
         }
         match classify_rest_request(info.method(), info.path()) {
-            Some(ApiKind::OtlpLogs | ApiKind::OtlpTraces) if !is_otlp_enabled => {}
+            Some(ApiKind::OtlpLogs) if !is_otlp_logs_enabled => {}
+            Some(ApiKind::OtlpTraces) if !is_otlp_traces_enabled => {}
             Some(ApiKind::Jaeger) if !is_jaeger_enabled => {}
-            Some(api_kind) => quickwit_telemetry::record_api_request(api_kind),
+            Some(api_kind) => quickwit_usage_telemetry::record_api_request(api_kind),
             None => {}
         }
     });

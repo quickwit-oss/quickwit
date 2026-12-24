@@ -18,7 +18,9 @@ use quickwit_common::uri::Protocol;
 use quickwit_config::service::QuickwitService;
 use quickwit_config::{NodeConfig, StorageBackendFlavor, disable_ingest_v1, enable_ingest_v2};
 use quickwit_serve::BuildInfo;
-use quickwit_telemetry::payload::{BuildTelemetryInfo, QuickwitFeature, QuickwitTelemetryInfo};
+use quickwit_usage_telemetry::payload::{
+    BuildTelemetryInfo, QuickwitFeature, QuickwitTelemetryInfo,
+};
 
 pub(crate) fn quickwit_telemetry_info(config: &NodeConfig) -> QuickwitTelemetryInfo {
     // Releases 0.6 to 0.8 reported `control_plane`, before the service was renamed
@@ -29,19 +31,41 @@ pub(crate) fn quickwit_telemetry_info(config: &NodeConfig) -> QuickwitTelemetryI
         .map(|service| service.as_str().replace('-', "_"))
         .collect();
     let build_info = BuildInfo::get();
+    let version = &build_info.version;
+    let version = if (1..=64).contains(&version.len())
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'))
+    {
+        version.as_str()
+    } else {
+        build_info.cargo_pkg_version
+    };
     QuickwitTelemetryInfo {
+        version: version.to_string(),
         services,
         features: telemetry_features(config),
         build: BuildTelemetryInfo {
             commit: build_info.commit_short_hash.to_string(),
             target: build_info.build_target.to_string(),
-            release: build_info
-                .commit_tags
-                .iter()
-                .any(|tag| tag.starts_with('v')),
+            release: build_info.commit_tags.iter().any(|tag| is_release_tag(tag)),
         },
-        ..Default::default()
+        install_uuid: None,
     }
+}
+
+fn is_release_tag(tag: &str) -> bool {
+    let Some(version) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    parts.clone().count() == 3
+        && parts.all(|part| {
+            part == "0"
+                || (!part.is_empty()
+                    && !part.starts_with('0')
+                    && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 fn telemetry_features(config: &NodeConfig) -> HashSet<QuickwitFeature> {

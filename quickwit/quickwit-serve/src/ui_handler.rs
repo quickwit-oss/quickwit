@@ -14,7 +14,7 @@
 
 use std::sync::LazyLock;
 
-use quickwit_telemetry::ApiKind;
+use quickwit_usage_telemetry::ApiKind;
 use regex::Regex;
 use rust_embed::RustEmbed;
 use warp::hyper::header::HeaderValue;
@@ -57,7 +57,7 @@ async fn serve_impl(path: &str) -> Result<impl warp::Reply + use<>, Rejection> {
     };
     let asset = Asset::get(path_to_file).ok_or_else(warp::reject::not_found)?;
     if is_index_page {
-        quickwit_telemetry::record_api_request(ApiKind::UiIndexPageLoad);
+        quickwit_usage_telemetry::record_api_request(ApiKind::UiIndexPageLoad);
     }
     let mime = mime_guess::from_path(path_to_file).first_or_octet_stream();
 

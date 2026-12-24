@@ -4,7 +4,7 @@ rustdocflags = ["--cfg", "tokio_unstable"]
 
 # Keeps tests and `cargo run` from sending telemetry.
 [env]
-QW_DISABLE_TELEMETRY = "1"
+QW_DISABLE_USAGE_TELEMETRY = "1"
 
 [target.x86_64-unknown-linux-gnu]
 # x86-64-v3 requires AVX2, BMI1/BMI2, FMA — available on Intel Haswell (2013)+

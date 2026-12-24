@@ -19,25 +19,31 @@ use async_trait::async_trait;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, Url};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::payload::TelemetryPayload;
 
-const DEFAULT_TELEMETRY_INGEST_API_URL: &str = "https://telemetry.quickwit.io/";
+const DEFAULT_USAGE_TELEMETRY_URL: &str = "https://telemetry.quickwit.io/";
 
-fn telemetry_ingest_api_url() -> String {
-    if let Some(ingest_api_url) = std::env::var_os("TELEMETRY_INGEST_API") {
-        ingest_api_url.to_string_lossy().to_string()
-    } else {
-        DEFAULT_TELEMETRY_INGEST_API_URL.to_string()
+fn usage_telemetry_url() -> anyhow::Result<Url> {
+    if let Some(url) = std::env::var_os("QW_USAGE_TELEMETRY_URL") {
+        return parse_endpoint(&url.to_string_lossy());
     }
+    if let Some(url) = std::env::var_os("TELEMETRY_INGEST_API") {
+        warn!(
+            "environment variable TELEMETRY_INGEST_API is deprecated, use QW_USAGE_TELEMETRY_URL \
+             instead"
+        );
+        return parse_endpoint(&url.to_string_lossy());
+    }
+    parse_endpoint(DEFAULT_USAGE_TELEMETRY_URL)
 }
 
 fn parse_endpoint(endpoint_str: &str) -> anyhow::Result<Url> {
-    let endpoint = Url::parse(endpoint_str).context("invalid `TELEMETRY_INGEST_API` URL")?;
+    let endpoint = Url::parse(endpoint_str).context("invalid usage telemetry URL")?;
     ensure!(
         matches!(endpoint.scheme(), "http" | "https"),
-        "`TELEMETRY_INGEST_API` must be an HTTP or HTTPS URL"
+        "usage telemetry URL must use HTTP or HTTPS"
     );
     Ok(endpoint)
 }
@@ -53,7 +59,7 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn try_new() -> anyhow::Result<Self> {
-        let endpoint = parse_endpoint(&telemetry_ingest_api_url())?;
+        let endpoint = usage_telemetry_url()?;
         let client = Client::builder()
             .redirect(Policy::limited(3))
             .timeout(Duration::from_secs(10))
@@ -96,7 +102,7 @@ mod tests {
 
     #[test]
     fn test_parse_endpoint() {
-        assert!(parse_endpoint(DEFAULT_TELEMETRY_INGEST_API_URL).is_ok());
+        assert!(parse_endpoint(DEFAULT_USAGE_TELEMETRY_URL).is_ok());
         assert!(parse_endpoint("http://127.0.0.1:8080/").is_ok());
         for invalid_endpoint in ["", "telemetry.quickwit.io", "ftp://telemetry.quickwit.io/"] {
             assert!(
