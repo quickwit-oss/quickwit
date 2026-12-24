@@ -481,3 +481,19 @@ expected:
           doc_count: 1
         - key: { "host": "192.168.0.11", "name": "Manfred", "response": 100.0 }
           doc_count: 1
+---
+# Test aggregation passed in the query string of the native search API
+method: [GET]
+engines:
+  - quickwit
+endpoint: aggregations/search
+params:
+  query: "*"
+  max_hits: 0
+  aggs: '{"hosts": {"terms": {"field": "host", "size": 1}}}'
+expected:
+  aggregations:
+    hosts:
+      buckets:
+      - doc_count: 4
+        key: 192.168.0.10
