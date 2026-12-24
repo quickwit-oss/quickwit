@@ -837,6 +837,8 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
         wleaf_lambda_success_num_docs = leaf_worst.map(|lw| lw.lambda_success_num_docs),
         wleaf_lambda_bottleneck = leaf_worst.map(|lw| lw.lambda_bottleneck),
         wleaf_search_pool_cpu_threads = leaf_worst.map(|lw| lw.search_pool_cpu_threads),
+        wleaf_predicate_cache_num_hits = leaf_worst.map(|stats| stats.predicate_cache_num_hits),
+        wleaf_predicate_cache_num_misses = leaf_worst.map(|stats| stats.predicate_cache_num_misses),
         wleaf_wsplit_split_num_docs = leaf_worst_split_worst.map(|lwsw| lwsw.split_num_docs),
         wleaf_wsplit_input_memory_bytes =
             leaf_worst_split_worst.map(|lwsw| lwsw.input_memory_bytes),
@@ -881,6 +883,8 @@ fn log_root_resource_stats(resource_log: &RootSearchResourceLog) {
         sleaf_lambda_success_num_docs = leaf_sum.map(|ls| ls.lambda_success_num_docs),
         sleaf_lambda_bottleneck = leaf_sum.map(|ls| ls.lambda_bottleneck),
         sleaf_search_pool_cpu_threads = leaf_sum.map(|ls| ls.search_pool_cpu_threads),
+        sleaf_predicate_cache_num_hits = leaf_sum.map(|stats| stats.predicate_cache_num_hits),
+        sleaf_predicate_cache_num_misses = leaf_sum.map(|stats| stats.predicate_cache_num_misses),
         sleaf_wsplit_split_num_docs = leaf_sum_split_worst.map(|lssw| lssw.split_num_docs),
         sleaf_wsplit_input_memory_bytes = leaf_sum_split_worst.map(|lssw| lssw.input_memory_bytes),
         sleaf_wsplit_download_num_bytes = leaf_sum_split_worst.map(|lssw| lssw.download_num_bytes),
@@ -3330,6 +3334,8 @@ mod tests {
                 split_resources_sum: Some(split_a),
                 split_resources_worst: Some(split_a),
                 wall_time_microsecs: 1_000,
+                predicate_cache_num_hits: 3,
+                predicate_cache_num_misses: 4,
                 ..Default::default()
             }),
             ..Default::default()
@@ -3342,6 +3348,8 @@ mod tests {
                 split_resources_sum: Some(split_b),
                 split_resources_worst: Some(split_b),
                 wall_time_microsecs: 2_500,
+                predicate_cache_num_hits: 1,
+                predicate_cache_num_misses: 2,
                 ..Default::default()
             }),
             ..Default::default()
@@ -3366,6 +3374,8 @@ mod tests {
             .expect("worst leaf should be set");
         assert_eq!(worst.wall_time_microsecs, 2_500);
         assert_eq!(worst.localexec_num_docs, 20);
+        assert_eq!(worst.predicate_cache_num_hits, 1);
+        assert_eq!(worst.predicate_cache_num_misses, 2);
 
         // `leaf_wall_times_microsecs` lists every leaf's wall time, largest first.
         assert_eq!(&root_stats.leaf_wall_times_microsecs, &[2_500, 1_000]);
@@ -3378,6 +3388,8 @@ mod tests {
         assert_eq!(sum.localexec_num_docs, 30);
         assert_eq!(sum.lambda_bottleneck, 1);
         assert_eq!(sum.wall_time_microsecs, 3_500);
+        assert_eq!(sum.predicate_cache_num_hits, 4);
+        assert_eq!(sum.predicate_cache_num_misses, 6);
 
         // `split_resources_sum` rolls up every contributing split.
         let split_sum = sum

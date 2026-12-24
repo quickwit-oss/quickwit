@@ -14,6 +14,7 @@
 
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use feuer::{ObjectAccessHistories, ObjectKeyHash, RetentionScorer};
@@ -368,6 +369,64 @@ impl PredicateCache for PredicateCacheImpl {
     }
 }
 
+/// Counts completed predicate cache lookups for one leaf search.
+/// The underlying cache is shared across leaf searches.
+pub(crate) struct CountingPredicateCache {
+    shared: Arc<PredicateCacheImpl>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl CountingPredicateCache {
+    pub(crate) fn new(shared: Arc<PredicateCacheImpl>) -> Self {
+        Self {
+            shared,
+            hits: AtomicU64::default(),
+            misses: AtomicU64::default(),
+        }
+    }
+
+    pub(crate) fn lookup_counts(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl PredicateCache for CountingPredicateCache {
+    fn is_enabled(&self) -> bool {
+        self.shared.is_enabled()
+    }
+
+    async fn get(&self, split_id: String, query_ast_json: String) -> Option<(SegmentId, HitSet)> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let entry = self.shared.get(split_id, query_ast_json).await;
+
+        if entry.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        entry
+    }
+
+    fn put(
+        &self,
+        split_id: String,
+        query_ast_json: String,
+        segment: SegmentId,
+        hits: HitSet,
+        cpu_time: Duration,
+    ) {
+        self.shared
+            .put(split_id, query_ast_json, segment, hits, cpu_time);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -383,8 +442,9 @@ mod tests {
     use tantivy::index::SegmentId;
 
     use super::{
-        Cache, CacheKey, FeuerCache, LeafSearchCache, ObjectAccessHistories, ObjectKeyHash,
-        PredicateCacheImpl, PredicateCacheScorer, RetentionScorer,
+        Cache, CacheKey, CountingPredicateCache, FeuerCache, LeafSearchCache,
+        ObjectAccessHistories, ObjectKeyHash, PredicateCacheImpl, PredicateCacheScorer,
+        RetentionScorer,
     };
 
     // This synchronous test helper is used with memory-only caches.
@@ -980,6 +1040,40 @@ mod tests {
             .unwrap();
         assert_eq!(cached_segment, segment);
         assert!(hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_request_predicate_cache_counts_are_isolated() {
+        let shared = Arc::new(PredicateCacheImpl::new(&ByteSize::mb(1).into()));
+        let first = CountingPredicateCache::new(shared.clone());
+        let second = CountingPredicateCache::new(shared);
+        let split_id = "split".to_string();
+        let key = "predicate".to_string();
+        assert!(first.get(split_id.clone(), key.clone()).await.is_none());
+        let segment = SegmentId::from_uuid_string("1686a000d4f7a91939d0e71df1646d7a").unwrap();
+        first.put(
+            split_id.clone(),
+            key.clone(),
+            segment,
+            HitSet::empty(),
+            Duration::ZERO,
+        );
+        assert!(second.get(split_id, key).await.is_some());
+        assert_eq!(first.lookup_counts(), (0, 1));
+        assert_eq!(second.lookup_counts(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn test_disabled_counting_predicate_cache_does_not_count_lookups() {
+        let disabled =
+            CountingPredicateCache::new(Arc::new(PredicateCacheImpl::new(&ByteSize::b(0).into())));
+        assert!(
+            disabled
+                .get("split".to_string(), "predicate".to_string())
+                .await
+                .is_none()
+        );
+        assert_eq!(disabled.lookup_counts(), (0, 0));
     }
 
     #[cfg(target_os = "linux")]
