@@ -353,7 +353,11 @@ pub(crate) mod tests {
             self.reserved
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                     let new_reserved = reserved + num_bytes;
-                    (new_reserved <= self.limit).then_some(new_reserved)
+                    if new_reserved <= self.limit {
+                        Some(new_reserved)
+                    } else {
+                        None
+                    }
                 })
                 .ok()?;
             Some(MemoryReservation::new(self, num_bytes))

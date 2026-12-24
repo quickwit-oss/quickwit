@@ -3393,7 +3393,11 @@ mod tests {
                             .get("split".into(), key.clone())
                             .await
                             .map(|(_, hits)| hits.into_buffer()),
-                        admit.then(|| hits.clone().into_buffer())
+                        if admit {
+                            Some(hits.clone().into_buffer())
+                        } else {
+                            None
+                        }
                     );
                 }
                 let expected_writes = if enabled { 2 } else { 0 };

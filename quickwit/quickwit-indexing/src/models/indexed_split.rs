@@ -98,7 +98,11 @@ impl IndexedSplitBuilder {
             scratch_directory.named_temp_child(&split_scratch_directory_prefix)?;
         let use_ram_directory =
             quickwit_common::get_bool_from_env_cached!("QW_ENABLE_IN_MEMORY_INDEXING", false);
-        let ram_directory_opt = use_ram_directory.then(RamDirectory::default);
+        let ram_directory_opt = if use_ram_directory {
+            Some(RamDirectory::default())
+        } else {
+            None
+        };
         let split_scratch_mmap_directory =
             open_split_scratch_directory(split_scratch_directory.path(), Advice::Normal)?;
         let controlled_directory =

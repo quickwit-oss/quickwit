@@ -55,7 +55,11 @@ impl LeafSearchCache {
         LeafSearchCache {
             cache: FeuerCache::memory(memory_capacity, "partial_request", 2 * 1024)
                 .expect("invalid Feuer memory cache configuration"),
-            lookup_metrics: (memory_capacity > 0).then_some(&PARTIAL_REQUEST_CACHE),
+            lookup_metrics: if memory_capacity > 0 {
+                Some(&PARTIAL_REQUEST_CACHE)
+            } else {
+                None
+            },
         }
     }
 
@@ -292,7 +296,11 @@ impl PredicateCacheImpl {
         Ok(Self {
             cache,
             scorer,
-            lookup_metrics: enabled.then_some(&PREDICATE_CACHE),
+            lookup_metrics: if enabled {
+                Some(&PREDICATE_CACHE)
+            } else {
+                None
+            },
             enabled,
         })
     }
@@ -738,7 +746,7 @@ mod tests {
             );
             assert_eq!(
                 get(&cache, split, request).map(|response| response.num_hits),
-                (capacity > 1).then_some(7),
+                if capacity > 1 { Some(7) } else { None },
             );
 
             let cache = PredicateCacheImpl::new(&config);
@@ -764,7 +772,7 @@ mod tests {
                         segment
                     }
                 ),
-                (capacity > 1).then_some(segment),
+                if capacity > 1 { Some(segment) } else { None },
             );
         }
     }

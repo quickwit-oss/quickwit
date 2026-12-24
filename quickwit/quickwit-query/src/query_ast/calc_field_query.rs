@@ -101,23 +101,29 @@ impl CalcFieldQuery {
         // verbatim one of the fast-field values. With the dictionary codec, the scorer checks per
         // segment that the matching values are all indexed.
         let postings_target = match field_entry.field_type() {
-            FieldType::Str(text_options) if json_path.is_empty() => is_raw_fast_and_indexed(
-                text_options.get_fast_field_tokenizer_name(),
-                text_options.get_indexing_options(),
-            )
-            .then(|| PostingsTarget::new(field, Vec::new())),
+            FieldType::Str(text_options) if json_path.is_empty() => {
+                if is_raw_fast_and_indexed(
+                    text_options.get_fast_field_tokenizer_name(),
+                    text_options.get_indexing_options(),
+                ) {
+                    Some(PostingsTarget::new(field, Vec::new()))
+                } else {
+                    None
+                }
+            }
             // A JSON subfield has its own string column, opened by the scorer under the same
             // name as the JIT predicate. Its string terms are those of the JSON field starting
             // with the subfield's path and string type prefix.
             FieldType::JsonObject(json_options) if !json_path.is_empty() => {
-                is_raw_fast_and_indexed(
+                if is_raw_fast_and_indexed(
                     json_options.get_fast_field_tokenizer_name(),
                     json_options.get_text_indexing_options(),
-                )
-                .then(|| {
+                ) {
                     let term_prefix = json_str_term_prefix(field, json_path, json_options);
-                    PostingsTarget::new(field, term_prefix)
-                })
+                    Some(PostingsTarget::new(field, term_prefix))
+                } else {
+                    None
+                }
             }
             _ => return None,
         };
@@ -255,7 +261,11 @@ fn isolate_capture(pattern: &str, capture_index: u64) -> Option<String> {
     let span = *ast.span();
     let has_capture = anonymize_captures_except(&mut ast, capture_index);
     if capture_index != 0 {
-        return has_capture.then(|| ast.to_string());
+        if has_capture {
+            return Some(ast.to_string());
+        } else {
+            return None;
+        }
     }
     // Anchors are zero-width, so the whole match is what the body between them matches.
     let (start_anchor, body, end_anchor) = split_anchors(ast);

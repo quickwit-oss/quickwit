@@ -646,7 +646,11 @@ impl CacheConfig {
             memory_capacity: self.memory_capacity(),
         };
         config.validate()?;
-        Ok((disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0).then_some(config))
+        if disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0 {
+            Ok(Some(config))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn memory_capacity(&self) -> ByteSize {
@@ -861,10 +865,11 @@ impl SearcherConfig {
             let mut config = config.clone();
             config.directory = self.storage_cache_directory.clone();
             config.validate().context("invalid storage_cache")?;
-            return Ok(
-                (config.disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0)
-                    .then_some(config),
-            );
+            if config.disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0 {
+                return Ok(Some(config));
+            } else {
+                return Ok(None);
+            }
         }
         let fast_field_capacity = self
             .legacy_fast_field_cache

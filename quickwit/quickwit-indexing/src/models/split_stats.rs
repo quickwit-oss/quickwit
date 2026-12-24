@@ -327,7 +327,7 @@ fn unescaped_dot_positions(field_name: &str) -> impl Iterator<Item = usize> + '_
             escaped = true;
             return None;
         }
-        (byte == b'.').then_some(idx)
+        if byte == b'.' { Some(idx) } else { None }
     })
 }
 
