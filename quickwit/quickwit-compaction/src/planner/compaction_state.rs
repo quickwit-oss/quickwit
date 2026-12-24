@@ -29,6 +29,9 @@ use crate::planner::{PendingMerge, PendingOperations};
 use crate::{TaskId, source_uid_metrics_label};
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_mins(1);
+/// A compactor that has not reported within this window is treated
+/// as stale so it cannot block assignment to live compactors.
+const COMPACTOR_AVAILABILITY_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompactionPartitionKey {
@@ -66,6 +69,7 @@ pub struct CompactionState {
     in_flight: HashMap<TaskId, InFlightCompaction>,
     in_flight_split_ids: HashSet<SplitId>,
     pending_operations: PendingOperations,
+    compactors_with_free_slots: HashMap<NodeId, Instant>,
 }
 
 impl CompactionState {
@@ -181,8 +185,72 @@ impl CompactionState {
         }
     }
 
+    /// Records a compactor with free slots and refreshes its liveness timestamp, or
+    /// removes it immediately when it reports or reaches zero available slots.
+    pub fn update_compactor_availability(&mut self, node_id: &NodeId, available_slots: u32) {
+        if available_slots == 0 {
+            self.compactors_with_free_slots.remove(node_id);
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last_seen) = self.compactors_with_free_slots.get_mut(node_id) {
+            *last_seen = now;
+        } else {
+            self.compactors_with_free_slots.insert(node_id.clone(), now);
+        }
+    }
+
+    /// Computes how many tasks may be assigned to `node_id` in this RPC based on the minimum
+    /// in-flight task count among other live compactors with free slots.
+    pub fn max_tasks_for_compactor(&self, node_id: &NodeId, available_slots: u32) -> usize {
+        let now = Instant::now();
+        let has_other_available_compactor =
+            self.compactors_with_free_slots
+                .iter()
+                .any(|(other_node_id, last_seen)| {
+                    other_node_id != node_id
+                        && now.duration_since(*last_seen) <= COMPACTOR_AVAILABILITY_TTL
+                });
+        if !has_other_available_compactor {
+            return available_slots as usize;
+        }
+
+        let mut task_counts: HashMap<&NodeId, usize> = HashMap::new();
+        for inflight in self.in_flight.values() {
+            *task_counts.entry(&inflight.node_id).or_insert(0) += 1;
+        }
+        let min_other_tasks = self
+            .compactors_with_free_slots
+            .iter()
+            .filter(|(other_node_id, last_seen)| {
+                *other_node_id != node_id
+                    && now.duration_since(**last_seen) <= COMPACTOR_AVAILABILITY_TTL
+            })
+            .map(|(other_node_id, _)| task_counts.get(other_node_id).copied().unwrap_or(0))
+            .min();
+        let node_tasks = task_counts.get(node_id).copied().unwrap_or(0);
+
+        match min_other_tasks {
+            Some(min_other) => min_other
+                .saturating_add(1)
+                .saturating_sub(node_tasks)
+                .min(available_slots as usize),
+            None => available_slots as usize,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn expire_compactor(&mut self, node_id: &NodeId) {
+        if let Some(last_seen) = self.compactors_with_free_slots.get_mut(node_id) {
+            *last_seen = Instant::now() - COMPACTOR_AVAILABILITY_TTL - Duration::from_secs(1);
+        }
+    }
+
     pub fn check_heartbeat_timeouts(&mut self) {
         let now = Instant::now();
+        self.compactors_with_free_slots
+            .retain(|_, last_seen| now.duration_since(*last_seen) <= COMPACTOR_AVAILABILITY_TTL);
+
         let timed_out_task_ids: Vec<TaskId> = self
             .in_flight
             .iter()
@@ -200,6 +268,10 @@ impl CompactionState {
                 }
             }
         }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending_operations.is_empty()
     }
 
     /// Pops up to `count` pending merges for assignment, highest-priority first.
@@ -464,5 +536,29 @@ mod tests {
         let rest = state.pop_pending(100);
         assert_eq!(rest.len(), total_pending - 1);
         assert!(state.pending_operations.is_empty());
+    }
+
+    #[test]
+    fn test_check_heartbeat_timeouts_prunes_stale_compactors() {
+        let mut state = CompactionState::default();
+        let live_compactor = NodeId::from_str("compactor-live");
+        let stale_compactor = NodeId::from_str("compactor-stale");
+
+        state.update_compactor_availability(&live_compactor, 2);
+        state.update_compactor_availability(&stale_compactor, 2);
+        state.expire_compactor(&stale_compactor);
+
+        state.check_heartbeat_timeouts();
+
+        assert!(
+            state
+                .compactors_with_free_slots
+                .contains_key(&live_compactor)
+        );
+        assert!(
+            !state
+                .compactors_with_free_slots
+                .contains_key(&stale_compactor)
+        );
     }
 }

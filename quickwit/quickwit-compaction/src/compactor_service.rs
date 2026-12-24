@@ -43,6 +43,7 @@ use quickwit_proto::indexing::MergePipelineId;
 use quickwit_proto::metastore::MetastoreServiceClient;
 use quickwit_proto::types::NodeId;
 use quickwit_storage::StorageResolver;
+use rand::RngExt;
 use tokio::sync::{Semaphore, watch};
 use tracing::{error, info};
 
@@ -54,9 +55,21 @@ use crate::metrics::{
 use crate::source_uid_metrics_label;
 
 const CHECK_PIPELINE_STATUSES_INTERVAL: Duration = Duration::from_secs(1);
+const CHECK_PIPELINE_STATUSES_MAX_JITTER: Duration = Duration::from_millis(250);
 
 const MAX_STATUS_CHECK_STALL: Duration =
     Duration::from_secs(CHECK_PIPELINE_STATUSES_INTERVAL.as_secs() * 5);
+
+/// Re-randomizing on every tick prevents compactors from synchronizing with
+/// planner's periodic metastore scan.
+fn next_status_check_delay() -> Duration {
+    debug_assert!(CHECK_PIPELINE_STATUSES_MAX_JITTER < CHECK_PIPELINE_STATUSES_INTERVAL);
+    let min_delay =
+        CHECK_PIPELINE_STATUSES_INTERVAL.saturating_sub(CHECK_PIPELINE_STATUSES_MAX_JITTER);
+    let max_delay =
+        CHECK_PIPELINE_STATUSES_INTERVAL.saturating_add(CHECK_PIPELINE_STATUSES_MAX_JITTER);
+    rand::rng().random_range(min_delay..=max_delay)
+}
 
 #[derive(Debug)]
 struct CheckPipelineStatuses;
@@ -391,7 +404,7 @@ impl Actor for CompactorService {
             num_pipeline_slots=%self.pipelines.len(),
             "compactor service started"
         );
-        ctx.schedule_self_msg(CHECK_PIPELINE_STATUSES_INTERVAL, CheckPipelineStatuses);
+        ctx.schedule_self_msg(next_status_check_delay(), CheckPipelineStatuses);
         Ok(())
     }
 }
@@ -412,7 +425,7 @@ impl Handler<CheckPipelineStatuses> for CompactorService {
             info!("compactor finished draining in-flight merges");
             return Err(ActorExitStatus::Success);
         }
-        ctx.schedule_self_msg(CHECK_PIPELINE_STATUSES_INTERVAL, CheckPipelineStatuses);
+        ctx.schedule_self_msg(next_status_check_delay(), CheckPipelineStatuses);
         Ok(())
     }
 }
@@ -566,6 +579,29 @@ mod tests {
             EventBroker::default(),
             TempDirectory::for_test(),
         )
+    }
+
+    #[test]
+    fn test_next_status_check_delay_is_jittered_within_bounds() {
+        let min_expected =
+            CHECK_PIPELINE_STATUSES_INTERVAL.saturating_sub(CHECK_PIPELINE_STATUSES_MAX_JITTER);
+        let max_expected =
+            CHECK_PIPELINE_STATUSES_INTERVAL.saturating_add(CHECK_PIPELINE_STATUSES_MAX_JITTER);
+        assert!(max_expected < MAX_STATUS_CHECK_STALL);
+
+        let samples: Vec<Duration> = (0..200).map(|_| next_status_check_delay()).collect();
+        for delay in &samples {
+            assert!(
+                *delay >= min_expected && *delay <= max_expected,
+                "delay {delay:?} should be within [{min_expected:?}, {max_expected:?}]"
+            );
+        }
+        let min_observed = *samples.iter().min().unwrap();
+        let max_observed = *samples.iter().max().unwrap();
+        assert!(
+            min_observed < max_observed,
+            "expected jittered delays to vary across samples, got {min_observed:?}"
+        );
     }
 
     #[test]
