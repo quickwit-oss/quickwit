@@ -931,6 +931,9 @@ fn merge_leaf_responses(
     max_hits: usize,
 ) -> tantivy::Result<LeafSearchResponse> {
     // Optimization: No merging needed if there is only one result.
+    // Contract: each `LeafSearchResponse` returned by a leaf (including after retries)
+    // must already have `partial_hits` sorted according to `(sort_order1, sort_order2)`
+    // and capped to `max_hits`.
     if leaf_responses.len() == 1 {
         return Ok(leaf_responses.pop().unwrap());
     }
@@ -989,7 +992,7 @@ fn merge_leaf_responses(
 /// and so that these elements are sorted.
 ///
 /// TODO we could possibly optimize the sort away (but I doubt it matters).
-fn top_k_partial_hits(
+pub(crate) fn top_k_partial_hits(
     partial_hits: impl Iterator<Item = PartialHit>,
     order1: SortOrder,
     order2: SortOrder,
