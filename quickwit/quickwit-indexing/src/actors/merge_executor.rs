@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
-use std::ops::RangeInclusive;
+use std::ops::{Bound, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,12 +35,13 @@ use quickwit_proto::metastore::{
     MetastoreServiceClient,
 };
 use quickwit_proto::types::{NodeId, SplitId};
-use quickwit_query::get_quickwit_fastfield_normalizer_manager;
-use quickwit_query::query_ast::QueryAst;
+use quickwit_query::query_ast::{BoolQuery, QueryAst, RangeQuery};
+use quickwit_query::{JsonLiteral, get_quickwit_fastfield_normalizer_manager};
 use tantivy::directory::{Advice, DirectoryClone, RamDirectory};
 use tantivy::index::SegmentId;
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, Directory, Index, IndexMeta, IndexWriter, SegmentReader};
+use time::format_description::well_known::Rfc3339;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, instrument, warn};
@@ -563,7 +564,14 @@ impl MergeExecutor {
                     "Delete all documents matched by query `{:?}`",
                     parsed_query_ast
                 );
-                let (query, _) = doc_mapper.query(union_index.schema(), parsed_query_ast, false)?;
+                let time_bounded_query_ast = restrict_to_time_range(
+                    parsed_query_ast,
+                    doc_mapper.timestamp_field_name(),
+                    delete_query.start_timestamp,
+                    delete_query.end_timestamp,
+                )?;
+                let (query, _) =
+                    doc_mapper.query(union_index.schema(), time_bounded_query_ast, false)?;
                 index_writer.delete_query(query)?;
             }
             debug!("commit-delete-operations");
@@ -592,6 +600,54 @@ impl MergeExecutor {
 
         Ok(output_directory)
     }
+}
+
+/// Restricts `query_ast` to the documents with a timestamp in `[start_timestamp, end_timestamp)`.
+///
+/// Timestamps are in seconds. Like for a leaf search, they are ignored if the index has no
+/// timestamp field.
+fn restrict_to_time_range(
+    query_ast: QueryAst,
+    timestamp_field_opt: Option<&str>,
+    start_timestamp_opt: Option<i64>,
+    end_timestamp_opt: Option<i64>,
+) -> anyhow::Result<QueryAst> {
+    let Some(timestamp_field) = timestamp_field_opt else {
+        return Ok(query_ast);
+    };
+    if start_timestamp_opt.is_none() && end_timestamp_opt.is_none() {
+        return Ok(query_ast);
+    }
+    let lower_bound = match start_timestamp_opt {
+        Some(start_timestamp) => Bound::Included(timestamp_to_json_literal(start_timestamp)?),
+        None => Bound::Unbounded,
+    };
+    let upper_bound = match end_timestamp_opt {
+        Some(end_timestamp) => Bound::Excluded(timestamp_to_json_literal(end_timestamp)?),
+        None => Bound::Unbounded,
+    };
+    let time_range_query = RangeQuery {
+        field: timestamp_field.to_string(),
+        lower_bound,
+        upper_bound,
+    };
+    Ok(BoolQuery {
+        must: vec![query_ast],
+        filter: vec![time_range_query.into()],
+        ..Default::default()
+    }
+    .into())
+}
+
+/// Formats a timestamp in seconds as an RFC 3339 date, clamped to the dates that a `DateTime` can
+/// represent.
+///
+/// A number would not do: its unit is guessed from its magnitude when the query is built, and
+/// timestamps before April 1972 are rejected.
+fn timestamp_to_json_literal(timestamp_secs: i64) -> anyhow::Result<JsonLiteral> {
+    let date_time = DateTime::from_timestamp_nanos(timestamp_secs.saturating_mul(1_000_000_000));
+    let date_time_rfc3339 = date_time.into_utc().format(&Rfc3339)?;
+    Ok(JsonLiteral::String(date_time_rfc3339))
 }
 
 fn open_index<T: Into<Box<dyn Directory>>>(
@@ -946,6 +1002,7 @@ mod tests {
         index_id: &str,
         docs: Vec<JsonValue>,
         delete_query: &str,
+        (start_timestamp, end_timestamp): (Option<i64>, Option<i64>),
         result_docs: Vec<JsonValue>,
     ) -> anyhow::Result<()> {
         quickwit_common::setup_logging_for_test();
@@ -967,8 +1024,8 @@ mod tests {
         metastore
             .create_delete_task(DeleteQuery {
                 index_uid: Some(index_uid.clone()),
-                start_timestamp: None,
-                end_timestamp: None,
+                start_timestamp,
+                end_timestamp,
                 query_ast: quickwit_query::query_ast::qast_json_helper(delete_query, &["body"]),
             })
             .await?;
@@ -1114,6 +1171,7 @@ mod tests {
                 serde_json::json!({"body": "delete", "ts": 1634928208 }),
             ],
             "body:delete",
+            (None, None),
             vec![serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:48Z"] })],
         )
         .await
@@ -1130,6 +1188,7 @@ mod tests {
                 serde_json::json!({"body": "delete", "ts": 1634928209 }),
             ],
             "body: IN [delete]",
+            (None, None),
             vec![
                 serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:48Z"] }),
                 serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:49Z"] }),
@@ -1147,8 +1206,74 @@ mod tests {
                 serde_json::json!({"body": "delete", "ts": 1634928209 }),
             ],
             "body:delete",
+            (None, None),
             Vec::new(),
         )
         .await
+    }
+
+    // https://github.com/quickwit-oss/quickwit/issues/7201
+    #[tokio::test]
+    async fn test_delete_only_applies_to_time_range() -> anyhow::Result<()> {
+        aux_test_delete_and_merge_executor(
+            "test-delete-time-range",
+            vec![
+                serde_json::json!({"body": "delete", "ts": 1634928207 }),
+                serde_json::json!({"body": "delete", "ts": 1634928208 }),
+                serde_json::json!({"body": "delete", "ts": 1634928209 }),
+                serde_json::json!({"body": "delete", "ts": 1634928210 }),
+            ],
+            "body:delete",
+            (Some(1634928208), Some(1634928210)),
+            vec![
+                serde_json::json!({"body": ["delete"], "ts": ["2021-10-22T18:43:27Z"] }),
+                serde_json::json!({"body": ["delete"], "ts": ["2021-10-22T18:43:30Z"] }),
+            ],
+        )
+        .await?;
+        aux_test_delete_and_merge_executor(
+            "test-delete-start-timestamp",
+            vec![
+                serde_json::json!({"body": "delete", "ts": 1634928207 }),
+                serde_json::json!({"body": "delete", "ts": 1634928208 }),
+            ],
+            "body:delete",
+            (Some(1634928208), None),
+            vec![serde_json::json!({"body": ["delete"], "ts": ["2021-10-22T18:43:27Z"] })],
+        )
+        .await?;
+        aux_test_delete_and_merge_executor(
+            "test-delete-end-timestamp",
+            vec![
+                serde_json::json!({"body": "delete", "ts": 1634928207 }),
+                serde_json::json!({"body": "delete", "ts": 1634928208 }),
+            ],
+            "body:delete",
+            (None, Some(1634928208)),
+            vec![serde_json::json!({"body": ["delete"], "ts": ["2021-10-22T18:43:28Z"] })],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_delete_with_extreme_time_range() -> anyhow::Result<()> {
+        aux_test_delete_and_merge_executor(
+            "test-delete-extreme-time-range",
+            vec![
+                serde_json::json!({"body": "info", "ts": 1624928208 }),
+                serde_json::json!({"body": "delete", "ts": 1634928208 }),
+            ],
+            "body:delete",
+            (Some(0), Some(i64::MAX)),
+            vec![serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:48Z"] })],
+        )
+        .await
+    }
+
+    #[test]
+    fn test_restrict_to_time_range_without_timestamp_field() {
+        let query_ast =
+            restrict_to_time_range(QueryAst::MatchAll, None, Some(1634928208), None).unwrap();
+        assert_eq!(query_ast, QueryAst::MatchAll);
     }
 }
