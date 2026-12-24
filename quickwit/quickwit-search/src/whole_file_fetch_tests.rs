@@ -20,7 +20,6 @@ use quickwit_metastore::{ListSplitsRequestExt, MetastoreServiceStreamSplitsExt};
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService};
 use quickwit_proto::search::{SearchRequest, SplitIdAndFooterOffsets};
 use quickwit_query::query_ast::qast_json_helper;
-use quickwit_storage::CountingStorage;
 use serde_json::json;
 
 use crate::extract_split_and_footer_offsets;
@@ -69,11 +68,10 @@ async fn num_storage_requests_per_query(
         .collect();
     assert_eq!(splits_offsets.len(), 1);
 
-    let (storage, download_counters) = CountingStorage::instrument_storage(test_sandbox.storage());
+    let storage = test_sandbox.storage();
     let searcher_context = Arc::new(SearcherContext::new_without_invoker(searcher_config, None));
     let mut num_requests_per_query = Vec::with_capacity(QUERIES.len());
     for (query, expected_num_hits) in QUERIES {
-        let (_, num_requests_before) = download_counters.snapshot();
         let request = Arc::new(SearchRequest {
             index_id_patterns: vec![index_id.to_string()],
             query_ast: qast_json_helper(query, &[]),
@@ -91,8 +89,13 @@ async fn num_storage_requests_per_query(
         .unwrap();
         assert!(leaf_response.failed_splits.is_empty());
         assert_eq!(leaf_response.num_hits, expected_num_hits, "query `{query}`");
-        let (_, num_requests_after) = download_counters.snapshot();
-        num_requests_per_query.push(num_requests_after - num_requests_before);
+        let num_requests = leaf_response
+            .resource_stats
+            .as_ref()
+            .and_then(|stats| stats.split_resources_sum.as_ref())
+            .map(|split_sum| split_sum.download_num_requests)
+            .unwrap();
+        num_requests_per_query.push(num_requests);
     }
     test_sandbox.assert_quit().await;
     num_requests_per_query

@@ -21,8 +21,7 @@ use quickwit_config::StorageBackend;
 
 use crate::{Storage, StorageResolverError};
 
-/// Maximum number of per-URI [`crate::DebouncedStorage`] instances cached by a
-/// [`StorageFactory`].
+/// Maximum number of per-URI [`Storage`] instances cached by a [`StorageFactory`].
 pub(crate) const STORAGE_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
 /// A storage factory builds a [`Storage`] object for a target [`StorageBackend`] from a

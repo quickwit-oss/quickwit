@@ -3181,9 +3181,9 @@ dependencies = [
 
 [[package]]
 name = "feuer"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa49a3be27401ec9271a6c947947ab57d9acbde21e06c54fac0003e4ca6ecad7"
+checksum = "a74c0c3594b34e1a30e06a3764b74bbe34f3c96a509b5ffb52714de8a3dd7d14"
 dependencies = [
  "bytes",
  "feuer-historian",
@@ -3192,15 +3192,17 @@ dependencies = [
  "feuer-utils",
  "futures-util",
  "mixtrics",
+ "parking_lot",
+ "rustc-hash",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "feuer-historian"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0989c2e5ec33b6c3821a71b2c2ca3d387c75d7cb17d467563fccb022f8b2db46"
+checksum = "ce9407de84ab6dc6e73038dd85a2590aa6a7fde97bc15c70d34ccc27970cd1fe"
 dependencies = [
  "feuer-utils",
  "parking_lot",
@@ -3209,9 +3211,9 @@ dependencies = [
 
 [[package]]
 name = "feuer-memory"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3989ee8f9c50368a3306419548ce7282b969495a6c45f2b39f0c02ea026a51ca"
+checksum = "46bd3fca6774ac9b6b2a82a2d60809e4d136056093fad7be9b5d341aec402b2a"
 dependencies = [
  "bytes",
  "bytesize",
@@ -3225,9 +3227,9 @@ dependencies = [
 
 [[package]]
 name = "feuer-storage"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a265f3ae388a7c3319d8a7eba1276abdb90c48047a2eab610e1bb43042f556df"
+checksum = "3ebab6b4d0e787e8aa184e1a3055f6fa1e6ab06825cf8137f5192278cb179bdf"
 dependencies = [
  "bytes",
  "feuer-historian",
@@ -3246,9 +3248,9 @@ dependencies = [
 
 [[package]]
 name = "feuer-utils"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b76de3948807fdb2d202c7c9859b44adea8a36c7d4165467a7eb4c5d5a5bd6e7"
+checksum = "04538024e159c677c09c62981ff5a42dc6514b7829a68e6526422aff5fba34b7"
 dependencies = [
  "bytesize",
  "getrandom 0.4.3",
@@ -7657,16 +7659,17 @@ dependencies = [
  "async-trait",
  "futures",
  "postcard",
+ "proptest",
  "quickwit-common",
  "quickwit-metrics",
  "quickwit-storage",
  "rand 0.10.3",
+ "rustc-hash",
  "serde",
  "tantivy",
  "tantivy-common",
  "tantivy-fst",
  "tempfile",
- "time",
  "tokio",
  "tracing",
 ]
@@ -8341,15 +8344,12 @@ dependencies = [
  "md5",
  "metrics",
  "metrics-util",
- "mini-moka",
  "mixtrics",
  "mockall",
  "opendal",
  "opendal-http-transport-reqwest",
  "percent-encoding",
  "pin-project",
- "proptest",
- "quick_cache",
  "quickwit-aws",
  "quickwit-common",
  "quickwit-config",
@@ -8359,7 +8359,6 @@ dependencies = [
  "reqsign-core",
  "reqsign-google",
  "reqwest 0.13.5",
- "rustc-hash",
  "rustls 0.23.46",
  "serde",
  "serde_json",
