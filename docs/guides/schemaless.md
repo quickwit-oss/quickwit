@@ -83,6 +83,17 @@ doc_mapping:
 
 This configuration makes it possible to ingest any JSON object and search them.
 
+Note that, by default, text values captured by the dynamic mode are indexed with the [`raw` tokenizer](../configuration/index-config.md#description-of-available-tokenizers): a query only matches the exact value of the field. To enable full-text search on these fields, configure the dynamic mapping to use the `default` tokenizer:
+
+```yaml title=my_dynamic_index.yaml
+version: 0.7
+index_id: my_dynamic_index
+doc_mapping:
+  mode: dynamic
+  dynamic_mapping:
+    tokenizer: default
+```
+
 However, the dynamic mode can also be used in conjunction with field mappings.
 This combination is especially powerful for event logs which cannot be mapped to a single schema.
 
