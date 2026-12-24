@@ -855,6 +855,22 @@ Specifies the path to the [quickwit config](../configuration/node-config.md). Co
 
 `export QW_CONFIG=config/quickwit.yaml`
 
+### QW_DISABLE_USAGE_TELEMETRY
+
+Disables [usage telemetry](../telemetry.md) when set to any value, even an empty value or `false`. The deprecated `QW_DISABLE_TELEMETRY` variable has the same effect. Neither variable affects OpenTelemetry, metrics or logging.
+
+*Example*
+
+`QW_DISABLE_USAGE_TELEMETRY=1 quickwit --help`
+
+### QW_USAGE_TELEMETRY_URL
+
+Sends [usage telemetry](../telemetry.md) to this URL instead of `https://telemetry.quickwit.io/`. This variable takes precedence over the deprecated `TELEMETRY_INGEST_API`. An `http://` URL sends data unencrypted. If the selected URL is invalid or uses a scheme other than HTTP or HTTPS, Quickwit logs a warning and disables usage telemetry.
+
+*Example*
+
+`QW_USAGE_TELEMETRY_URL=http://127.0.0.1:8080/ quickwit run`
+
 ### QW_POSTGRES_SKIP_MIGRATIONS
 
 Don't run database migrations (but verify that migrations were run successfully before, and no that unknown migration was run).

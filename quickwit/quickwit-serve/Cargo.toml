@@ -78,6 +78,7 @@ quickwit-search = { workspace = true }
 quickwit-storage = { workspace = true }
 quickwit-telemetry-exporters = { workspace = true }
 quickwit-transport = { workspace = true }
+quickwit-usage-telemetry = { workspace = true }
 
 [build-dependencies]
 time = { workspace = true }

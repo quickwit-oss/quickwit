@@ -39,6 +39,7 @@ members = [
   "quickwit-storage",
   "quickwit-telemetry-exporters",
   "quickwit-transport",
+  "quickwit-usage-telemetry",
 ]
 
 [workspace.package]
@@ -376,6 +377,7 @@ quickwit-serve = { path = "quickwit-serve" }
 quickwit-storage = { path = "quickwit-storage" }
 quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
+quickwit-usage-telemetry = { path = "quickwit-usage-telemetry" }
 
 # This is the tip of tantivy main.
 tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16", default-features = false, features = [
