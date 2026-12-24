@@ -371,6 +371,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_panic_in_actor_marks_failure_and_trips_kill_switch() -> anyhow::Result<()> {
+        let universe = Universe::new();
+        let kill_switch = crate::KillSwitch::default();
+        let (mailbox, handle) = universe
+            .spawn_builder()
+            .set_kill_switch(kill_switch.clone())
+            .spawn(PanickingActor::default());
+        mailbox.send_message(Panic).await?;
+        while handle.state() != ActorState::Failure {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.check_health(false), Health::FailureOrUnhealthy);
+        assert!(kill_switch.is_dead());
+        let fault = kill_switch.fault().expect("panic fault should be recorded");
+        assert!(format!("{fault:#}").contains("panicked"));
+        let (exit_status, _) = handle.join().await;
+        assert!(matches!(exit_status, ActorExitStatus::Panicked));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_exit() -> anyhow::Result<()> {
         let universe = Universe::with_accelerated_time();
         let (mailbox, handle) = universe.spawn_builder().spawn(ExitActor::default());
