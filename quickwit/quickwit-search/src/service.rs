@@ -321,6 +321,83 @@ impl SearchService for SearchServiceImpl {
     }
 }
 
+/// [`SearchService`] implementation used when `QuickwitService::Searcher` is disabled on a node.
+///
+/// Rejects search operations with [`SearchError::Unavailable`] without allocating a
+/// [`SearcherContext`] or any searcher caches.
+pub struct DisabledSearchService;
+
+impl DisabledSearchService {
+    fn unavailable() -> SearchError {
+        SearchError::Unavailable("searcher service is not enabled on this node".to_string())
+    }
+}
+
+#[async_trait]
+impl SearchService for DisabledSearchService {
+    async fn root_search(&self, _request: SearchRequest) -> crate::Result<SearchResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn leaf_search(&self, _request: LeafSearchRequest) -> crate::Result<LeafSearchResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn fetch_docs(&self, _request: FetchDocsRequest) -> crate::Result<FetchDocsResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn root_list_terms(
+        &self,
+        _request: ListTermsRequest,
+    ) -> crate::Result<ListTermsResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn leaf_list_terms(
+        &self,
+        _request: LeafListTermsRequest,
+    ) -> crate::Result<LeafListTermsResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn scroll(&self, _scroll_request: ScrollRequest) -> crate::Result<SearchResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn put_kv(&self, _put_kv: PutKvRequest) {}
+
+    async fn get_kv(&self, _get_kv: GetKvRequest) -> Option<Vec<u8>> {
+        None
+    }
+
+    async fn report_splits(&self, _report_splits: ReportSplitsRequest) -> ReportSplitsResponse {
+        ReportSplitsResponse::default()
+    }
+
+    async fn root_list_fields(
+        &self,
+        _list_fields: ListFieldsRequest,
+    ) -> crate::Result<ListFieldsResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn leaf_list_fields(
+        &self,
+        _list_fields: LeafListFieldsRequest,
+    ) -> crate::Result<ListFieldsResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn search_plan(&self, _request: SearchRequest) -> crate::Result<SearchPlanResponse> {
+        Err(Self::unavailable())
+    }
+
+    async fn get_load(&self) -> usize {
+        0
+    }
+}
+
 pub(crate) async fn scroll(
     scroll_request: ScrollRequest,
     cluster_client: &ClusterClient,
