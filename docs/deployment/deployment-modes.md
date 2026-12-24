@@ -17,6 +17,14 @@ Quickwit is distributed as a single binary or Docker image. The behavior of that
 
 This deployment mode is the simplest way to get started with Quickwit. Launch all the services with the `quickwit run` [command](../reference/cli.md), and you are now ready to ingest data and search your indexes.
 
+### Run on a remote host with Docker
+
+Mount the [data directory](../configuration/node-config.md#common-configuration) on persistent storage. With the default local storage settings, Quickwit keeps index data and the file-backed metastore under this directory. Reuse the same mount when replacing the container.
+
+Publish the REST port (7280 by default) on the host's loopback interface. For remote access to the REST API and web UI, use an authenticated HTTPS reverse proxy. Keep the gRPC and gossip ports unpublished for a single-node deployment.
+
+The [Quickwit installer on Weeny Cloud](https://weeny.cloud/deploy/quickwit) is one example of this setup. It runs Quickwit on one VM and opens the search UI on a private HTTPS route. The [first indexed log example](https://weeny.cloud/recipes/quickwit#index-and-find-your-first-log) shows how to create an index, ingest a document, and search it over that route.
+
 ## Cluster mode (multi-node)
 
 You can deploy Quickwit on multiple nodes. We provide a [Helm chart](./kubernetes/helm.md) to help you deploy Quickwit on Kubernetes. In cluster mode, you must store your index data on a shared storage backend such as Amazon S3 or MinIO.
