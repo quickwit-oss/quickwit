@@ -68,6 +68,17 @@ impl MinimumShouldMatch {
                         minimum_should_match_dsl
                     );
                 };
+                if percentage < 0 {
+                    // `-X%` means that X% of the should clauses, rounded down, may be missing.
+                    // When that number rounds down to 0, all should clauses are required.
+                    let num_missing_should_clauses =
+                        -percentage as usize * num_should_clauses / 100;
+                    if num_missing_should_clauses == 0 {
+                        return Ok(MinimumShouldMatchResolved::Min(num_should_clauses));
+                    }
+                    return MinimumShouldMatch::Int(-(num_missing_should_clauses as isize))
+                        .resolve(num_should_clauses);
+                }
                 let min_should_match = percentage * num_should_clauses as isize / 100;
                 MinimumShouldMatch::Int(min_should_match).resolve(num_should_clauses)
             }
@@ -336,6 +347,32 @@ mod tests {
                 .resolve(10)
                 .unwrap(),
             MinimumShouldMatchResolved::Min(7)
+        );
+        // The number of clauses allowed to be missing is rounded down, so when it rounds
+        // down to 0, all should clauses are required.
+        assert_eq!(
+            MinimumShouldMatch::Str("-25%".to_string())
+                .resolve(3)
+                .unwrap(),
+            MinimumShouldMatchResolved::Min(3)
+        );
+        assert_eq!(
+            MinimumShouldMatch::Str("-49%".to_string())
+                .resolve(2)
+                .unwrap(),
+            MinimumShouldMatchResolved::Min(2)
+        );
+        assert_eq!(
+            MinimumShouldMatch::Str("-25%".to_string())
+                .resolve(10)
+                .unwrap(),
+            MinimumShouldMatchResolved::Min(8)
+        );
+        assert_eq!(
+            MinimumShouldMatch::Str("-100%".to_string())
+                .resolve(3)
+                .unwrap(),
+            MinimumShouldMatchResolved::Unspecified
         );
         assert!(
             MinimumShouldMatch::Str("-30!".to_string())
