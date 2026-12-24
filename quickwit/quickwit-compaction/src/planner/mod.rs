@@ -109,6 +109,24 @@ impl PendingOperations {
         Some(pending)
     }
 
+    pub(super) fn retain(
+        &mut self,
+        mut predicate: impl FnMut(&PendingMerge) -> bool,
+    ) -> Vec<PendingMerge> {
+        let mut kept = Vec::with_capacity(self.inner.len());
+        let mut removed = Vec::new();
+        for pending in self.inner.drain() {
+            if predicate(&pending) {
+                kept.push(pending);
+            } else {
+                Self::adjust_gauge(&pending, -1);
+                removed.push(pending);
+            }
+        }
+        self.inner = BinaryHeap::from(kept);
+        removed
+    }
+
     pub(super) fn len(&self) -> usize {
         self.inner.len()
     }
