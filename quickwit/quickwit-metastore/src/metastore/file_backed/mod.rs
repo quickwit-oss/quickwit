@@ -225,32 +225,53 @@ impl FileBackedMetastore {
         };
         locked_index.set_recently_modified();
 
-        let put_result = put_index(&*self.storage, &index).await;
-        match put_result {
-            Ok(()) => {
-                *locked_index = index;
-                Ok(value)
-            }
-            Err(error) => {
-                // For some of the error type here, we cannot know for sure
-                // whether the content was written or not.
-                //
-                // Just to be sure, let's discard the cache.
-                let mut state_wlock_guard = self.state.write().await;
+        // Run the storage write and cache update/invalidation in a detached task so cancelling an
+        // expired caller after it acquires the per-index lock never aborts an in-flight write
+        // mid-mutation, while callers still waiting on `get_locked_index` cancel immediately.
+        let storage = self.storage.clone();
+        let state = self.state.clone();
+        let index_id = index_id.to_string();
+        let polling_interval_opt = self.polling_interval_opt;
+        let put_result = quickwit_common::spawn_named_task(
+            async move {
+                let put_result = put_index(&*storage, &index).await;
+                match put_result {
+                    Ok(()) => {
+                        *locked_index = index;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // For some of the error type here, we cannot know for sure
+                        // whether the content was written or not.
+                        //
+                        // Just to be sure, let's discard the cache.
+                        let mut state_wlock_guard = state.write().await;
 
-                // At this point, we hold both locks.
-                state_wlock_guard.indexes.insert(
-                    index_id.to_string(),
-                    LazyIndexStatus::Active(Arc::new(LazyFileBackedIndex::new(
-                        self.storage.clone(),
-                        index_id.to_string(),
-                        self.polling_interval_opt,
-                        None,
-                    ))),
-                );
-                locked_index.discarded = true;
-                Err(error)
-            }
+                        // At this point, we hold both locks.
+                        state_wlock_guard.indexes.insert(
+                            index_id.clone(),
+                            LazyIndexStatus::Active(Arc::new(LazyFileBackedIndex::new(
+                                storage,
+                                index_id,
+                                polling_interval_opt,
+                                None,
+                            ))),
+                        );
+                        locked_index.discarded = true;
+                        Err(error)
+                    }
+                }
+            },
+            "file_backed_metastore_mutate",
+        )
+        .await;
+        match put_result {
+            Ok(Ok(())) => Ok(value),
+            Ok(Err(error)) => Err(error),
+            Err(join_error) => Err(MetastoreError::Internal {
+                message: "file-backed metastore mutation task failed".to_string(),
+                cause: join_error.to_string(),
+            }),
         }
     }
 

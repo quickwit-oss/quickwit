@@ -76,6 +76,10 @@ Hardcoding credentials into configuration files is not secure and strongly disco
 | `QW_S3_ENDPOINT` | Custom S3 endpoint. |
 | `QW_S3_MAX_CONCURRENCY` | Limit the number of concurrent requests to object storages, including S3 and GCS |
 
+#### Multipart upload admission and abort cleanup
+
+Multipart `Storage::put` requests share a process-wide cap of `256` concurrent reservations across active multipart uploads and queued `AbortMultipartUpload` cleanups (across all S3 buckets and storages). When all `256` slots are occupied, new multipart `put` calls wait for a slot before acquiring a `QW_S3_MAX_CONCURRENCY` request permit, while background abort workers run with concurrency `clamp(QW_S3_MAX_CONCURRENCY / 2, 1, 16)` and drop stalled abort retries after their cumulative deadline so slots cannot stay wedged indefinitely.
+
 #### Storage flavors
 
 Storage flavors ensure that Quickwit works correctly with storage providers that deviate from the S3 API by automatically configuring the appropriate settings. The available flavors are:

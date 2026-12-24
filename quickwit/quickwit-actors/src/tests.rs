@@ -848,3 +848,69 @@ async fn test_get_or_spawn() {
     assert_eq!(id1, id2);
     universe.assert_quit().await;
 }
+
+struct BeforeExitObserveActor {
+    started: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    observed_count: usize,
+}
+
+#[async_trait]
+impl Actor for BeforeExitObserveActor {
+    type ObservableState = usize;
+
+    fn observable_state(&self) -> usize {
+        self.observed_count
+    }
+
+    async fn before_exit_success(
+        &mut self,
+        _ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<()> for BeforeExitObserveActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _: (), _ctx: &ActorContext<Self>) -> Result<(), ActorExitStatus> {
+        self.observed_count += 1;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_before_exit_success_handles_observe_and_quit_while_pending() {
+    let universe = Universe::new();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let actor = BeforeExitObserveActor {
+        started: std::sync::Arc::clone(&started),
+        release: std::sync::Arc::clone(&release),
+        observed_count: 0,
+    };
+    let (mailbox, handle) = universe.spawn_builder().spawn(actor);
+    mailbox.send_message(()).await.unwrap();
+    drop(mailbox);
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let obs = tokio::time::timeout(Duration::from_secs(2), handle.observe())
+        .await
+        .unwrap();
+    assert_eq!(*obs, 1);
+
+    // Wait for `before_exit_success` to resume after `Observe` and then interrupt with `Quit`.
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let (exit_status, _) = tokio::time::timeout(Duration::from_secs(2), handle.quit())
+        .await
+        .unwrap();
+    assert!(matches!(exit_status, ActorExitStatus::Quit));
+}

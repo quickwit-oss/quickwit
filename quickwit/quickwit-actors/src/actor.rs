@@ -174,6 +174,19 @@ pub trait Actor: Send + Sized + 'static {
         Ok(())
     }
 
+    /// Hook called right before the actor exits with [`ActorExitStatus::Success`]
+    /// once all external mailboxes have been dropped and the inbox is empty.
+    ///
+    /// While this future is pending, the actor runtime continues listening for
+    /// incoming commands (such as [`crate::Command::Quit`] or [`crate::Observe`]) and cancels
+    /// this hook if a message arrives.
+    async fn before_exit_success(
+        &mut self,
+        _ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        Ok(())
+    }
+
     /// Hook  that can be set up to define what should happen upon actor exit.
     /// This hook is called only once.
     ///

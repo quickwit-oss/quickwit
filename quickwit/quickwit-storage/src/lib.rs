@@ -35,7 +35,9 @@ mod timeout_and_retry_storage;
 pub(crate) use debounced_storage::DebouncedStorage;
 
 pub use self::payload::PutPayload;
-pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
+pub use self::storage::{
+    ListObjectsStream, ObjectMetadata, SendableAsync, Storage, default_get_slice_into,
+};
 
 mod bundle_storage;
 mod error;
