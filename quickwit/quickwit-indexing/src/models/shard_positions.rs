@@ -72,13 +72,13 @@ struct ClusterShardPositionsUpdate {
 
 impl Event for LocalShardPositionsUpdate {}
 
-/// The published shard positions is a model unique to the indexer service instance that
-/// keeps track of the latest (known) published position for the shards of all managed sources.
+/// Delivers shard publication notifications on every node with an ingest router.
 ///
-/// It receives updates through the event broker, and only keeps the maximum published position
-/// for each shard.
+/// Indexer and control-plane nodes keep the maximum published position per shard and write local
+/// indexing updates to gossip. Other nodes forward gossip updates to the local event broker for
+/// ingest requests that are waiting for publication.
 pub struct ShardPositionsService {
-    shard_positions_per_source: FnvHashMap<SourceUid, BTreeMap<ShardId, Position>>,
+    shard_positions_per_source: Option<FnvHashMap<SourceUid, BTreeMap<ShardId, Position>>>,
     cluster: Cluster,
     event_broker: EventBroker,
     cluster_listener_handle_opt: Option<ListenerHandle>,
@@ -194,9 +194,17 @@ impl ShardPositionsService {
             .forever();
     }
 
+    pub fn spawn_for_router(spawn_ctx: &SpawnContext, event_broker: EventBroker, cluster: Cluster) {
+        let service = Self {
+            shard_positions_per_source: None,
+            ..Self::new(event_broker, cluster)
+        };
+        spawn_ctx.spawn_builder().spawn(service);
+    }
+
     fn new(event_broker: EventBroker, cluster: Cluster) -> ShardPositionsService {
         ShardPositionsService {
-            shard_positions_per_source: Default::default(),
+            shard_positions_per_source: Some(FnvHashMap::default()),
             cluster,
             event_broker,
             cluster_listener_handle_opt: None,
@@ -282,8 +290,7 @@ impl ShardPositionsService {
         });
     }
 
-    /// Updates the internal model holding the last position per shard, and
-    /// returns the list of shards that were updated.
+    /// Returns new positions, filtering out stale updates when the service tracks positions.
     fn apply_update(
         &mut self,
         source_uid: &SourceUid,
@@ -293,6 +300,11 @@ impl ShardPositionsService {
             warn!("received an empty publish shard positions update");
             return Vec::new();
         }
+
+        // Each waiting ingest request tracks positions for its own shards.
+        let Some(shard_positions_per_source) = &mut self.shard_positions_per_source else {
+            return published_positions_per_shard;
+        };
         // Deduplicate the incoming positions by only keeping the max position for each shard.
         // Downstream consumers only care about the highest published position per shard.
         let mut max_positions_per_shard: FnvHashMap<ShardId, Position> = FnvHashMap::default();
@@ -307,8 +319,7 @@ impl ShardPositionsService {
                 .or_insert(new_position);
         }
 
-        let current_shard_positions = self
-            .shard_positions_per_source
+        let current_shard_positions = shard_positions_per_source
             .entry(source_uid.clone())
             .or_default();
 

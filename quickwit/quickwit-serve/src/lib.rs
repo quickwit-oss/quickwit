@@ -690,9 +690,9 @@ pub async fn serve_quickwit(
     .await
     .context("failed to start ingest v2 service")?;
 
-    if node_config.is_service_enabled(QuickwitService::Indexer)
-        || node_config.is_service_enabled(QuickwitService::ControlPlane)
-    {
+    let track_shard_positions = node_config.is_service_enabled(QuickwitService::Indexer)
+        || node_config.is_service_enabled(QuickwitService::ControlPlane);
+    if track_shard_positions {
         start_shard_positions_service(
             ingester_opt.clone(),
             cluster.clone(),
@@ -1024,6 +1024,16 @@ pub async fn serve_quickwit(
         rest_readiness_signal_rx,
         health_reporter,
     );
+
+    if !track_shard_positions {
+        // Start the router's publication listener after binding all server listeners so the
+        // shutdown handler can clean it up if a server fails.
+        ShardPositionsService::spawn_for_router(
+            universe.spawn_ctx(),
+            event_broker.clone(),
+            cluster.clone(),
+        );
+    }
 
     let shutdown_token = CancellationToken::new();
     let shutdown_handle = tokio::spawn(shutdown_signal_handler(
