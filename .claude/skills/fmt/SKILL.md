@@ -5,10 +5,10 @@ description: Run `make fmt` to check the code format.
 
 # Format Check
 
-Run `make fmt` from the `quickwit/` subdirectory to check code formatting:
+From the repository root, run `make fmt` in the `quickwit/` subdirectory to check code formatting:
 
 ```
-cd /Users/paul.masurel/git/quickwit/quickwit && make fmt
+cd quickwit && make fmt
 ```
 
 This command checks:
