@@ -359,6 +359,23 @@ impl StrptimeParser {
             parsed.set_second(0u8);
         }
 
+        if parsed.year().is_none()
+            && let Some(year_last_two) = parsed.year_last_two()
+        {
+            let century =
+                parsed
+                    .year_century()
+                    .unwrap_or(if year_last_two >= 69 { 19 } else { 20 });
+            parsed.set_year(i32::from(century) * 100 + i32::from(year_last_two));
+        }
+        if parsed.iso_year().is_none()
+            && let Some(iso_year_last_two) = parsed.iso_year_last_two()
+        {
+            let century = parsed
+                .iso_year_century()
+                .unwrap_or(if iso_year_last_two >= 69 { 19 } else { 20 });
+            parsed.set_iso_year(i32::from(century) * 100 + i32::from(iso_year_last_two));
+        }
         if parsed.year().is_none() && parsed.iso_year().is_none() {
             let now = OffsetDateTime::now_utc();
             if parsed.iso_week_number().is_some() {
@@ -830,6 +847,43 @@ mod tests {
         assert!(
             parser.parse_date_time(error_case).is_err(),
             "expected error for input: {error_case}",
+        );
+    }
+
+    #[test]
+    fn test_strptime_two_digit_year() {
+        let mdy_parser = StrptimeParser::from_strptime("%m/%d/%y").unwrap();
+        assert_eq!(
+            mdy_parser.parse_date_time("06/13/24").unwrap(),
+            datetime!(2024-06-13 00:00:00 UTC)
+        );
+        assert_eq!(
+            mdy_parser.parse_date_time("02/29/24").unwrap(),
+            datetime!(2024-02-29 00:00:00 UTC)
+        );
+        assert_eq!(
+            mdy_parser.parse_date_time("12/31/69").unwrap(),
+            datetime!(1969-12-31 00:00:00 UTC)
+        );
+        assert_eq!(
+            mdy_parser.parse_date_time("01/01/68").unwrap(),
+            datetime!(2068-01-01 00:00:00 UTC)
+        );
+
+        let slash_d_parser = StrptimeParser::from_strptime("%D").unwrap();
+        assert_eq!(
+            slash_d_parser.parse_date_time("06/13/24").unwrap(),
+            datetime!(2024-06-13 00:00:00 UTC)
+        );
+        assert_eq!(
+            slash_d_parser.parse_date_time("02/29/24").unwrap(),
+            datetime!(2024-02-29 00:00:00 UTC)
+        );
+
+        let rfc_two_digit = StrptimeParser::from_strptime("%d-%b-%y %H:%M:%S").unwrap();
+        assert_eq!(
+            rfc_two_digit.parse_date_time("13-Jun-24 14:05:09").unwrap(),
+            datetime!(2024-06-13 14:05:09 UTC)
         );
     }
 }
