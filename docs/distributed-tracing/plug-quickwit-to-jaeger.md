@@ -22,7 +22,37 @@ We also set `QW_ENABLE_OPENTELEMETRY_OTLP_EXPORTER` and `OTEL_EXPORTER_OTLP_ENDP
 
 ## Start Jaeger UI
 
-Let's start a Jaeger UI instance with docker. Here we need to inform jaeger that it should use quickwit as its backend.
+Let's start a Jaeger v2 instance with docker. Jaeger v2 is configured with a single YAML file and is the only supported option, since Jaeger v1 is end-of-life. Here we need to inform jaeger that it should use quickwit as its backend by declaring a `jaeger_storage` backend of type `grpc`.
+
+Create a `jaeger-config.yaml` file that points Jaeger to Quickwit's gRPC endpoint (port `7281`):
+
+```yaml
+extensions:
+  jaeger_query:
+    storage:
+      traces: quickwit_store
+  jaeger_storage:
+    backends:
+      quickwit_store:
+        grpc:
+          endpoint: host.docker.internal:7281
+          tls:
+            insecure: true
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: quickwit_store
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [jaeger_storage_exporter]
+```
 
 Due to some idiosyncrasy associated with networking with containers, we will have to use a different approach on MacOS & Windows on one side, and Linux on the other side.
 
@@ -32,25 +62,23 @@ We can rely on `host.docker.internal` to get the docker bridge ip address, point
 
 ```bash
 docker run --rm --name jaeger-qw \
-    -e SPAN_STORAGE_TYPE=grpc \
-    -e GRPC_STORAGE_SERVER=host.docker.internal:7281 \
     -p 16686:16686 \
-    jaegertracing/jaeger-query:1.60
+    -v "${PWD}/jaeger-config.yaml:/etc/jaeger/config.yaml:ro" \
+    jaegertracing/jaeger:2.23.0 \
+    --config /etc/jaeger/config.yaml
 ```
 
 ### Linux
 
 By default, Quickwit is listening to `127.0.0.1`, and will not respond to request directed
 to the docker bridge (`172.17.0.1`). There are different ways to solve this problem.
-The easiest is probably to use host network mode.
+The easiest is probably to use host network mode. With host networking, replace the `endpoint` in the `grpc` backend of `jaeger-config.yaml` with `127.0.0.1:7281`, then run:
 
 ```bash
-docker run --rm --name jaeger-qw  --network=host \
-    -e SPAN_STORAGE_TYPE=grpc \
-    -e GRPC_STORAGE_SERVER=127.0.0.1:7281 \
-    -p 16686:16686 \
-    jaegertracing/jaeger-query:1.60
-
+docker run --rm --name jaeger-qw --network=host \
+    -v "${PWD}/jaeger-config.yaml:/etc/jaeger/config.yaml:ro" \
+    jaegertracing/jaeger:2.23.0 \
+    --config /etc/jaeger/config.yaml
 ```
 
 ## Search traces in Jaeger UI
