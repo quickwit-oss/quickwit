@@ -59,7 +59,7 @@ pub async fn wait_for_server_ready(socket_addr: SocketAddr) -> anyhow::Result<()
     )
     .await;
     if wait_result.is_err() {
-        anyhow::bail!("too many attempts to connect to `{}`", socket_addr);
+        anyhow::bail!("too many attempts to connect to `{socket_addr}`");
     }
     Ok(())
 }
