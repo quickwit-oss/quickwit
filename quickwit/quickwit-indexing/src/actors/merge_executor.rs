@@ -615,10 +615,18 @@ fn restrict_to_time_range(
     let Some(timestamp_field) = timestamp_field_opt else {
         return Ok(query_ast);
     };
+    // No document can have a timestamp past the last second of `DateTime`: a later end does not
+    // exclude anything, and a later start matches nothing.
+    const MAX_TIMESTAMP_SECS: i64 = i64::MAX / 1_000_000_000;
+    let end_timestamp_opt =
+        end_timestamp_opt.filter(|end_timestamp| *end_timestamp <= MAX_TIMESTAMP_SECS);
     if start_timestamp_opt.is_none() && end_timestamp_opt.is_none() {
         return Ok(query_ast);
     }
     let lower_bound = match start_timestamp_opt {
+        Some(start_timestamp) if start_timestamp > MAX_TIMESTAMP_SECS => {
+            return Ok(QueryAst::MatchNone);
+        }
         Some(start_timestamp) => Bound::Included(timestamp_to_json_literal(start_timestamp)?),
         None => Bound::Unbounded,
     };
@@ -1014,6 +1022,7 @@ mod tests {
                 type: datetime
                 input_formats:
                 - unix_timestamp
+                - rfc3339
                 fast: true
             timestamp_field: ts
         "#;
@@ -1261,13 +1270,38 @@ mod tests {
             "test-delete-extreme-time-range",
             vec![
                 serde_json::json!({"body": "info", "ts": 1624928208 }),
+                serde_json::json!({"body": "info", "ts": 1624928209 }),
                 serde_json::json!({"body": "delete", "ts": 1634928208 }),
+                serde_json::json!({"body": "delete", "ts": "2262-04-11T23:47:16Z" }),
             ],
             "body:delete",
             (Some(0), Some(i64::MAX)),
-            vec![serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:48Z"] })],
+            vec![
+                serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:48Z"] }),
+                serde_json::json!({"body": ["info"], "ts": ["2021-06-29T00:56:49Z"] }),
+            ],
         )
         .await
+    }
+
+    #[test]
+    fn test_restrict_to_time_range_with_start_past_max_date_time() {
+        let max_timestamp = DateTime::MAX.into_timestamp_secs();
+        for end_timestamp_opt in [None, Some(i64::MAX)] {
+            let query_ast = restrict_to_time_range(
+                QueryAst::MatchAll,
+                Some("ts"),
+                Some(max_timestamp + 1),
+                end_timestamp_opt,
+            )
+            .unwrap();
+            assert_eq!(query_ast, QueryAst::MatchNone);
+        }
+        // The last second is still in the range.
+        let query_ast =
+            restrict_to_time_range(QueryAst::MatchAll, Some("ts"), Some(max_timestamp), None)
+                .unwrap();
+        assert_ne!(query_ast, QueryAst::MatchNone);
     }
 
     #[test]
