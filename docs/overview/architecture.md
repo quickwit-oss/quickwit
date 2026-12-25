@@ -60,7 +60,11 @@ On the write path, indexers push index data on the index storage and publish met
 
 On the read path, for a given query on a given index, a search node will ask the metastore for the index metadata and then use it to do the query planning and finally execute the plan.
 
-In a clustered deployment, the metastore is typically a traditional RDBMS like PostgreSQL which we only support today. In a single-server deployment, it’s also possible to rely on a local file or on Amazon S3.
+Quickwit supports two metastore implementations: a PostgreSQL metastore and a file-backed metastore that stores metadata in local files or in cloud storage such as Amazon S3.
+
+The file-backed metastore is a good fit for standalone deployments and small clusters. It does not implement any locking mechanism, so at most one process may run as the metastore writer at any given time; two concurrent writers would overwrite each other's updates. For larger workloads, use PostgreSQL.
+
+See [file-backed metastore limitations](../deployment/deployment-modes.md#file-backed-metastore-limitations) and the [metastore configuration](../configuration/metastore-config.md) page.
 
 ## Quickwit cluster and services
 
