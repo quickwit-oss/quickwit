@@ -21,6 +21,7 @@ fix:
 	@echo "Running cargo clippy --fix"
 	@cargo clippy --workspace --all-features --tests --fix --allow-dirty --allow-staged
 	@$(MAKE) fmt
+	@$(MAKE) proto-fix
 	@$(MAKE) migrations-lint
 	@$(MAKE) unused-deps
 
@@ -28,6 +29,7 @@ fix:
 fix-test:
 	@python3 scripts/fix_if_needed.py
 	@$(MAKE) fmt
+	@$(MAKE) proto-fix
 	@$(MAKE) migrations-lint
 	@$(MAKE) unused-deps
 	cargo nextest run
@@ -37,6 +39,15 @@ migrations-lint:
 	@(command -v diesel-guard >/dev/null || (echo "diesel-guard is not installed. Please install using 'cargo install diesel-guard'." && exit 1))
 	@diesel-guard check quickwit-metastore/migrations/postgresql/
 	@diesel-guard check quickwit-metastore/migrations/postgresql_deferred/
+
+proto-lint:
+	@echo "Linting Protobuf files with protolint"
+	@(command -v protolint >/dev/null || (echo "protolint is not installed. Please install following https://github.com/yoheimuta/protolint#installation." && exit 1))
+	@# protolint matches the config paths against `$$PWD`, which must not contain symlinks.
+	@cd "$(CURDIR)" && protolint lint $(PROTOLINT_ARGS) .
+
+proto-fix:
+	@$(MAKE) proto-lint PROTOLINT_ARGS=-fix
 
 unused-deps:
 	@echo "Checking for unused dependencies"

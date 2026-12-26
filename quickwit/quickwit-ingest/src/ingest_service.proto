@@ -48,62 +48,62 @@ service IngestService {
 }
 
 message QueueExistsRequest {
-    string queue_id = 1;
+  string queue_id = 1;
 }
 
 message CreateQueueRequest {
-    string queue_id = 1;
+  string queue_id = 1;
 }
 
 message CreateQueueIfNotExistsRequest {
-    string queue_id = 1;
+  string queue_id = 1;
 }
 
 message CreateQueueIfNotExistsResponse {
-    string queue_id = 1;
-    bool created = 2;
+  string queue_id = 1;
+  bool created = 2;
 }
 
 message DropQueueRequest {
-    string queue_id = 1;
+  string queue_id = 1;
 }
 
 // Specifies if the ingest request should block waiting for the records to be committed.
 enum CommitType {
-    // The request doesn't wait for commit
-    Auto = 0;
-    // The request waits for the next scheduled commit to finish.
-    WaitFor = 1;
-    // The request forces an immediate commit after the last document in the batch and waits for
-    // it to finish.
-    Force = 2;
+  // The request doesn't wait for commit
+  Auto = 0;
+  // The request waits for the next scheduled commit to finish.
+  WaitFor = 1;
+  // The request forces an immediate commit after the last document in the batch and waits for
+  // it to finish.
+  Force = 2;
 }
 
 message IngestRequest {
-    repeated DocBatch doc_batches = 1;
-    CommitType commit = 2;
+  repeated DocBatch doc_batches = 1;
+  CommitType commit = 2;
 }
 
 message IngestResponse {
-    uint64 num_docs_for_processing = 1;
+  uint64 num_docs_for_processing = 1;
 }
 
 // Fetch messages with position strictly after `start_after`.
 message FetchRequest {
-    string index_id = 1;
-    optional uint64 start_after = 2;
-    optional uint64 num_bytes_limit = 3;
+  string index_id = 1;
+  optional uint64 start_after = 2;
+  optional uint64 num_bytes_limit = 3;
 }
 
 message FetchResponse {
-    optional uint64 first_position = 1;
-    DocBatch doc_batch = 2;
+  optional uint64 first_position = 1;
+  DocBatch doc_batch = 2;
 }
 
 message DocBatch {
-    string index_id = 1;
-    bytes doc_buffer = 2;
-    repeated uint32 doc_lengths = 3;
+  string index_id = 1;
+  bytes doc_buffer = 2;
+  repeated uint32 doc_lengths = 3;
 }
 
 // Suggest to truncate the queue.
@@ -120,17 +120,17 @@ message DocBatch {
 // earlier than this position can yield undefined result:
 // the truncated records may or may not be returned.
 message SuggestTruncateRequest {
-    string index_id = 1;
-    uint64 up_to_position_included = 2;
+  string index_id = 1;
+  uint64 up_to_position_included = 2;
 }
 
 message TailRequest {
-    string index_id = 1;
+  string index_id = 1;
 }
 
 message ListQueuesRequest {
 }
 
 message ListQueuesResponse {
-    repeated string queues = 1;
+  repeated string queues = 1;
 }

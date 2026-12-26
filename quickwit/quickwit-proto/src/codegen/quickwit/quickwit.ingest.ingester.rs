@@ -321,7 +321,8 @@ pub enum IngesterStatus {
     Initializing = 1,
     /// The ingester is ready and accepts read and write requests.
     Ready = 2,
-    /// The ingester is about to be decommissioned. It still accepts read and write requests, but will not accept write requests in a few seconds and should be avoided by future write requests.
+    /// The ingester is about to be decommissioned. It still accepts read and write requests, but will not accept
+    /// write requests in a few seconds and should be avoided by future write requests.
     Retiring = 6,
     /// The ingester is being decommissioned. It accepts read requests but rejects write requests
     /// (open shards, persist, and replicate requests). It will transition to `Decommissioned` once

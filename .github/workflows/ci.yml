@@ -311,6 +311,37 @@ jobs:
         run: make migrations-lint
         working-directory: ./quickwit
 
+  # Informational: this job is not a required status check.
+  proto-lint:
+    name: Protobuf lints (optional)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: modified
+        with:
+          filters: |
+            protos:
+              - quickwit/**/*.proto
+              - quickwit/.protolint.yaml
+              - quickwit/Makefile
+              - .github/workflows/ci.yml
+      - name: Install protolint
+        if: steps.modified.outputs.protos == 'true'
+        run: |
+          go install github.com/yoheimuta/protolint/cmd/protolint@v0.59.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: protolint
+        if: steps.modified.outputs.protos == 'true'
+        run: make proto-lint
+        working-directory: ./quickwit
+
   thirdparty-license:
     name: Check Datadog third-party license file
     runs-on: ubuntu-24.04

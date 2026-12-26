@@ -53,6 +53,12 @@ fix:
 migrations-lint:
 	@$(MAKE) -C $(QUICKWIT_SRC) migrations-lint
 
+proto-lint:
+	@$(MAKE) -C $(QUICKWIT_SRC) proto-lint
+
+proto-fix:
+	@$(MAKE) -C $(QUICKWIT_SRC) proto-fix
+
 metrics-inventory:
 	@$(MAKE) -C $(QUICKWIT_SRC) metrics-inventory
 

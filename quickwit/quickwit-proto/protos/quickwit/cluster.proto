@@ -23,9 +23,9 @@ message ChitchatId {
 }
 
 enum DeletionStatus {
-    Set = 0;
-    Deleted = 1;
-    DeleteAfterTtl = 2;
+  Set = 0;
+  Deleted = 1;
+  DeleteAfterTtl = 2;
 }
 
 message VersionedKeyValue {
