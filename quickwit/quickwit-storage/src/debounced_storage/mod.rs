@@ -32,21 +32,30 @@ use async_debouncer::AsyncDebouncer;
 use stream::StreamDebouncer;
 
 const NUM_DEBOUNCER_SHARDS: usize = 64;
+const GET_ALL_RANGE: Range<usize> = 0..usize::MAX;
 
 type DebouncerKey = (PathBuf, Range<usize>);
 
-/// Just to keep in mind there is a race condition on debouncing, when combined with delete
+struct InvalidateGetAllOnDrop<'a> {
+    debouncer: &'a AsyncDebouncer,
+    paths: &'a [&'a Path],
+}
+
+impl Drop for InvalidateGetAllOnDrop<'_> {
+    fn drop(&mut self) {
+        for path in self.paths {
+            self.debouncer
+                .invalidate(&(path.to_path_buf(), GET_ALL_RANGE));
+        }
+    }
+}
+
+/// Storage decorator that deduplicates concurrent in-flight reads targeting the same path.
 ///
-/// All on the same key
-/// start get R1
-/// start delete R2
-/// end delete R2
-/// start get R3
-/// end get R1
-/// end get R3
-///
-/// ==> R3 would return the cached result, although the resource has been deleted.
-pub(crate) struct DebouncedStorage<T> {
+/// Mutations (`put`, `delete`, `bulk_delete`) detach any in-flight `get_all` entry for the
+/// affected path(s) on completion or cancellation. Range reads (`get_slice`, `get_slice_stream`)
+/// assume immutable objects and are not invalidated.
+pub struct DebouncedStorage<T> {
     // Wrap underlying in Arc, because the Future is stored in the cache, which has 'static
     // lifetime associated.
     underlying: Arc<T>,
@@ -61,7 +70,8 @@ impl<T> fmt::Debug for DebouncedStorage<T> {
 }
 
 impl<T: Storage> DebouncedStorage<T> {
-    pub(crate) fn new(underlying: T) -> Self {
+    /// Wraps `underlying` in a [`DebouncedStorage`].
+    pub fn new(underlying: T) -> Self {
         Self {
             underlying: Arc::new(underlying),
             slice_debouncer: AsyncDebouncer::default(),
@@ -81,6 +91,11 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
         path: &Path,
         payload: Box<dyn crate::PutPayload>,
     ) -> crate::StorageResult<()> {
+        let paths = [path];
+        let _invalidate_guard = InvalidateGetAllOnDrop {
+            debouncer: &self.slice_debouncer,
+            paths: &paths,
+        };
         self.underlying.put(path, payload).await
     }
 
@@ -119,10 +134,19 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
     }
 
     async fn delete(&self, path: &Path) -> StorageResult<()> {
+        let paths = [path];
+        let _invalidate_guard = InvalidateGetAllOnDrop {
+            debouncer: &self.slice_debouncer,
+            paths: &paths,
+        };
         self.underlying.delete(path).await
     }
 
     async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError> {
+        let _invalidate_guard = InvalidateGetAllOnDrop {
+            debouncer: &self.slice_debouncer,
+            paths,
+        };
         self.underlying.bulk_delete(paths).await
     }
 
@@ -132,7 +156,7 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
 
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
         let underlying = self.underlying.clone();
-        let key = (path.to_owned(), 0..usize::MAX);
+        let key = (path.to_owned(), GET_ALL_RANGE);
         self.slice_debouncer
             .get_or_create(
                 key.clone(),
@@ -152,7 +176,106 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
     use super::*;
+    use crate::{PutPayload, RamStorage, StorageErrorKind};
+
+    type GateSlot = Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+
+    #[derive(Debug, Default)]
+    struct GatedGetAllStorage {
+        inner: RamStorage,
+        get_all_gate: GateSlot,
+        put_gate: GateSlot,
+        fail_next_put: Mutex<bool>,
+    }
+
+    async fn wait_gate(slot: &GateSlot) {
+        let gate = slot.lock().unwrap().take();
+        if let Some((started_tx, release_rx)) = gate {
+            let _ = started_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), release_rx).await;
+        }
+    }
+
+    #[async_trait]
+    impl Storage for GatedGetAllStorage {
+        async fn check_connectivity(&self) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+
+        async fn put(&self, path: &Path, payload: Box<dyn PutPayload>) -> StorageResult<()> {
+            self.inner.put(path, payload).await?;
+            wait_gate(&self.put_gate).await;
+            if std::mem::replace(&mut *self.fail_next_put.lock().unwrap(), false) {
+                return Err(StorageErrorKind::Io.with_error(anyhow::anyhow!("put failed")));
+            }
+            Ok(())
+        }
+
+        async fn copy_to(&self, _: &Path, _: &mut dyn SendableAsync) -> StorageResult<()> {
+            unimplemented!()
+        }
+        async fn get_slice(&self, _: &Path, _: Range<usize>) -> StorageResult<OwnedBytes> {
+            unimplemented!()
+        }
+        async fn get_slice_into(
+            &self,
+            _: &Path,
+            _: Range<usize>,
+            _: &mut [u8],
+        ) -> StorageResult<()> {
+            unimplemented!()
+        }
+        async fn get_slice_stream(
+            &self,
+            _: &Path,
+            _: Range<usize>,
+        ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+            unimplemented!()
+        }
+
+        async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
+            let res = self.inner.get_all(path).await;
+            wait_gate(&self.get_all_gate).await;
+            res
+        }
+
+        async fn delete(&self, path: &Path) -> StorageResult<()> {
+            self.inner.delete(path).await
+        }
+        async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError> {
+            self.inner.bulk_delete(paths).await
+        }
+        async fn file_num_bytes(&self, _: &Path) -> StorageResult<u64> {
+            unimplemented!()
+        }
+        fn uri(&self) -> &Uri {
+            self.inner.uri()
+        }
+    }
+
+    async fn timed<F: std::future::Future>(secs: u64, fut: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(secs), fut)
+            .await
+            .expect("timed out")
+    }
+
+    async fn gated_get(
+        storage: &Arc<DebouncedStorage<GatedGetAllStorage>>,
+        path: &'static Path,
+    ) -> (tokio::task::JoinHandle<OwnedBytes>, oneshot::Sender<()>) {
+        let ((stx, srx), (rtx, rrx)) = (oneshot::channel(), oneshot::channel());
+        *storage.underlying.get_all_gate.lock().unwrap() = Some((stx, rrx));
+        let storage_clone = storage.clone();
+        let task = tokio::spawn(async move { storage_clone.get_all(path).await.unwrap() });
+        timed(5, srx).await.unwrap();
+        (task, rtx)
+    }
 
     #[tokio::test]
     async fn test_get_slice_into_forwards_to_backend() {
@@ -174,5 +297,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&buffer, b"abc");
+    }
+
+    #[tokio::test]
+    async fn test_mutations_detach_in_flight_get_all() {
+        let path = Path::new("index/metastore.json");
+        let storage = Arc::new(DebouncedStorage::new(GatedGetAllStorage::default()));
+        storage.put(path, Box::new(b"v0".to_vec())).await.unwrap();
+
+        // PUT success: detached get_all completing does not disturb a newer in-flight get_all.
+        let (stale, rel_stale) = gated_get(&storage, path).await;
+        timed(5, storage.put(path, Box::new(b"v1".to_vec())))
+            .await
+            .unwrap();
+        let (fresh, rel_fresh) = gated_get(&storage, path).await;
+        let _ = rel_stale.send(());
+        assert_eq!(timed(5, stale).await.unwrap().as_slice(), b"v0");
+        let _ = rel_fresh.send(());
+        assert_eq!(timed(1, fresh).await.unwrap().as_slice(), b"v1");
+
+        // PUT error-after-persist detaches in-flight get_all.
+        let (stale, rel) = gated_get(&storage, path).await;
+        *storage.underlying.fail_next_put.lock().unwrap() = true;
+        assert_eq!(
+            timed(5, storage.put(path, Box::new(b"v2".to_vec())))
+                .await
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::Io
+        );
+        assert_eq!(
+            timed(1, storage.get_all(path)).await.unwrap().as_slice(),
+            b"v2"
+        );
+        let _ = rel.send(());
+        assert_eq!(timed(5, stale).await.unwrap().as_slice(), b"v1");
+
+        // Cancelled PUT after persist detaches in-flight get_all.
+        let (stale, rel) = gated_get(&storage, path).await;
+        let ((ptx, prx), (_rtx, rrx)) = (oneshot::channel(), oneshot::channel());
+        *storage.underlying.put_gate.lock().unwrap() = Some((ptx, rrx));
+        let storage_clone = storage.clone();
+        let put_task =
+            tokio::spawn(async move { storage_clone.put(path, Box::new(b"v3".to_vec())).await });
+        timed(5, prx).await.unwrap();
+        put_task.abort();
+        let _ = timed(5, put_task).await;
+        assert_eq!(
+            timed(1, storage.get_all(path)).await.unwrap().as_slice(),
+            b"v3"
+        );
+        let _ = rel.send(());
+        assert_eq!(timed(5, stale).await.unwrap().as_slice(), b"v2");
+
+        // delete and bulk_delete detach in-flight get_all.
+        for (target, bulk) in [(Path::new("i/a"), false), (Path::new("i/b"), true)] {
+            storage.put(target, Box::new(b"v0".to_vec())).await.unwrap();
+            let (stale, rel) = gated_get(&storage, target).await;
+            if bulk {
+                timed(5, storage.bulk_delete(&[target])).await.unwrap();
+            } else {
+                timed(5, storage.delete(target)).await.unwrap();
+            }
+            assert_eq!(
+                timed(1, storage.get_all(target)).await.unwrap_err().kind(),
+                StorageErrorKind::NotFound
+            );
+            let _ = rel.send(());
+            assert_eq!(timed(5, stale).await.unwrap().as_slice(), b"v0");
+        }
     }
 }

@@ -163,6 +163,14 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
             }
         }
     }
+
+    /// Detaches any currently in-flight future for `key` so subsequent callers start a fresh
+    /// request instead of sharing one started before a mutation. Existing callers awaiting the
+    /// detached future keep running, and their drop guard will not touch any newer entry inserted
+    /// under the same key because each entry carries a monotonic `id`.
+    pub(super) fn invalidate(&self, key: &K) {
+        self.inner.in_flight.remove(key);
+    }
 }
 
 #[cfg(test)]

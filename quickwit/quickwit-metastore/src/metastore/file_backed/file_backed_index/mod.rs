@@ -62,17 +62,6 @@ pub(crate) struct FileBackedIndex {
     delete_tasks: Vec<DeleteTask>,
     /// Stamper.
     stamper: Stamper,
-    /// Flag used to avoid polling the metastore if
-    /// the process is actually writing the metastore.
-    ///
-    /// The logic is "soft". We avoid the polling step
-    /// if the metastore wrote some value since the last
-    /// polling loop.
-    recently_modified: bool,
-    /// Has been discarded. This field exists to make
-    /// it possible to discard this entry if there is an error
-    /// while mutating the Index.
-    pub discarded: bool,
 }
 
 #[cfg(any(test, feature = "testsuite"))]
@@ -148,8 +137,6 @@ impl From<IndexMetadata> for FileBackedIndex {
             per_source_shards,
             delete_tasks: Default::default(),
             stamper: Default::default(),
-            recently_modified: false,
-            discarded: false,
         }
     }
 }
@@ -183,19 +170,7 @@ impl FileBackedIndex {
             per_source_shards,
             delete_tasks,
             stamper: Stamper::new(last_opstamp),
-            recently_modified: false,
-            discarded: false,
         }
-    }
-
-    /// Sets the `recently_modified` flag to false and returns the previous value.
-    pub fn flip_recently_modified_down(&mut self) -> bool {
-        std::mem::replace(&mut self.recently_modified, false)
-    }
-
-    /// Marks the file as `recently_modified`.
-    pub fn set_recently_modified(&mut self) {
-        self.recently_modified = true;
     }
 
     /// Index ID accessor.
@@ -455,19 +430,21 @@ impl FileBackedIndex {
         }
     }
 
-    /// Deletes multiple splits.
+    /// Deletes multiple splits. Returns whether a mutation occurred.
     pub(crate) fn delete_splits(
         &mut self,
         split_ids: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> MetastoreResult<()> {
-        let num_deleted_splits = 0;
+    ) -> MetastoreResult<bool> {
+        let mut num_deleted_splits = 0;
         let mut split_not_found_ids = Vec::new();
         let mut split_not_deletable_ids = Vec::new();
 
         for split_id in split_ids {
             let split_id_ref = split_id.as_ref();
             match self.delete_split(split_id_ref) {
-                DeleteSplitOutcome::Success => {}
+                DeleteSplitOutcome::Success => {
+                    num_deleted_splits += 1;
+                }
                 DeleteSplitOutcome::SplitNotFound => {
                     split_not_found_ids.push(split_id_ref.to_string());
                 }
@@ -493,7 +470,7 @@ impl FileBackedIndex {
                 split_not_found_ids.len()
             );
         }
-        Ok(())
+        Ok(num_deleted_splits > 0)
     }
 
     /// Gets IndexStats for this index
