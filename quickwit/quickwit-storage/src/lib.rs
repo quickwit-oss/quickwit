@@ -32,7 +32,10 @@ mod file_descriptor_cache;
 pub mod metrics;
 mod storage;
 mod timeout_and_retry_storage;
+#[cfg(not(any(test, feature = "testsuite")))]
 pub(crate) use debounced_storage::DebouncedStorage;
+#[cfg(any(test, feature = "testsuite"))]
+pub use debounced_storage::DebouncedStorage;
 
 pub use self::payload::PutPayload;
 pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
