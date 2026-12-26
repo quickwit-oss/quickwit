@@ -195,6 +195,7 @@ impl PostgresqlMetastore {
 
         let connection_pool = establish_connection(PostgresqlConnectionOptions {
             connection_uri,
+            auth_mode: postgres_metastore_config.auth_mode,
             min_connections,
             max_connections,
             acquire_timeout,

@@ -160,6 +160,7 @@ version: 0.8
 #
 # metastore:
 #   postgres:
+#     auth_mode: password
 #     min_connections: 0
 #     max_connections: 10
 #     acquire_connection_timeout: 10s

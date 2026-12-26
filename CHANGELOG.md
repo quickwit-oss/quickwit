@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Azure Blob Storage: document `AZURE_CREDENTIAL_KIND`, which pins the token credential, and add the `managedidentity` value (#6672)
 - Restore anonymous usage telemetry, removed in 0.9.0. It is on by default: set `QW_DISABLE_USAGE_TELEMETRY=1` to turn it off. `docs/telemetry.md` lists what is sent and where it goes (#6927)
 - `searcher.warmup_single_split_max_allocation`: maximum warmup memory a single split search can reserve, `max(warmup_single_split_initial_allocation, min(4GB, warmup_memory_budget / 4))` by default. A split search that would need more memory fails
+- PostgreSQL metastore: sign in to Amazon RDS and Aurora with AWS IAM database authentication by setting `metastore.postgres.auth_mode` to `aws_iam`
 
 ### Fixed
 - (Jaeger) Query resource attributes when Jaeger request carries tags

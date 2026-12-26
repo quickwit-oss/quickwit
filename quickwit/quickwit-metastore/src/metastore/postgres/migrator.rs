@@ -235,6 +235,7 @@ mod tests {
     use std::time::Duration;
 
     use quickwit_common::uri::Uri;
+    use quickwit_config::PostgresAuthMode;
     use sqlx::migrate::{Migrate, Migrator};
     use sqlx::{Acquire, Postgres};
 
@@ -254,6 +255,7 @@ mod tests {
         let connection_uri = test_uri();
         establish_connection(PostgresqlConnectionOptions {
             connection_uri: &connection_uri,
+            auth_mode: PostgresAuthMode::Password,
             min_connections: 1,
             max_connections: 5,
             acquire_timeout: Duration::from_secs(2),
@@ -447,6 +449,7 @@ mod tests {
         let connection_uri = test_uri();
         let connection_pool = establish_connection(PostgresqlConnectionOptions {
             connection_uri: &connection_uri,
+            auth_mode: PostgresAuthMode::Password,
             min_connections: 2,
             max_connections: 5,
             acquire_timeout: Duration::from_secs(5),
