@@ -167,7 +167,7 @@ fast:
 | `chinese_compatible` |  Chop between each CJK character in addition to what `default` does. Should be used with `record: position` to be able to properly search |
 | `lowercase`   | Applies a lowercase transformation on the text. It does not tokenize the text. |
 | `source_code_default` | Splits identifiers on case changes, digits, and punctuation, as used in code (`camelCase`, `PascalCase`, `snake_case`): `RPCResult` gives `rpc` and `result`. Then lowercases and removes accents (`Café` gives `cafe`). Filters out tokens larger than 255 bytes. |
-| `source_code_with_hex` | Like `source_code_default`, but keeps runs of hexadecimal characters such as UUIDs or trace IDs as one token: `4bf92f3577b34da6a3ce929d0e0e4736` stays whole instead of being split into `4`, `bf`, `92`, and so on. |
+| `source_code_with_hex` | Like `source_code_default`, but keeps runs of hexadecimal characters as one token: the trace ID `4bf92f3577b34da6a3ce929d0e0e4736` stays whole instead of being split into `4`, `bf`, `92`, and so on. Hyphens still split tokens, so a hyphenated UUID gives five tokens. |
 | `datadog`, `unicode_segmenter` | Splits at Unicode word boundaries, lowercases tokens, and applies the 255-byte token-length limit. Unlike `default`, it keeps words with inner punctuation such as `can't` or `3.14` as one token. |
 
 If none of these tokenizers fits your data, you can declare your own in the doc mapping. See [custom tokenizers](#custom-tokenizers).
@@ -574,7 +574,7 @@ doc_mapping:
 | `type`    | Tokenizer type: `simple`, `source_code`, `ngram`, or `regex`. ([See tokenizer types](#custom-tokenizer-types)) | _required_ |
 | `filters` | List of token filters applied to each token, in the given order. ([See token filters](#token-filters)) | `[]` |
 
-Unlike most built-in tokenizers, a custom tokenizer has no filters by default: tokens are neither lowercased nor limited in length unless you add the `lower_caser` and `remove_long` filters.
+Unlike most built-in tokenizers, a custom tokenizer has no filters by default: tokens are not lowercased unless you add the `lower_caser` filter. Without the `remove_long` filter, tokens larger than 255 bytes are kept, but tokens larger than 65,530 bytes are still dropped at indexing time. The [analyze API](../reference/rest-api.md#analyze-api) returns those tokens anyway.
 
 #### Custom tokenizer types
 
@@ -583,7 +583,7 @@ Unlike most built-in tokenizers, a custom tokenizer has no filters by default: t
 | `simple`      | Splits the text on whitespace and punctuation. With the `remove_long` and `lower_caser` filters, it is equivalent to the `default` tokenizer. | None |
 | `source_code` | Splits the text on whitespace and punctuation, and splits identifiers on case changes and digits: `PigCaféFactory2` gives `Pig`, `Café`, `Factory`, `2`. With the `remove_long`, `lower_caser`, and `ascii_folding` filters, it is equivalent to the `source_code_default` tokenizer. | None |
 | `ngram`       | Emits all the substrings of the text that have between `min_gram` and `max_gram` characters. The text is not split on whitespace first, so this type is best suited to short values such as names or identifiers. With `min_gram: 2`, `max_gram: 3` and the `lower_caser` filter, `Logs` gives `lo`, `log`, `og`, `ogs`, `gs`. | `min_gram` (required), `max_gram` (required, greater than or equal to `min_gram`), `prefix_only` (default `false`): only emit the n-grams that start at the beginning of the text, so `Search` with `min_gram: 2` and `max_gram: 4` gives `Se`, `Sea`, `Sear`. |
-| `regex`       | Emits each match of a regular expression as a token. The parts of the text that don't match are dropped: with the pattern `[^/]+`, `/api/v1/indexes` gives `api`, `v1`, `indexes`. The pattern uses the [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax). | `pattern` (required) |
+| `regex`       | Emits each match of a regular expression as a token. Tokenization stops at the first empty match, so avoid patterns that can match an empty string: with `\w*`, `foo bar` only gives `foo`. The parts of the text that don't match are dropped: with the pattern `[^/]+`, `/api/v1/indexes` gives `api`, `v1`, `indexes`. The pattern uses the [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax). | `pattern` (required) |
 
 #### Token filters
 
@@ -595,9 +595,9 @@ Unlike most built-in tokenizers, a custom tokenizer has no filters by default: t
 
 Keep in mind that:
 - An invalid configuration, such as an unknown filter, an `ngram` tokenizer with `min_gram` greater than `max_gram`, or an invalid regular expression, is rejected when the index is created or updated.
-- At query time, Quickwit lowercases the terms of range, wildcard, and regex queries only if the field tokenizer has the `lower_caser` filter.
+- At query time, Quickwit lowercases the terms of wildcard and regex queries only if the field tokenizer has the `lower_caser` filter. String range queries run on the fast field, so their bounds follow the fast field normalizer (for example `fast: {normalizer: lowercase}`), not the tokenizer.
 - Custom tokenizers can't be used as fast field normalizers.
-- Changing the tokenizers of an existing index only affects new splits. See [updating the doc mapping](../reference/updating-mapper.md).
+- When you update the doc mapping of an existing index, you can add custom tokenizers, but you can't remove or modify the existing ones: the update is rejected. To change a tokenizer, keep the old definition, add the new one under a new name, and switch the field to it. The new tokenizer only applies to new splits. See [updating the doc mapping](../reference/updating-mapper.md).
 
 You can check how a tokenizer configuration splits a text with the [analyze API](../reference/rest-api.md#analyze-api), without creating an index.
 
