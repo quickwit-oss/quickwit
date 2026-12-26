@@ -38,6 +38,8 @@ pub(crate) use debounced_storage::DebouncedStorage;
 pub use debounced_storage::DebouncedStorage;
 
 pub use self::payload::PutPayload;
+#[cfg(any(test, feature = "testsuite"))]
+pub use self::storage::SendableAsync;
 pub use self::storage::{ListObjectsStream, ObjectMetadata, Storage, default_get_slice_into};
 
 mod bundle_storage;
