@@ -167,7 +167,7 @@ fast:
 | `chinese_compatible` |  Chop between each CJK character in addition to what `default` does. Should be used with `record: position` to be able to properly search |
 | `lowercase`   | Applies a lowercase transformation on the text. It does not tokenize the text. |
 | `source_code_default` | Splits identifiers on case changes, digits, and punctuation, as used in code (`camelCase`, `PascalCase`, `snake_case`): `RPCResult` gives `rpc` and `result`. Then lowercases and removes accents (`Café` gives `cafe`). Filters out tokens larger than 255 bytes. |
-| `source_code_with_hex` | Like `source_code_default`, but keeps runs of hexadecimal characters as one token: the trace ID `4bf92f3577b34da6a3ce929d0e0e4736` stays whole instead of being split into `4`, `bf`, `92`, and so on. Hyphens still split tokens, so a hyphenated UUID gives five tokens. |
+| `source_code_with_hex` | Like `source_code_default`, but keeps runs of hexadecimal characters as one token: the trace ID `4bf92f3577b34da6a3ce929d0e0e4736` stays whole instead of being split into `4`, `bf`, `92`, and so on. Hyphens still split a UUID into groups, and a group that mixes letter cases, such as `Fa63bbbf`, can split further. |
 | `datadog`, `unicode_segmenter` | Splits at Unicode word boundaries, lowercases tokens, and applies the 255-byte token-length limit. Unlike `default`, it keeps words with inner punctuation such as `can't` or `3.14` as one token. |
 
 If none of these tokenizers fits your data, you can declare your own in the doc mapping. See [custom tokenizers](#custom-tokenizers).
@@ -595,7 +595,7 @@ Unlike most built-in tokenizers, a custom tokenizer has no filters by default: t
 
 Keep in mind that:
 - An invalid configuration, such as an unknown filter, an `ngram` tokenizer with `min_gram` greater than `max_gram`, or an invalid regular expression, is rejected when the index is created or updated.
-- At query time, Quickwit lowercases the terms of wildcard and regex queries only if the field tokenizer has the `lower_caser` filter. String range queries run on the fast field, so their bounds follow the fast field normalizer (for example `fast: {normalizer: lowercase}`), not the tokenizer.
+- At query time, if the field tokenizer has the `lower_caser` filter, Quickwit lowercases the literal parts of wildcard queries and makes regex queries case-insensitive by prefixing them with `(?i)`. String range queries run on the fast field, so their bounds follow the fast field normalizer (for example `fast: {normalizer: lowercase}`), not the tokenizer.
 - Custom tokenizers can't be used as fast field normalizers.
 - When you update the doc mapping of an existing index, you can add custom tokenizers, but you can't remove or modify the existing ones: the update is rejected. To change a tokenizer, keep the old definition, add the new one under a new name, and switch the field to it. The new tokenizer only applies to new splits. See [updating the doc mapping](../reference/updating-mapper.md).
 
