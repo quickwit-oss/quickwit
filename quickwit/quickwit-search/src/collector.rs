@@ -690,7 +690,7 @@ impl QuickwitIncrementalAggregations {
         }
     }
 
-    fn finalize(self) -> tantivy::Result<Option<Vec<u8>>> {
+    fn finalize(self, prune_intermediate_results: bool) -> tantivy::Result<Option<Vec<u8>>> {
         match self {
             QuickwitIncrementalAggregations::FindTraceIdsAggregation(collector, mut state) => {
                 let merged_fruit = if state.len() > 1 {
@@ -705,6 +705,7 @@ impl QuickwitIncrementalAggregations {
                 merge_intermediate_aggregation_result(
                     &Some(QuickwitAggregations::TantivyAggregations(aggregation)),
                     state.iter().map(|vec| vec.as_slice()),
+                    prune_intermediate_results,
                 )
             }
             QuickwitIncrementalAggregations::NoAggregation => Ok(None),
@@ -725,6 +726,7 @@ pub(crate) struct QuickwitCollector {
     pub aggregation: Option<QuickwitAggregations>,
     pub agg_context_params: AggContextParams,
     search_after: Option<PartialHit>,
+    prune_intermediate_aggregation_results: bool,
 }
 
 impl QuickwitCollector {
@@ -855,6 +857,7 @@ impl Collector for QuickwitCollector {
             sort_order1,
             sort_order2,
             num_hits,
+            self.prune_intermediate_aggregation_results,
         )?;
         // ... and drop the first [..start_offsets) hits.
         // note that self.start_offset is 0 when merging from leaf_search, and is only set when
@@ -879,6 +882,7 @@ fn map_error(error: postcard::Error) -> TantivyError {
 fn merge_intermediate_aggregation_result<'a>(
     aggregations_opt: &Option<QuickwitAggregations>,
     intermediate_aggregation_results: impl Iterator<Item = &'a [u8]>,
+    prune_intermediate_results: bool,
 ) -> tantivy::Result<Option<Vec<u8>>> {
     let merged_intermediate_aggregation_result = match aggregations_opt {
         Some(QuickwitAggregations::FindTraceIdsAggregation(collector)) => {
@@ -910,9 +914,12 @@ fn merge_intermediate_aggregation_result<'a>(
                     },
                 )?;
             let mut merged = merged_opt.unwrap_or_default();
-            // Leaf results can be merged again at the root or by a federated query. Keep the
-            // intermediate candidate set (`segment_size`) rather than applying final pruning.
-            merged.prune_intermediate_results(aggregations, PruneMode::Intermediate)?;
+            if prune_intermediate_results {
+                // Leaf and unfinalized root results can be merged again downstream (at the root
+                // or by a federated query). Keep the intermediate candidate set (`segment_size`)
+                // rather than applying final pruning.
+                merged.prune_intermediate_results(aggregations, PruneMode::Intermediate)?;
+            }
             let serialized = postcard::to_allocvec(&merged).map_err(map_error)?;
             Some(serialized)
         }
@@ -929,6 +936,7 @@ fn merge_leaf_responses(
     sort_order1: SortOrder,
     sort_order2: SortOrder,
     max_hits: usize,
+    prune_intermediate_results: bool,
 ) -> tantivy::Result<LeafSearchResponse> {
     // Optimization: No merging needed if there is only one result.
     if leaf_responses.len() == 1 {
@@ -946,6 +954,7 @@ fn merge_leaf_responses(
             leaf_responses.iter().filter_map(|leaf_response| {
                 leaf_response.intermediate_aggregation_result.as_deref()
             }),
+            prune_intermediate_results,
         )?;
     let num_attempted_splits = leaf_responses
         .iter()
@@ -1066,13 +1075,43 @@ pub(crate) fn make_collector_for_split(
         aggregation,
         agg_context_params,
         search_after: search_request.search_after.clone(),
+        prune_intermediate_aggregation_results: true,
     })
 }
 
-/// Builds a QuickwitCollector that's only useful for merging fruits.
-pub(crate) fn make_merge_collector(
+/// Builds a QuickwitCollector for merging split or index results on a leaf node.
+///
+/// Prunes merged intermediate aggregation results to `segment_size` (`PruneMode::Intermediate`)
+/// to keep the leaf-to-root response bounded.
+pub(crate) fn make_leaf_merge_collector(
     search_request: &SearchRequest,
     agg_limits: AggregationLimitsGuard,
+) -> crate::Result<QuickwitCollector> {
+    make_merge_collector(search_request, agg_limits, true)
+}
+
+/// Builds a QuickwitCollector for merging leaf responses on the root node.
+///
+/// Prunes merged intermediate aggregation results to `segment_size` (`PruneMode::Intermediate`)
+/// when `search_request.skip_aggregation_finalization` is `true` (e.g., federated queries that
+/// return raw intermediate results over gRPC). Otherwise, leaves intermediate results unpruned
+/// because root finalization handles final pruning via `into_final_result`.
+pub(crate) fn make_root_merge_collector(
+    search_request: &SearchRequest,
+    agg_limits: AggregationLimitsGuard,
+) -> crate::Result<QuickwitCollector> {
+    make_merge_collector(
+        search_request,
+        agg_limits,
+        search_request.skip_aggregation_finalization,
+    )
+}
+
+/// Builds a QuickwitCollector that's only useful for merging fruits.
+fn make_merge_collector(
+    search_request: &SearchRequest,
+    agg_limits: AggregationLimitsGuard,
+    prune_intermediate_aggregation_results: bool,
 ) -> crate::Result<QuickwitCollector> {
     // Note: at this point the tokenizer manager is not used anymore by aggregations (filter query),
     // so we can create an empty one. So if it will ever be used, it would panic.
@@ -1091,6 +1130,7 @@ pub(crate) fn make_merge_collector(
         aggregation,
         agg_context_params,
         search_after: search_request.search_after.clone(),
+        prune_intermediate_aggregation_results,
     })
 }
 
@@ -1210,6 +1250,7 @@ impl SortKeyMapper<SegmentPartialHit> for HitSortingMapper {
 pub(crate) struct IncrementalCollector {
     top_k_hits: TopK<PartialHit, PartialHitSortingKey, HitSortingMapper>,
     incremental_aggregation: QuickwitIncrementalAggregations,
+    prune_intermediate_aggregation_results: bool,
     num_hits: u64,
     failed_splits: Vec<SplitSearchError>,
     num_attempted_splits: u64,
@@ -1232,6 +1273,8 @@ impl IncrementalCollector {
             top_k_hits: TopK::new(collector.max_hits + collector.start_offset, sort_key_mapper),
             start_offset: collector.start_offset,
             incremental_aggregation,
+            prune_intermediate_aggregation_results: collector
+                .prune_intermediate_aggregation_results,
             num_hits: 0,
             failed_splits: Vec::new(),
             num_attempted_splits: 0,
@@ -1310,7 +1353,9 @@ impl IncrementalCollector {
 
     /// Finalize the merge, creating a LeafSearchResponse.
     pub(crate) fn finalize(self) -> tantivy::Result<LeafSearchResponse> {
-        let intermediate_aggregation_result = self.incremental_aggregation.finalize()?;
+        let intermediate_aggregation_result = self
+            .incremental_aggregation
+            .finalize(self.prune_intermediate_aggregation_results)?;
         let mut partial_hits = self.top_k_hits.finalize();
         if self.start_offset != 0 {
             partial_hits.drain(0..self.start_offset.min(partial_hits.len()));
@@ -1341,7 +1386,7 @@ mod tests {
     use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
     use tantivy::collector::Collector;
 
-    use super::{IncrementalCollector, make_merge_collector};
+    use super::{IncrementalCollector, make_leaf_merge_collector, make_root_merge_collector};
     use crate::QuickwitAggregations;
     use crate::collector::{merge_intermediate_aggregation_result, top_k_partial_hits};
 
@@ -1790,7 +1835,7 @@ mod tests {
         request: &SearchRequest,
         results: Vec<LeafSearchResponse>,
     ) -> LeafSearchResponse {
-        let collector = make_merge_collector(request, Default::default()).unwrap();
+        let collector = make_leaf_merge_collector(request, Default::default()).unwrap();
         let mut incremental_collector = IncrementalCollector::new(collector.clone());
 
         let result = collector
@@ -2076,7 +2121,8 @@ mod tests {
 
     #[test]
     fn test_merge_empty_intermediate_aggregation_result() {
-        let merged = merge_intermediate_aggregation_result(&None, std::iter::empty()).unwrap();
+        let merged =
+            merge_intermediate_aggregation_result(&None, std::iter::empty(), true).unwrap();
         assert!(merged.is_none());
 
         let aggregations_json = r#"{
@@ -2085,7 +2131,7 @@ mod tests {
         let ttv_aggregations: Aggregations = serde_json::from_str(aggregations_json).unwrap();
         let qw_aggregations = QuickwitAggregations::TantivyAggregations(ttv_aggregations);
         let serialized =
-            merge_intermediate_aggregation_result(&Some(qw_aggregations), std::iter::empty())
+            merge_intermediate_aggregation_result(&Some(qw_aggregations), std::iter::empty(), true)
                 .unwrap()
                 .unwrap();
         let _merged: IntermediateAggregationResults = postcard::from_bytes(&serialized).unwrap();
@@ -2102,18 +2148,8 @@ mod tests {
         use tantivy::query::AllQuery;
         use tantivy::schema::{FAST, STRING, Schema};
 
-        let aggregations: Aggregations = serde_json::from_str(
-            r#"{
-                "terms": {
-                    "terms": {
-                        "field": "term",
-                        "size": 2,
-                        "segment_size": 4
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
+        let agg_json = r#"{"terms":{"terms":{"field":"term","size":2,"segment_size":4}}}"#;
+        let aggregations: Aggregations = serde_json::from_str(agg_json).unwrap();
 
         let make_fruit = |fruit_ord: usize| {
             let mut schema_builder = Schema::builder();
@@ -2145,19 +2181,61 @@ mod tests {
         let serialized = merge_intermediate_aggregation_result(
             &Some(quickwit_aggregations),
             serialized_fruits.iter().map(Vec::as_slice),
+            true,
         )
         .unwrap()
         .unwrap();
-        let merged: IntermediateAggregationResults = postcard::from_bytes(&serialized).unwrap();
-
-        let IntermediateAggregationResult::Bucket(IntermediateBucketResult::Terms { buckets }) =
-            merged.get("terms").unwrap()
-        else {
-            panic!("expected terms aggregation result");
+        let terms_bucket_len = |bytes: &[u8]| {
+            let merged: IntermediateAggregationResults = postcard::from_bytes(bytes).unwrap();
+            let IntermediateAggregationResult::Bucket(IntermediateBucketResult::Terms { buckets }) =
+                merged.get("terms").unwrap()
+            else {
+                panic!("expected terms aggregation result");
+            };
+            buckets.entries().len()
         };
         // Intermediate mode preserves more candidates than the final size (2), while bounding the
         // merged response to segment_size (4).
-        assert_eq!(buckets.entries().len(), 4);
+        assert_eq!(terms_bucket_len(&serialized), 4);
+
+        let search_request = SearchRequest {
+            aggregation_request: Some(agg_json.to_string()),
+            ..Default::default()
+        };
+        let leaf_responses: Vec<LeafSearchResponse> = serialized_fruits
+            .into_iter()
+            .map(|bytes| LeafSearchResponse {
+                intermediate_aggregation_result: Some(bytes),
+                ..Default::default()
+            })
+            .collect();
+        let mut inc_leaf = IncrementalCollector::new(
+            make_leaf_merge_collector(&search_request, Default::default()).unwrap(),
+        );
+        for resp in leaf_responses.iter().cloned() {
+            inc_leaf.add_result(resp).unwrap();
+        }
+        let leaf_bytes = inc_leaf
+            .finalize()
+            .unwrap()
+            .intermediate_aggregation_result
+            .unwrap();
+        assert_eq!(terms_bucket_len(&leaf_bytes), 4);
+
+        for (skip_finalization, expected_buckets) in [(false, 9), (true, 4)] {
+            let req = SearchRequest {
+                skip_aggregation_finalization: skip_finalization,
+                ..search_request.clone()
+            };
+            let merged = make_root_merge_collector(&req, Default::default())
+                .unwrap()
+                .merge_fruits(leaf_responses.iter().cloned().map(Ok).collect())
+                .unwrap();
+            assert_eq!(
+                terms_bucket_len(merged.intermediate_aggregation_result.as_deref().unwrap()),
+                expected_buckets
+            );
+        }
     }
 
     #[test]

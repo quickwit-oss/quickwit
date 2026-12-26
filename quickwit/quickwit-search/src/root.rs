@@ -45,6 +45,8 @@ use quickwit_query::query_ast::{
 };
 use serde::{Deserialize, Serialize};
 use tantivy::TantivyError;
+use tantivy::aggregation::AggregationLimitsGuard;
+use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::agg_result::AggregationResults;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::collector::Collector;
@@ -54,7 +56,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::calculated_fields::parse_calculated_fields;
 use crate::cluster_client::ClusterClient;
-use crate::collector::{QuickwitAggregations, make_merge_collector};
+use crate::collector::{QuickwitAggregations, make_root_merge_collector};
 use crate::cost::{compute_query_complexity_factor, compute_split_query_cost};
 use crate::metrics_trackers::{RootSearchMetricsFuture, RootSearchMetricsStep};
 use crate::scroll_context::{ScrollContext, ScrollKeyAndStartOffset};
@@ -1065,7 +1067,7 @@ pub(crate) async fn search_partial_hits_phase(
     let root_resource_stats = progress.resource_stats();
 
     let merge_collector =
-        make_merge_collector(search_request, searcher_context.get_aggregation_limits())?;
+        make_root_merge_collector(search_request, searcher_context.get_aggregation_limits())?;
 
     // Merging is a cpu-bound task. Prioritize it over queued split searches to avoid delaying the
     // final response once all leaf responses are available.
@@ -1320,7 +1322,8 @@ async fn root_search_aux(
         search_request,
         first_phase_result.intermediate_aggregation_result,
         searcher_context,
-    )?;
+    )
+    .await?;
     // In case there is no index, we don't want the response to contain any aggregation structure
     if indexes_metas_for_leaf_search.is_empty() {
         aggregation_result_postcard_opt = None;
@@ -1347,37 +1350,27 @@ async fn root_search_aux(
 
 fn finalize_aggregation(
     intermediate_aggregation_result_bytes_opt: Option<Vec<u8>>,
-    aggregations: QuickwitAggregations,
-    searcher_context: &SearcherContext,
-) -> crate::Result<Option<Vec<u8>>> {
-    let merge_aggregation_result = match aggregations {
-        QuickwitAggregations::FindTraceIdsAggregation(_) => {
-            // The merge collector has already merged the intermediate results.
-            return Ok(intermediate_aggregation_result_bytes_opt);
-        }
-        QuickwitAggregations::TantivyAggregations(aggregations) => {
-            let intermediate_aggregation_results =
-                if let Some(intermediate_aggregation_result_bytes) =
-                    intermediate_aggregation_result_bytes_opt
-                {
-                    let intermediate_aggregation_results: IntermediateAggregationResults =
-                        postcard::from_bytes(&intermediate_aggregation_result_bytes)?;
-                    intermediate_aggregation_results
-                } else {
-                    // Default, to return correct structure
-                    Default::default()
-                };
-            let final_aggregation_results: AggregationResults = intermediate_aggregation_results
-                .into_final_result(aggregations, searcher_context.get_aggregation_limits())?;
-            let final_aggregation_proxy: quickwit_query::aggregations::AggregationResults =
-                final_aggregation_results.into();
-            postcard::to_stdvec(&final_aggregation_proxy)?
-        }
+    aggregations: Aggregations,
+    aggregation_limits: AggregationLimitsGuard,
+) -> crate::Result<Vec<u8>> {
+    let intermediate_aggregation_results = if let Some(intermediate_aggregation_result_bytes) =
+        intermediate_aggregation_result_bytes_opt
+    {
+        let intermediate_aggregation_results: IntermediateAggregationResults =
+            postcard::from_bytes(&intermediate_aggregation_result_bytes)?;
+        intermediate_aggregation_results
+    } else {
+        // Default, to return correct structure
+        Default::default()
     };
-    Ok(Some(merge_aggregation_result))
+    let final_aggregation_results: AggregationResults =
+        intermediate_aggregation_results.into_final_result(aggregations, aggregation_limits)?;
+    let final_aggregation_proxy: quickwit_query::aggregations::AggregationResults =
+        final_aggregation_results.into();
+    Ok(postcard::to_stdvec(&final_aggregation_proxy)?)
 }
 
-fn finalize_aggregation_if_any(
+async fn finalize_aggregation_if_any(
     search_request: &SearchRequest,
     intermediate_aggregation_result_bytes_opt: Option<Vec<u8>>,
     searcher_context: &SearcherContext,
@@ -1389,12 +1382,38 @@ fn finalize_aggregation_if_any(
         return Ok(intermediate_aggregation_result_bytes_opt);
     }
     let aggregations: QuickwitAggregations = serde_json::from_str(aggregations_json)?;
-    let aggregation_result_postcard = finalize_aggregation(
-        intermediate_aggregation_result_bytes_opt,
-        aggregations,
-        searcher_context,
-    )?;
-    Ok(aggregation_result_postcard)
+    match aggregations {
+        QuickwitAggregations::FindTraceIdsAggregation(_) => {
+            // The merge collector has already merged the intermediate results.
+            Ok(intermediate_aggregation_result_bytes_opt)
+        }
+        QuickwitAggregations::TantivyAggregations(aggregations) => {
+            let aggregation_limits = searcher_context.get_aggregation_limits();
+            let span = info_span!("finalize_aggregation");
+            // Schedule finalization with the originating request's priority and a payload-based
+            // cost estimate so large unpruned finalizations do not preempt urgent split searches.
+            const FINALIZE_BYTES_PER_COST_UNIT: usize = 4096;
+            let priority = Priority::Normal {
+                priority: search_request.priority,
+                job_cost: intermediate_aggregation_result_bytes_opt
+                    .as_ref()
+                    .map_or(0, Vec::len)
+                    / FINALIZE_BYTES_PER_COST_UNIT,
+            };
+            let aggregation_result_postcard = crate::search_thread_pool()
+                .run_cpu_intensive_with_priority(priority, move || {
+                    let _span_guard = span.enter();
+                    finalize_aggregation(
+                        intermediate_aggregation_result_bytes_opt,
+                        aggregations,
+                        aggregation_limits,
+                    )
+                })
+                .await
+                .context("failed to finalize aggregation")??;
+            Ok(Some(aggregation_result_postcard))
+        }
+    }
 }
 
 /// Checks that all of the index researched as found.
@@ -1686,7 +1705,7 @@ pub async fn search_plan(
         request_metadata.query_ast_resolved.clone(),
         true,
     )?;
-    let merge_collector = make_merge_collector(&search_request, Default::default())?;
+    let merge_collector = make_root_merge_collector(&search_request, Default::default())?;
     warmup_info.merge(merge_collector.warmup_info());
     warmup_info.simplify();
 
@@ -3187,10 +3206,37 @@ mod tests {
 
     #[tokio::test]
     async fn test_root_search_multiple_splits() -> anyhow::Result<()> {
+        // Each leaf has 2 unique values (<= segment_size 2), so neither prunes, while their union
+        // has 3; root must skip intermediate pruning before finalizing to keep error bound at 0.
+        let agg_req = r#"{"rt":{"terms":{"field":"response_time","size":1,"segment_size":2}}}"#;
+        let make_leaf_agg_bytes = |values: &[f64]| {
+            let mut schema_builder = tantivy::schema::Schema::builder();
+            let field = schema_builder.add_f64_field("response_time", FAST);
+            let index = tantivy::Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer(15_000_000).unwrap();
+            for &value in values {
+                writer.add_document(tantivy::doc!(field => value)).unwrap();
+            }
+            writer.commit().unwrap();
+            let collector = tantivy::aggregation::DistributedAggregationCollector::from_aggs(
+                serde_json::from_str(agg_req).unwrap(),
+                Default::default(),
+            );
+            let intermediate = index
+                .reader()
+                .unwrap()
+                .searcher()
+                .search(&tantivy::query::AllQuery, &collector)
+                .unwrap();
+            postcard::to_allocvec(&intermediate).unwrap()
+        };
+        let leaf_1_agg = make_leaf_agg_bytes(&[1.5, 1.5, 2.5]);
+        let leaf_2_agg = make_leaf_agg_bytes(&[1.5, 3.5]);
         let search_request = quickwit_proto::search::SearchRequest {
             index_id_patterns: vec!["test-index".to_string()],
             query_ast: qast_json_helper("test", &["body"]),
             max_hits: 10,
+            aggregation_request: Some(agg_req.to_string()),
             ..Default::default()
         };
         let mut mock_metastore = MockMetastoreService::new();
@@ -3219,7 +3265,7 @@ mod tests {
             });
         let mut mock_search_service_1 = MockSearchService::new();
         mock_search_service_1.expect_leaf_search().returning(
-            |_leaf_search_req: quickwit_proto::search::LeafSearchRequest| {
+            move |_leaf_search_req: quickwit_proto::search::LeafSearchRequest| {
                 Ok(quickwit_proto::search::LeafSearchResponse {
                     num_hits: 2,
                     partial_hits: vec![
@@ -3228,6 +3274,7 @@ mod tests {
                     ],
                     failed_splits: Vec::new(),
                     num_attempted_splits: 1,
+                    intermediate_aggregation_result: Some(leaf_1_agg.clone()),
                     ..Default::default()
                 })
             },
@@ -3241,12 +3288,13 @@ mod tests {
         );
         let mut mock_search_service_2 = MockSearchService::new();
         mock_search_service_2.expect_leaf_search().returning(
-            |_leaf_search_req: quickwit_proto::search::LeafSearchRequest| {
+            move |_leaf_search_req: quickwit_proto::search::LeafSearchRequest| {
                 Ok(quickwit_proto::search::LeafSearchResponse {
                     num_hits: 1,
                     partial_hits: vec![mock_partial_hit("split2", 2, 2)],
                     failed_splits: Vec::new(),
                     num_attempted_splits: 1,
+                    intermediate_aggregation_result: Some(leaf_2_agg.clone()),
                     ..Default::default()
                 })
             },
@@ -3274,6 +3322,17 @@ mod tests {
         .unwrap();
         assert_eq!(search_response.num_hits, 3);
         assert_eq!(search_response.hits.len(), 3);
+        let agg = crate::AggregationResults::from_postcard(
+            search_response.aggregation_postcard.as_deref().unwrap(),
+        )?;
+        assert_eq!(
+            serde_json::to_value(agg)?["rt"],
+            serde_json::json!({
+                "buckets": [{"key": 1.5, "doc_count": 3}],
+                "sum_other_doc_count": 2,
+                "doc_count_error_upper_bound": 0,
+            })
+        );
         Ok(())
     }
 
@@ -6081,6 +6140,7 @@ mod tests {
         let searcher_context = SearcherContext::for_test();
         let result =
             finalize_aggregation_if_any(&search_request, Some(vec![1, 2, 3]), &searcher_context)
+                .await
                 .unwrap();
         assert!(result.is_none());
     }
@@ -6100,6 +6160,7 @@ mod tests {
             Some(intermediate_bytes.clone()),
             &searcher_context,
         )
+        .await
         .unwrap();
         assert_eq!(result, Some(intermediate_bytes));
     }
@@ -6113,7 +6174,9 @@ mod tests {
             ..Default::default()
         };
         let searcher_context = SearcherContext::for_test();
-        let result = finalize_aggregation_if_any(&search_request, None, &searcher_context).unwrap();
+        let result = finalize_aggregation_if_any(&search_request, None, &searcher_context)
+            .await
+            .unwrap();
         assert!(result.is_none());
     }
 
@@ -6133,6 +6196,7 @@ mod tests {
             Some(intermediate_bytes.clone()),
             &searcher_context,
         )
+        .await
         .unwrap();
         // Result should be Some (finalized), but different from intermediate bytes
         assert!(result.is_some());
@@ -6155,6 +6219,7 @@ mod tests {
             Some(intermediate_bytes.clone()),
             &searcher_context,
         )
+        .await
         .unwrap();
         assert!(result.is_some());
         assert_ne!(result.unwrap(), intermediate_bytes);
