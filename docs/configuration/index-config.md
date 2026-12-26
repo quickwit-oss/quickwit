@@ -595,7 +595,7 @@ Unlike most built-in tokenizers, a custom tokenizer has no filters by default: t
 
 Keep in mind that:
 - An invalid configuration, such as an unknown filter, an `ngram` tokenizer with `min_gram` greater than `max_gram`, or an invalid regular expression, is rejected when the index is created or updated.
-- At query time, if the field tokenizer has the `lower_caser` filter, Quickwit lowercases the literal parts of wildcard queries and makes regex queries case-insensitive by prefixing them with `(?i)`, unless the pattern already starts with an inline flag group such as `(?i)`. String range queries run on the fast field, so their bounds follow the fast field normalizer (for example `fast: {normalizer: lowercase}`), not the tokenizer.
+- At query time, if the field tokenizer has the `lower_caser` filter, Quickwit lowercases the literal parts of wildcard queries and makes regex queries case-insensitive by prefixing them with `(?i)`, unless the pattern already starts with the case-insensitive flag, as in `(?i)` or `(?is)`. String range queries run on the fast field, so their bounds follow the fast field normalizer (for example `fast: {normalizer: lowercase}`), not the tokenizer.
 - Custom tokenizers can't be used as fast field normalizers.
 - When you update the doc mapping of an existing index, you can add custom tokenizers, but you can't remove or modify the existing ones: the update is rejected. To change a tokenizer, keep the old definition, add the new one under a new name, and switch the field to it. The new tokenizer only applies to new splits. See [updating the doc mapping](../reference/updating-mapper.md).
 
