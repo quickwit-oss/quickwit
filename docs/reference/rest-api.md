@@ -891,3 +891,67 @@ DELETE api/v1/templates/<template id>
 #### Response
 
 Empty response.
+
+## Analyze API
+
+### Analyze a text
+
+```
+POST api/v1/analyze
+```
+
+Splits a text into tokens with a [custom tokenizer](../configuration/index-config.md#custom-tokenizers) configuration and returns the tokens. It lets you check what a tokenizer produces before you add it to the doc mapping of an index. No index is needed.
+
+#### POST payload
+
+The payload is a JSON object with the same fields as a custom tokenizer in the doc mapping, minus the `name`, plus the text to analyze.
+
+| Variable  | Type       | Description | Default value |
+|-----------|------------|-------------|---------------|
+| `text`    | `String`   | Text to split into tokens. | _required_ |
+| `type`    | `String`   | Tokenizer type: `simple`, `source_code`, `ngram`, or `regex`. ([See tokenizer types](../configuration/index-config.md#custom-tokenizer-types)) | _required_ |
+| `filters` | `[String]` | Token filters applied to each token, in order: `remove_long`, `lower_caser`, `ascii_folding`. ([See token filters](../configuration/index-config.md#token-filters)) | `[]` |
+
+The `ngram` type also needs `min_gram` and `max_gram`, and accepts `prefix_only`. The `regex` type needs a `pattern`.
+
+Built-in tokenizers such as `default` or `raw` can't be referred to by name. To reproduce one, use its equivalent configuration: for instance, `default` is the `simple` type with the `remove_long` and `lower_caser` filters.
+
+**Example**
+
+```bash
+curl -XPOST http://localhost:7280/api/v1/analyze \
+  -H 'Content-Type: application/json' \
+  -d '{"type": "regex", "pattern": "[^/]+", "text": "/api/v1/indexes"}'
+```
+
+#### Response
+
+The list of tokens, in order, as JSON. For each token, `offset_from` and `offset_to` are the byte offsets of the token in the original text, and `position` is its position in the token stream.
+
+```json
+[
+  {
+    "offset_from": 1,
+    "offset_to": 4,
+    "position": 0,
+    "text": "api",
+    "position_length": 1
+  },
+  {
+    "offset_from": 5,
+    "offset_to": 7,
+    "position": 1,
+    "text": "v1",
+    "position_length": 1
+  },
+  {
+    "offset_from": 8,
+    "offset_to": 15,
+    "position": 2,
+    "text": "indexes",
+    "position_length": 1
+  }
+]
+```
+
+An invalid tokenizer configuration, such as an invalid regular expression, returns an error.
