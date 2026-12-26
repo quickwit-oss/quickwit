@@ -228,7 +228,9 @@ impl FileBackedMetastore {
         let put_result = put_index(&*self.storage, &index).await;
         match put_result {
             Ok(()) => {
-                *locked_index = index;
+                let previous_index = locked_index.replace(index);
+                drop(locked_index);
+                drop(previous_index);
                 Ok(value)
             }
             Err(error) => {
@@ -1764,6 +1766,113 @@ mod tests {
             }
         }
         panic!("The metastore should have been updated.");
+    }
+
+    #[tokio::test]
+    async fn test_polling_reload_unblocks_reads_and_recovers_after_failed_put() {
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        use quickwit_storage::{
+            BulkDeleteError, OwnedBytes, PutPayload, SendableAsync, StorageResult,
+        };
+        use tokio::io::AsyncRead;
+        use tokio::sync::oneshot;
+
+        #[derive(Debug)]
+        struct GatedStorage {
+            inner: RamStorage,
+            get_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        }
+
+        #[async_trait]
+        impl Storage for GatedStorage {
+            async fn check_connectivity(&self) -> anyhow::Result<()> {
+                unimplemented!()
+            }
+            async fn put(&self, path: &Path, payload: Box<dyn PutPayload>) -> StorageResult<()> {
+                self.inner.put(path, payload).await?;
+                Err(std::io::Error::other("put").into())
+            }
+            async fn copy_to(&self, _: &Path, _: &mut dyn SendableAsync) -> StorageResult<()> {
+                unimplemented!()
+            }
+            async fn get_slice(&self, _: &Path, _: Range<usize>) -> StorageResult<OwnedBytes> {
+                unimplemented!()
+            }
+            async fn get_slice_into(
+                &self,
+                _: &Path,
+                _: Range<usize>,
+                _: &mut [u8],
+            ) -> StorageResult<()> {
+                unimplemented!()
+            }
+            async fn get_slice_stream(
+                &self,
+                _: &Path,
+                _: Range<usize>,
+            ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+                unimplemented!()
+            }
+            async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
+                let bytes = self.inner.get_all(path).await;
+                let gate = self.get_gate.lock().unwrap().take();
+                if let Some((start_tx, release_rx)) = gate {
+                    let _ = start_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_secs(5), release_rx).await;
+                }
+                bytes
+            }
+            async fn delete(&self, _: &Path) -> StorageResult<()> {
+                unimplemented!()
+            }
+            async fn bulk_delete<'a>(&self, _: &[&'a Path]) -> Result<(), BulkDeleteError> {
+                unimplemented!()
+            }
+            async fn file_num_bytes(&self, _: &Path) -> StorageResult<u64> {
+                unimplemented!()
+            }
+            fn uri(&self) -> &Uri {
+                self.inner.uri()
+            }
+        }
+
+        let (ram, wait) = (RamStorage::default(), Duration::from_secs(5));
+        let index = FileBackedIndex::from(IndexMetadata::for_test("idx", "ram:///idx"));
+        let uid = index.index_uid().clone();
+        put_index(&ram, &index).await.unwrap();
+        let (start_tx, start_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated = GatedStorage {
+            inner: ram,
+            get_gate: Mutex::new(Some((start_tx, release_rx))),
+        };
+        let storage: Arc<dyn Storage> = Arc::new(quickwit_storage::DebouncedStorage::new(gated));
+        let poll = Some(Duration::from_millis(20));
+        let lazy = LazyFileBackedIndex::new(storage.clone(), "idx".into(), poll, Some(index));
+        let metastore = FileBackedMetastore::for_test(storage);
+        let entry = LazyIndexStatus::Active(Arc::new(lazy));
+        metastore
+            .state
+            .write()
+            .await
+            .indexes
+            .insert("idx".into(), entry);
+        let count = || {
+            let read = metastore.read(&uid, |idx| Ok(idx.get_stats()?.staged.unwrap().num_splits));
+            tokio::time::timeout(Duration::from_secs(1), read)
+        };
+        tokio::time::timeout(wait, start_rx).await.unwrap().unwrap();
+        assert_eq!(count().await.unwrap().unwrap(), 0);
+        let split = SplitMetadata::for_test("s1".into());
+        let put = metastore.mutate(&uid, |idx| {
+            idx.stage_split(split).map(MutationOccurred::Yes)
+        });
+        put.await.unwrap_err();
+        assert_eq!(count().await.unwrap().unwrap(), 1);
+        assert!(release_tx.send(()).is_ok());
+        assert_eq!(count().await.unwrap().unwrap(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

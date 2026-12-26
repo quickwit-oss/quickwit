@@ -32,21 +32,31 @@ use async_debouncer::AsyncDebouncer;
 use stream::StreamDebouncer;
 
 const NUM_DEBOUNCER_SHARDS: usize = 64;
+const GET_ALL_RANGE: Range<usize> = 0..usize::MAX;
 
 type DebouncerKey = (PathBuf, Range<usize>);
 
-/// Just to keep in mind there is a race condition on debouncing, when combined with delete
+struct InvalidateGetAllOnDrop<'a> {
+    debouncer: &'a AsyncDebouncer,
+    paths: &'a [&'a Path],
+}
+
+impl Drop for InvalidateGetAllOnDrop<'_> {
+    fn drop(&mut self) {
+        for path in self.paths {
+            self.debouncer
+                .invalidate(&(path.to_path_buf(), GET_ALL_RANGE));
+        }
+    }
+}
+
+/// Storage decorator that deduplicates concurrent in-flight reads targeting the same path.
 ///
-/// All on the same key
-/// start get R1
-/// start delete R2
-/// end delete R2
-/// start get R3
-/// end get R1
-/// end get R3
-///
-/// ==> R3 would return the cached result, although the resource has been deleted.
-pub(crate) struct DebouncedStorage<T> {
+/// Mutations (`put`, `delete`, `bulk_delete`) detach any in-flight `get_all` entry for the
+/// affected path(s) on completion or cancellation, so subsequent `get_all` calls start a fresh
+/// read rather than sharing one started before the mutation. Range reads (`get_slice`,
+/// `get_slice_stream`) assume immutable objects and are not invalidated.
+pub struct DebouncedStorage<T> {
     // Wrap underlying in Arc, because the Future is stored in the cache, which has 'static
     // lifetime associated.
     underlying: Arc<T>,
@@ -61,7 +71,8 @@ impl<T> fmt::Debug for DebouncedStorage<T> {
 }
 
 impl<T: Storage> DebouncedStorage<T> {
-    pub(crate) fn new(underlying: T) -> Self {
+    /// Wraps `underlying` in a [`DebouncedStorage`].
+    pub fn new(underlying: T) -> Self {
         Self {
             underlying: Arc::new(underlying),
             slice_debouncer: AsyncDebouncer::default(),
@@ -81,6 +92,11 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
         path: &Path,
         payload: Box<dyn crate::PutPayload>,
     ) -> crate::StorageResult<()> {
+        let paths = [path];
+        let _invalidate = InvalidateGetAllOnDrop {
+            debouncer: &self.slice_debouncer,
+            paths: &paths,
+        };
         self.underlying.put(path, payload).await
     }
 
@@ -119,10 +135,19 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
     }
 
     async fn delete(&self, path: &Path) -> StorageResult<()> {
+        let paths = [path];
+        let _invalidate = InvalidateGetAllOnDrop {
+            debouncer: &self.slice_debouncer,
+            paths: &paths,
+        };
         self.underlying.delete(path).await
     }
 
     async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError> {
+        let _invalidate = InvalidateGetAllOnDrop {
+            debouncer: &self.slice_debouncer,
+            paths,
+        };
         self.underlying.bulk_delete(paths).await
     }
 
@@ -132,7 +157,7 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
 
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
         let underlying = self.underlying.clone();
-        let key = (path.to_owned(), 0..usize::MAX);
+        let key = (path.to_owned(), GET_ALL_RANGE);
         self.slice_debouncer
             .get_or_create(
                 key.clone(),
@@ -174,5 +199,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&buffer, b"abc");
+    }
+
+    #[tokio::test]
+    async fn test_mutations_detach_in_flight_get_all() {
+        let (path, sec) = (Path::new("idx/meta"), std::time::Duration::from_secs(1));
+        let mut backend = crate::MockStorage::new();
+        let err = || Err(std::io::Error::other("io").into());
+        backend.expect_put().times(1).returning(|_, _| Ok(()));
+        backend.expect_put().times(1).returning(move |_, _| err());
+        backend.expect_delete().times(1).returning(|_| Ok(()));
+        backend.expect_bulk_delete().times(1).returning(|_| Ok(()));
+        let v1 = OwnedBytes::new(b"v1".to_vec());
+        backend.expect_get_all().returning(move |_| Ok(v1.clone()));
+        let storage = DebouncedStorage::new(backend);
+        let deb = &storage.slice_debouncer;
+        for op in 0..4 {
+            let _stale = deb.get_or_create((path.to_owned(), GET_ALL_RANGE), std::future::pending);
+            assert!(futures::poll!(Box::pin(storage.get_all(path))).is_pending());
+            match op {
+                0 => storage.put(path, Box::new(Vec::new())).await.unwrap(),
+                1 => assert!(storage.put(path, Box::new(Vec::new())).await.is_err()),
+                2 => storage.delete(path).await.unwrap(),
+                _ => storage.bulk_delete(&[path]).await.unwrap(),
+            }
+            let res = tokio::time::timeout(sec, storage.get_all(path)).await;
+            assert_eq!(res.unwrap().unwrap().as_slice(), b"v1");
+        }
     }
 }

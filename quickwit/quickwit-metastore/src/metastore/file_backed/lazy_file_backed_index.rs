@@ -95,15 +95,32 @@ async fn poll_index_metadata_once(
     index_id: &str,
     index_mutex: &Mutex<FileBackedIndex>,
 ) {
-    let mut locked_index = index_mutex.lock().await;
-    if locked_index.flip_recently_modified_down() {
-        return;
-    }
+    let observed_generation = {
+        let mut locked_index = index_mutex.lock().await;
+        if locked_index.discarded || locked_index.flip_recently_modified_down() {
+            return;
+        }
+        locked_index.mutation_generation()
+    };
+
+    // Load outside the index lock so concurrent reads are not blocked by storage I/O or
+    // deserialization.
     let load_index_result = load_index(storage, index_id).await;
 
     match load_index_result {
-        Ok(index) => {
-            *locked_index = index;
+        Ok(reloaded_index) => {
+            let previous_index = {
+                let mut locked_index = index_mutex.lock().await;
+                // Do not overwrite if the cache entry was discarded or mutated locally while the
+                // storage load was in flight.
+                if locked_index.discarded
+                    || locked_index.mutation_generation() != observed_generation
+                {
+                    return;
+                }
+                locked_index.replace(reloaded_index)
+            };
+            drop(previous_index);
         }
         Err(MetastoreError::NotFound(EntityKind::Index { .. })) => {
             // The index has been deleted by the file-backed metastore holding a reference to this
@@ -137,4 +154,46 @@ fn spawn_index_metadata_polling_task(
             poll_index_metadata_once(&*storage, &index_id, &metadata_mutex).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use quickwit_proto::metastore::serde_utils::to_json_bytes_pretty;
+    use quickwit_storage::{MockStorage, OwnedBytes};
+
+    use super::*;
+    use crate::{IndexMetadata, ListSplitsQuery, SplitMetadata};
+
+    #[tokio::test]
+    async fn test_poll_once_unlocks_and_guards_stale_reload() {
+        let split = |id: &str| SplitMetadata::for_test(id.into());
+        let v1 = FileBackedIndex::from(IndexMetadata::for_test("idx", "ram:///idx"));
+        let mut v2 = v1.clone();
+        v2.stage_split(split("remote")).unwrap();
+        let v1_json = OwnedBytes::new(to_json_bytes_pretty(&v1).unwrap());
+        let v2_json = OwnedBytes::new(to_json_bytes_pretty(&v2).unwrap());
+        let idx = Arc::new(Mutex::new(v1));
+        let (mut mock, idx_c, mut step) = (MockStorage::default(), idx.clone(), 0usize);
+        mock.expect_get_all().times(3).returning(move |_| {
+            step += 1;
+            if step == 1 {
+                let mut locked = idx_c.try_lock().expect("mutex held");
+                locked.stage_split(split("local")).unwrap();
+                locked.set_recently_modified();
+            } else if step == 3 {
+                idx_c.try_lock().unwrap().discarded = true;
+            }
+            Ok((if step == 2 { &v2_json } else { &v1_json }).clone())
+        });
+        let q = ListSplitsQuery::for_all_indexes();
+        let first = |i: &FileBackedIndex| i.list_splits(&q).unwrap()[0].split_id().to_owned();
+        poll_index_metadata_once(&mock, "idx", &idx).await;
+        poll_index_metadata_once(&mock, "idx", &idx).await;
+        assert_eq!(first(&*idx.lock().await), "local");
+        poll_index_metadata_once(&mock, "idx", &idx).await;
+        assert_eq!(first(&*idx.lock().await), "remote");
+        poll_index_metadata_once(&mock, "idx", &idx).await;
+        assert!(idx.lock().await.discarded);
+        poll_index_metadata_once(&mock, "idx", &idx).await;
+    }
 }
