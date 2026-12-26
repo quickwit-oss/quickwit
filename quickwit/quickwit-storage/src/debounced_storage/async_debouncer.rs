@@ -163,6 +163,13 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'sta
             }
         }
     }
+
+    /// Detaches any in-flight future for `key` so subsequent callers start a fresh request.
+    /// Detached callers keep running and their drop guard will not evict a newer entry because
+    /// each entry carries a monotonic `id`.
+    pub(super) fn invalidate(&self, key: &K) {
+        self.inner.in_flight.remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +412,15 @@ mod tests {
         assert_eq!(fut2.await, 2);
         assert_eq!(fut3.await, 2);
         assert_eq!(debouncer.len(), 0);
+
+        // `invalidate` detaches an in-flight entry without letting it evict a replacement.
+        let old = debouncer.get_or_create("k".to_owned(), || async { 10 });
+        debouncer.invalidate(&"k".to_string());
+        assert_eq!(debouncer.len(), 0);
+        let new = debouncer.get_or_create("k".to_owned(), || async { 20 });
+        assert_eq!((old.await, debouncer.len()), (10, 1));
+        let joined = debouncer.get_or_create("k".to_owned(), || async { 999 });
+        assert_eq!((new.await, joined.await, debouncer.len()), (20, 20, 0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

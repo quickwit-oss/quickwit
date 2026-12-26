@@ -228,7 +228,9 @@ impl FileBackedMetastore {
         let put_result = put_index(&*self.storage, &index).await;
         match put_result {
             Ok(()) => {
-                *locked_index = index;
+                let previous_index = locked_index.replace(index);
+                drop(locked_index);
+                drop(previous_index);
                 Ok(value)
             }
             Err(error) => {
@@ -1764,6 +1766,47 @@ mod tests {
             }
         }
         panic!("The metastore should have been updated.");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_polling_reload_unblocks_reads_and_recovers_after_failed_put() {
+        let (ram, wait) = (RamStorage::default(), Duration::from_secs(5));
+        let index = FileBackedIndex::from(IndexMetadata::for_test("idx", "ram:///idx"));
+        let uid = index.index_uid().clone();
+        put_index(&ram, &index).await.unwrap();
+        let (tx, start_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rx) = std::sync::mpsc::channel();
+        let (mut mock, ram_g, mut gate) = (MockStorage::default(), ram.clone(), Some((tx, rx)));
+        mock.expect_get_all().returning(move |path| {
+            let bytes = block_on(ram_g.get_all(path));
+            if let Some((tx, rx)) = gate.take() {
+                tx.send(()).unwrap();
+                tokio::task::block_in_place(|| rx.recv_timeout(wait).ok());
+            }
+            bytes
+        });
+        mock.expect_put().returning(move |path, payload| {
+            block_on(ram.put(path, payload))?;
+            Err(std::io::Error::other("put").into())
+        });
+        let s: Arc<dyn Storage> = Arc::new(quickwit_storage::DebouncedStorage::new(mock));
+        let poll = Some(Duration::from_millis(20));
+        let lazy = LazyFileBackedIndex::new(s.clone(), "idx".into(), poll, Some(index));
+        let ms = FileBackedMetastore::for_test(s);
+        let entry = LazyIndexStatus::Active(Arc::new(lazy));
+        ms.state.write().await.indexes.insert("idx".into(), entry);
+        let count = || {
+            let read = ms.read(&uid, |i| Ok(i.get_stats()?.staged.unwrap().num_splits));
+            tokio::time::timeout(Duration::from_secs(1), read)
+        };
+        start_rx.recv_timeout(wait).unwrap();
+        assert_eq!(count().await.unwrap().unwrap(), 0);
+        let split = SplitMetadata::for_test("s1".into());
+        let put = ms.mutate(&uid, |i| i.stage_split(split).map(MutationOccurred::Yes));
+        put.await.unwrap_err();
+        assert_eq!(count().await.unwrap().unwrap(), 1);
+        let _ = rel_tx.send(());
+        assert_eq!(count().await.unwrap().unwrap(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

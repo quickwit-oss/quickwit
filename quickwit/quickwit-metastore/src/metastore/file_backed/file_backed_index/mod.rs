@@ -69,6 +69,9 @@ pub(crate) struct FileBackedIndex {
     /// if the metastore wrote some value since the last
     /// polling loop.
     recently_modified: bool,
+    /// Monotonically increasing counter bumped on each local mutation so an in-flight
+    /// background polling reload cannot overwrite newer in-memory state.
+    mutation_generation: u64,
     /// Has been discarded. This field exists to make
     /// it possible to discard this entry if there is an error
     /// while mutating the Index.
@@ -149,6 +152,7 @@ impl From<IndexMetadata> for FileBackedIndex {
             delete_tasks: Default::default(),
             stamper: Default::default(),
             recently_modified: false,
+            mutation_generation: 0,
             discarded: false,
         }
     }
@@ -184,6 +188,7 @@ impl FileBackedIndex {
             delete_tasks,
             stamper: Stamper::new(last_opstamp),
             recently_modified: false,
+            mutation_generation: 0,
             discarded: false,
         }
     }
@@ -193,9 +198,25 @@ impl FileBackedIndex {
         std::mem::replace(&mut self.recently_modified, false)
     }
 
-    /// Marks the file as `recently_modified`.
+    /// Marks the file as `recently_modified` and advances `mutation_generation`.
     pub fn set_recently_modified(&mut self) {
         self.recently_modified = true;
+        self.mutation_generation = self.mutation_generation.wrapping_add(1);
+    }
+
+    /// Returns the local mutation generation counter.
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutation_generation
+    }
+
+    /// Replaces this index while preserving in-memory synchronization state
+    /// (`recently_modified`, `mutation_generation`, `discarded`), returning the previous value
+    /// so callers can drop it outside the lock.
+    pub fn replace(&mut self, mut new_index: FileBackedIndex) -> FileBackedIndex {
+        new_index.recently_modified = self.recently_modified;
+        new_index.mutation_generation = self.mutation_generation;
+        new_index.discarded = self.discarded;
+        std::mem::replace(self, new_index)
     }
 
     /// Index ID accessor.
