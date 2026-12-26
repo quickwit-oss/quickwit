@@ -2493,65 +2493,114 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn test_file_backed_metastore_non_blocking_reads_and_failed_put_recovery() {
+        use std::ops::Range;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering::SeqCst;
-        use std::sync::{Mutex, mpsc};
 
+        use quickwit_storage::{
+            BulkDeleteError, OwnedBytes, PutPayload, SendableAsync, StorageResult,
+        };
+        use tokio::io::AsyncRead;
         use tokio::sync::oneshot;
+
+        type PutGate = Mutex<Option<(Option<bool>, oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+        type GetGate = Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+
+        #[derive(Debug)]
+        struct GatedStorage {
+            inner: RamStorage,
+            path: PathBuf,
+            put_gate: Arc<PutGate>,
+            get_gate: Arc<GetGate>,
+            index_puts: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Storage for GatedStorage {
+            async fn check_connectivity(&self) -> anyhow::Result<()> {
+                unimplemented!()
+            }
+            async fn put(&self, p: &Path, payload: Box<dyn PutPayload>) -> StorageResult<()> {
+                if p == self.path {
+                    self.index_puts.fetch_add(1, SeqCst);
+                    let gate = self.put_gate.lock().unwrap().take();
+                    if let Some((fail, stx, rrx)) = gate {
+                        let _ = stx.send(());
+                        let _ = tokio::time::timeout(Duration::from_secs(5), rrx).await;
+                        if let Some(after_persist) = fail {
+                            if after_persist {
+                                self.inner.put(p, payload).await?;
+                            }
+                            return Err(StorageErrorKind::Io.with_error(anyhow::anyhow!("put")));
+                        }
+                    }
+                }
+                self.inner.put(p, payload).await
+            }
+            async fn copy_to(&self, _: &Path, _: &mut dyn SendableAsync) -> StorageResult<()> {
+                unimplemented!()
+            }
+            async fn get_slice(&self, _: &Path, _: Range<usize>) -> StorageResult<OwnedBytes> {
+                unimplemented!()
+            }
+            async fn get_slice_into(
+                &self,
+                _: &Path,
+                _: Range<usize>,
+                _: &mut [u8],
+            ) -> StorageResult<()> {
+                unimplemented!()
+            }
+            async fn get_slice_stream(
+                &self,
+                _: &Path,
+                _: Range<usize>,
+            ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+                unimplemented!()
+            }
+            async fn get_all(&self, p: &Path) -> StorageResult<OwnedBytes> {
+                let res = self.inner.get_all(p).await;
+                let gate = (p == self.path)
+                    .then(|| self.get_gate.lock().unwrap().take())
+                    .flatten();
+                if let Some((stx, rrx)) = gate {
+                    let _ = stx.send(());
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rrx).await;
+                }
+                res
+            }
+            async fn delete(&self, p: &Path) -> StorageResult<()> {
+                self.inner.delete(p).await
+            }
+            async fn bulk_delete<'a>(&self, _: &[&'a Path]) -> Result<(), BulkDeleteError> {
+                unimplemented!()
+            }
+            async fn file_num_bytes(&self, p: &Path) -> StorageResult<u64> {
+                self.inner.file_num_bytes(p).await
+            }
+            fn uri(&self) -> &Uri {
+                self.inner.uri()
+            }
+        }
 
         let (index_id, path) = ("test-index", metastore_filepath("test-index"));
         let ram = RamStorage::default();
-        let put_gate = Arc::new(Mutex::new(
-            None::<(Option<bool>, oneshot::Sender<()>, mpsc::Receiver<()>)>,
-        ));
-        let get_gate = Arc::new(Mutex::new(
-            None::<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
-        ));
+        let put_gate = Arc::new(PutGate::default());
+        let get_gate = Arc::new(GetGate::default());
         let index_puts = Arc::new(AtomicUsize::new(0));
-        let mut mock = MockStorage::new();
-        mock.expect_uri().return_const(ram.uri().clone());
-        let (r1, r2, r3, r4) = (ram.clone(), ram.clone(), ram.clone(), ram.clone());
-        let (pg, gg, pc, p1, p2) = (
-            put_gate.clone(),
-            get_gate.clone(),
-            index_puts.clone(),
-            path.clone(),
+        let gated = GatedStorage {
+            inner: ram.clone(),
             path,
-        );
-        mock.expect_file_num_bytes()
-            .returning(move |p| block_on(r1.file_num_bytes(p)));
-        mock.expect_delete()
-            .returning(move |p| block_on(r2.delete(p)));
-        mock.expect_put().returning(move |p, payload| {
-            if p == p1 {
-                pc.fetch_add(1, SeqCst);
-                if let Some((fail, stx, rrx)) = pg.lock().unwrap().take() {
-                    let _ = stx.send(());
-                    let _ = rrx.recv_timeout(Duration::from_secs(5));
-                    if let Some(after_persist) = fail {
-                        if after_persist {
-                            block_on(r3.put(p, payload))?;
-                        }
-                        return Err(StorageErrorKind::Io.with_error(anyhow::anyhow!("put")));
-                    }
-                }
-            }
-            block_on(r3.put(p, payload))
-        });
-        mock.expect_get_all().returning(move |p| {
-            let res = block_on(r4.get_all(p));
-            if p == p2
-                && let Some((stx, rrx)) = gg.lock().unwrap().take()
-            {
-                let _ = stx.send(());
-                let _ = rrx.recv_timeout(Duration::from_secs(5));
-            }
-            res
-        });
+            put_gate: put_gate.clone(),
+            get_gate: get_gate.clone(),
+            index_puts: index_puts.clone(),
+        };
 
-        let storage: Arc<dyn Storage> = Arc::new(DebouncedStorage::new(mock));
+        let storage: Arc<dyn Storage> = Arc::new(DebouncedStorage::new(gated));
         let metastore = FileBackedMetastore::try_new(storage, Some(Duration::from_millis(10)))
             .await
             .unwrap();
@@ -2575,7 +2624,7 @@ mod tests {
             })
         };
         let arm_put = |fail: Option<bool>| {
-            let ((stx, srx), (rtx, rrx)) = (oneshot::channel(), mpsc::channel());
+            let ((stx, srx), (rtx, rrx)) = (oneshot::channel(), oneshot::channel());
             *put_gate.lock().unwrap() = Some((fail, stx, rrx));
             (srx, rtx)
         };
@@ -2611,7 +2660,7 @@ mod tests {
 
         // 3. Failed-PUT recovery + queued writer reload bypasses paused in-flight poll GET.
         stage_split(&metastore, &uid, "split-2").await;
-        let ((gstx, gsrx), (grtx, grrx)) = (oneshot::channel(), mpsc::channel());
+        let ((gstx, gsrx), (grtx, grrx)) = (oneshot::channel(), oneshot::channel());
         *get_gate.lock().unwrap() = Some((gstx, grrx));
         timed(5, gsrx).await.unwrap();
         let old_cache = metastore.index(index_id).await.unwrap();
@@ -2629,7 +2678,7 @@ mod tests {
         drop(old_cache);
 
         timed(2, queued).await;
-        let _ = grtx.send(());
+        assert!(grtx.send(()).is_ok());
         timed(5, async {
             while old_weak.strong_count() > 0 {
                 tokio::task::yield_now().await;
