@@ -88,12 +88,14 @@ pub struct Shard {
     #[prost(enumeration = "ShardState", tag = "8")]
     pub shard_state: i32,
     /// Position up to which indexers have indexed and published the records stored in the shard.
-    /// It is updated asynchronously in a best effort manner by the indexers and indicates the position up to which the log can be safely truncated.
+    /// It is updated asynchronously in a best effort manner by the indexers and indicates the position
+    /// up to which the log can be safely truncated.
     #[prost(message, optional, tag = "9")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_position_inclusive: ::core::option::Option<crate::types::Position>,
     /// A publish token that ensures only one indexer works on a given shard at a time.
-    /// For instance, if an indexer goes rogue, eventually the control plane will detect it and assign the shard to another indexer, which will override the publish token.
+    /// For instance, if an indexer goes rogue, eventually the control plane will detect it and assign the shard to another
+    /// indexer, which will override the publish token.
     #[prost(string, optional, tag = "10")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_token: ::core::option::Option<::prost::alloc::string::String>,

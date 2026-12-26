@@ -26,6 +26,7 @@ In that case, simply mark the PR with the tag [WIP] (standing for work in progre
 3. Install awslocal https://github.com/localstack/awscli-local
 4. Install protoc https://grpc.io/docs/protoc-installation/ (you may need to install the latest binaries rather than your distro's flavor)
 5. Install nextest https://nexte.st/docs/installation/pre-built-binaries/
+6. Install protolint https://github.com/yoheimuta/protolint#installation (`brew install protolint` on macOS)
 
 ### GitHub Codespaces
 
@@ -40,7 +41,9 @@ Run `make test-all` to run all tests.
 * `make test-all` - starts necessary Docker services and runs all tests.
 * `make -k test-all docker-compose-down` - the same as above, but tears down the Docker services after running all the tests.
 * `make fmt` - runs formatter, this command requires the nightly toolchain to be installed by running `rustup toolchain install nightly`.
-* `make fix` - runs formatter and clippy checks as well as removing unused dependencies (requires `cargo install cargo-machete`).
+* `make fix` - runs formatter, clippy, and protolint, applying fixes where possible, then lints the Postgres migrations and checks for unused dependencies (requires `protolint`, `cargo install diesel-guard`, and `cargo install cargo-machete`).
+* `make proto-lint` - lints the Protobuf files with [protolint](https://github.com/yoheimuta/protolint). The rules are configured in `quickwit/.protolint.yaml`. The corresponding CI job is informational and does not block merging.
+* `make proto-fix` - same as above, but also fixes the issues that protolint can fix automatically. This can rename enum values, so review the diff.
 * `make typos` - runs the spellcheck tool over the codebase. (Install by running `cargo install typos-cli`)
 * `make doc` - builds docs.
 * `make docker-compose-up` - starts Docker services.

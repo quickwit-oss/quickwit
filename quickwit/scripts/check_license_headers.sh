@@ -4,7 +4,7 @@ RESULT=0
 
 for file in $(git ls-files | \
     grep "build\|src\|proto" | \
-    grep -e "\.proto\|\.rs\|\.ts" | \
+    grep -e "\.proto$" -e "\.rs\|\.ts" | \
     grep -v "quickwit-proto/protos/third-party" | \
     grep -v "quickwit-proto/src" | \
     grep -v "/codegen/" \

@@ -118,8 +118,8 @@ pub struct ListFieldsResponse {
     #[prost(message, repeated, tag = "1")]
     pub entries: ::prost::alloc::vec::Vec<ListFieldsEntry>,
 }
-/// / Message containing the fields metadata for a split sorted by (name, type) and stored zstd-compressed in the split. Currently duplicate of ListFieldsResponse, but kept
-/// / distinct so they can evolve independently.
+/// / Message containing the fields metadata for a split sorted by (name, type) and stored zstd-compressed in the
+/// / split. Currently duplicate of ListFieldsResponse, but kept distinct so they can evolve independently.
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListFieldsMetadata {
@@ -519,7 +519,8 @@ pub struct SplitIdAndFooterOffsets {
     /// This id is resolved from the index_uri defined in the search_request.
     #[prost(string, tag = "1")]
     pub split_id: ::prost::alloc::string::String,
-    /// The offset of the start of footer in the split bundle. The footer contains the file bundle metadata and the hotcache.
+    /// The offset of the start of footer in the split bundle. The footer contains the file bundle metadata and the
+    /// hotcache.
     #[prost(uint64, tag = "2")]
     pub split_footer_start: u64,
     /// The offset of the end of the footer in split bundle. The footer contains the file bundle metadata and the hotcache.
