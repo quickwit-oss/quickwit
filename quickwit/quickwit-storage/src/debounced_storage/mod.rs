@@ -271,8 +271,8 @@ mod tests {
     ) -> (tokio::task::JoinHandle<OwnedBytes>, oneshot::Sender<()>) {
         let ((stx, srx), (rtx, rrx)) = (oneshot::channel(), oneshot::channel());
         *storage.underlying.get_all_gate.lock().unwrap() = Some((stx, rrx));
-        let s = storage.clone();
-        let task = tokio::spawn(async move { s.get_all(path).await.unwrap() });
+        let storage_clone = storage.clone();
+        let task = tokio::spawn(async move { storage_clone.get_all(path).await.unwrap() });
         timed(5, srx).await.unwrap();
         (task, rtx)
     }
@@ -337,8 +337,9 @@ mod tests {
         let (stale, rel) = gated_get(&storage, path).await;
         let ((ptx, prx), (_rtx, rrx)) = (oneshot::channel(), oneshot::channel());
         *storage.underlying.put_gate.lock().unwrap() = Some((ptx, rrx));
-        let s = storage.clone();
-        let put_task = tokio::spawn(async move { s.put(path, Box::new(b"v3".to_vec())).await });
+        let storage_clone = storage.clone();
+        let put_task =
+            tokio::spawn(async move { storage_clone.put(path, Box::new(b"v3".to_vec())).await });
         timed(5, prx).await.unwrap();
         put_task.abort();
         let _ = timed(5, put_task).await;

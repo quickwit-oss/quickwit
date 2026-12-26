@@ -2467,20 +2467,25 @@ mod tests {
             .expect("timed out")
     }
 
-    async fn stage_split(m: &FileBackedMetastore, uid: &IndexUid, id: &str) {
-        let s = SplitMetadata {
+    async fn stage_split(metastore: &FileBackedMetastore, uid: &IndexUid, id: &str) {
+        let split_metadata = SplitMetadata {
             split_id: id.into(),
             index_uid: uid.clone(),
             ..Default::default()
         };
-        let req = StageSplitsRequest::try_from_split_metadata(uid.clone(), &s).unwrap();
-        m.stage_splits(req).await.unwrap();
+        let req =
+            StageSplitsRequest::try_from_split_metadata(uid.clone(), &split_metadata).unwrap();
+        metastore.stage_splits(req).await.unwrap();
     }
 
-    async fn split_ids(m: &FileBackedMetastore, uid: &IndexUid, st: SplitState) -> Vec<String> {
-        let q = ListSplitsQuery::for_index(uid.clone()).with_split_state(st);
-        let req = ListSplitsRequest::try_from_list_splits_query(&q).unwrap();
-        let splits = m
+    async fn split_ids(
+        metastore: &FileBackedMetastore,
+        uid: &IndexUid,
+        state: SplitState,
+    ) -> Vec<String> {
+        let query = ListSplitsQuery::for_index(uid.clone()).with_split_state(state);
+        let req = ListSplitsRequest::try_from_list_splits_query(&query).unwrap();
+        let splits = metastore
             .list_splits(req)
             .await
             .unwrap()
@@ -2489,7 +2494,7 @@ mod tests {
             .unwrap();
         splits
             .into_iter()
-            .map(|s| s.split_id().to_string())
+            .map(|split| split.split_id().to_string())
             .collect()
     }
 
@@ -2524,8 +2529,8 @@ mod tests {
             async fn check_connectivity(&self) -> anyhow::Result<()> {
                 unimplemented!()
             }
-            async fn put(&self, p: &Path, payload: Box<dyn PutPayload>) -> StorageResult<()> {
-                if p == self.path {
+            async fn put(&self, path: &Path, payload: Box<dyn PutPayload>) -> StorageResult<()> {
+                if path == self.path {
                     self.index_puts.fetch_add(1, SeqCst);
                     let gate = self.put_gate.lock().unwrap().take();
                     if let Some((fail, stx, rrx)) = gate {
@@ -2533,13 +2538,13 @@ mod tests {
                         let _ = tokio::time::timeout(Duration::from_secs(5), rrx).await;
                         if let Some(after_persist) = fail {
                             if after_persist {
-                                self.inner.put(p, payload).await?;
+                                self.inner.put(path, payload).await?;
                             }
                             return Err(StorageErrorKind::Io.with_error(anyhow::anyhow!("put")));
                         }
                     }
                 }
-                self.inner.put(p, payload).await
+                self.inner.put(path, payload).await
             }
             async fn copy_to(&self, _: &Path, _: &mut dyn SendableAsync) -> StorageResult<()> {
                 unimplemented!()
@@ -2562,9 +2567,9 @@ mod tests {
             ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
                 unimplemented!()
             }
-            async fn get_all(&self, p: &Path) -> StorageResult<OwnedBytes> {
-                let res = self.inner.get_all(p).await;
-                let gate = (p == self.path)
+            async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
+                let res = self.inner.get_all(path).await;
+                let gate = (path == self.path)
                     .then(|| self.get_gate.lock().unwrap().take())
                     .flatten();
                 if let Some((stx, rrx)) = gate {
@@ -2573,14 +2578,14 @@ mod tests {
                 }
                 res
             }
-            async fn delete(&self, p: &Path) -> StorageResult<()> {
-                self.inner.delete(p).await
+            async fn delete(&self, path: &Path) -> StorageResult<()> {
+                self.inner.delete(path).await
             }
             async fn bulk_delete<'a>(&self, _: &[&'a Path]) -> Result<(), BulkDeleteError> {
                 unimplemented!()
             }
-            async fn file_num_bytes(&self, p: &Path) -> StorageResult<u64> {
-                self.inner.file_num_bytes(p).await
+            async fn file_num_bytes(&self, path: &Path) -> StorageResult<u64> {
+                self.inner.file_num_bytes(path).await
             }
             fn uri(&self) -> &Uri {
                 self.inner.uri()
@@ -2613,14 +2618,14 @@ mod tests {
             .index_uid()
             .clone();
         let spawn_pub = |id: &str| {
-            let (m, uid, id) = (metastore.clone(), uid.clone(), id.to_string());
+            let (metastore, uid, id) = (metastore.clone(), uid.clone(), id.to_string());
             tokio::spawn(async move {
                 let req = PublishSplitsRequest {
                     index_uid: Some(uid),
                     staged_split_ids: vec![id],
                     ..Default::default()
                 };
-                m.publish_splits(req).await
+                metastore.publish_splits(req).await
             })
         };
         let arm_put = |fail: Option<bool>| {
@@ -2690,8 +2695,8 @@ mod tests {
             vec!["split-3"]
         );
         let persisted = load_index(&ram, index_id).await.unwrap();
-        let q = ListSplitsQuery::for_index(uid.clone()).with_split_state(SplitState::Published);
-        assert_eq!(persisted.list_splits(&q).unwrap().len(), 2);
+        let query = ListSplitsQuery::for_index(uid.clone()).with_split_state(SplitState::Published);
+        assert_eq!(persisted.list_splits(&query).unwrap().len(), 2);
 
         // 4. Failed PUT does not resurrect a concurrently deleted index.
         let (srx, rtx) = arm_put(Some(false));
