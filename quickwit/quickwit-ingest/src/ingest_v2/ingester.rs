@@ -223,6 +223,7 @@ impl Ingester {
         };
         let doc_mapper = get_or_try_build_doc_mapper(
             &mut state.doc_mappers,
+            shard.index_uid().clone(),
             shard.doc_mapping_uid(),
             doc_mapping_json,
         )?;
@@ -1544,11 +1545,9 @@ mod tests {
         let index_uid_1 = IndexUid::for_test("test-index", 1);
         let source_id = SourceId::from("test-source");
 
-        let doc_mapping_uid = DocMappingUid::random();
-        let doc_mapping_json = format!(
-            r#"{{
-                "doc_mapping_uid": "{doc_mapping_uid}"
-            }}"#
+        let doc_mapping_uid = DocMappingUid::default();
+        let mapping = format!(
+            r#"{{"doc_mapping_uid":"{doc_mapping_uid}","mode":"strict","field_mappings":[{{"name":"doc","type":"text"}}]}}"#
         );
         let init_shards_request = InitShardsRequest {
             subrequests: vec![
@@ -1563,7 +1562,7 @@ mod tests {
                         doc_mapping_uid: Some(doc_mapping_uid),
                         ..Default::default()
                     }),
-                    doc_mapping_json: doc_mapping_json.clone(),
+                    doc_mapping_json: mapping.replace("\"doc\"", "\"other\""),
                     validate_docs: true,
                 },
                 InitShardSubrequest {
@@ -1577,7 +1576,7 @@ mod tests {
                         doc_mapping_uid: Some(doc_mapping_uid),
                         ..Default::default()
                     }),
-                    doc_mapping_json,
+                    doc_mapping_json: mapping,
                     validate_docs: true,
                 },
             ],
@@ -1611,7 +1610,7 @@ mod tests {
                     subrequest_id: 0,
                     index_uid: Some(index_uid_0.clone()),
                     source_id: source_id.clone(),
-                    doc_batch: Some(DocBatchV2::for_test([r#"{"doc": "test-doc-010"}"#])),
+                    doc_batch: Some(DocBatchV2::for_test([r#"{"other": "test-doc-010"}"#])),
                     arrival_timestamp_millis: None,
                 },
                 PersistSubrequest {
@@ -1651,6 +1650,7 @@ mod tests {
 
         let state_guard = ingester.state.lock_fully("test").await.unwrap();
         assert_eq!(state_guard.shards.len(), 2);
+        assert_eq!(state_guard.doc_mappers.len(), 2);
 
         let queue_id_01 = queue_id(&index_uid_0, &source_id, &ShardId::from(1));
         let shard_01 = state_guard.shards.get(&queue_id_01).unwrap();
@@ -1660,7 +1660,7 @@ mod tests {
         state_guard.mrecordlog.assert_records_eq(
             &queue_id_01,
             ..,
-            &[(0, [0, 0], r#"{"doc": "test-doc-010"}"#), (1, [0, 1], "")],
+            &[(0, [0, 0], r#"{"other": "test-doc-010"}"#), (1, [0, 1], "")],
         );
 
         let queue_id_11 = queue_id(&index_uid_1, &source_id, &ShardId::from(1));
@@ -3321,8 +3321,9 @@ mod tests {
 
         assert!(state_guard.shards.contains_key(&queue_id_01));
         assert!(state_guard.shards.contains_key(&queue_id_02));
-        assert!(state_guard.doc_mappers.contains_key(&doc_mapping_uid_01));
-        assert!(state_guard.doc_mappers.contains_key(&doc_mapping_uid_02));
+        let doc_mappers = &state_guard.doc_mappers;
+        assert!(doc_mappers.contains_key(&(index_uid.clone(), doc_mapping_uid_01)));
+        assert!(doc_mappers.contains_key(&(index_uid, doc_mapping_uid_02)));
 
         let shard_02 = state_guard.shards.get(&queue_id_02).unwrap();
         shard_02.assert_truncation_position(Position::eof(0u64));

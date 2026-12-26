@@ -23,26 +23,34 @@ use quickwit_doc_mapper::DocMapper;
 use quickwit_proto::ingest::{
     DocBatchV2, IngestV2Error, IngestV2Result, ParseFailure, ParseFailureReason,
 };
-use quickwit_proto::types::{DocMappingUid, DocUid};
+use quickwit_proto::types::{DocMappingUid, DocUid, IndexUid};
 use serde_json_borrow::Value as JsonValue;
 use tracing::{info, instrument};
 
 use crate::DocBatchV2Builder;
 
-/// Attempts to get the doc mapper identified by the given doc mapping UID `doc_mapping_uid` from
-/// the `doc_mappers` cache. If it is not found, it is built from the specified JSON doc mapping
+/// Attempts to get the doc mapper identified by `(index_uid, doc_mapping_uid)` from the
+/// `doc_mappers` cache. If it is not found, it is built from the specified JSON doc mapping
 /// `doc_mapping_json` and inserted into the cache before being returned.
+///
+/// The cache key includes `index_uid` because pre-0.9 index configs deserialize with
+/// `DocMappingUid::default()`, so `doc_mapping_uid` is only unique within an index.
 pub(super) fn get_or_try_build_doc_mapper(
-    doc_mappers: &mut HashMap<DocMappingUid, Weak<DocMapper>>,
+    doc_mappers: &mut HashMap<(IndexUid, DocMappingUid), Weak<DocMapper>>,
+    index_uid: IndexUid,
     doc_mapping_uid: DocMappingUid,
     doc_mapping_json: &str,
 ) -> IngestV2Result<Arc<DocMapper>> {
-    if let Entry::Occupied(occupied) = doc_mappers.entry(doc_mapping_uid) {
-        if let Some(doc_mapper) = occupied.get().upgrade() {
-            return Ok(doc_mapper);
+    let doc_mapper_key = (index_uid, doc_mapping_uid);
+    let doc_mapper_key = match doc_mappers.entry(doc_mapper_key) {
+        Entry::Occupied(occupied) => {
+            if let Some(doc_mapper) = occupied.get().upgrade() {
+                return Ok(doc_mapper);
+            }
+            occupied.remove_entry().0
         }
-        occupied.remove();
-    }
+        Entry::Vacant(vacant) => vacant.into_key(),
+    };
     let doc_mapper = try_build_doc_mapper(doc_mapping_json)?;
 
     if doc_mapper.doc_mapping_uid() != doc_mapping_uid {
@@ -52,8 +60,12 @@ pub(super) fn get_or_try_build_doc_mapper(
         );
         return Err(IngestV2Error::Internal(message));
     }
-    doc_mappers.insert(doc_mapping_uid, Arc::downgrade(&doc_mapper));
-    info!("inserted doc mapper `{doc_mapping_uid}` into cache`");
+    info!(
+        index_uid = %doc_mapper_key.0,
+        doc_mapping_uid = %doc_mapping_uid,
+        "inserted doc mapper into cache"
+    );
+    doc_mappers.insert(doc_mapper_key, Arc::downgrade(&doc_mapper));
 
     Ok(doc_mapper)
 }
@@ -171,7 +183,9 @@ mod tests {
 
     #[test]
     fn test_get_or_try_build_doc_mapper() {
-        let mut doc_mappers: HashMap<DocMappingUid, Weak<DocMapper>> = HashMap::new();
+        let mut doc_mappers: HashMap<(IndexUid, DocMappingUid), Weak<DocMapper>> = HashMap::new();
+        let idx1 = IndexUid::for_test("idx-1", 0);
+        let idx2 = IndexUid::for_test("idx-2", 0);
 
         let doc_mapping_uid = DocMappingUid::random();
         let doc_mapping_json = r#"{
@@ -180,9 +194,13 @@ mod tests {
                 "type": "text"
             }]
         }"#;
-        let error =
-            get_or_try_build_doc_mapper(&mut doc_mappers, doc_mapping_uid, doc_mapping_json)
-                .unwrap_err();
+        let error = get_or_try_build_doc_mapper(
+            &mut doc_mappers,
+            idx1.clone(),
+            doc_mapping_uid,
+            doc_mapping_json,
+        )
+        .unwrap_err();
         assert!(
             matches!(error, IngestV2Error::Internal(message) if message.contains("doc mapping UID mismatch"))
         );
@@ -196,27 +214,42 @@ mod tests {
                 }}]
             }}"#
         );
-        let doc_mapper =
-            get_or_try_build_doc_mapper(&mut doc_mappers, doc_mapping_uid, &doc_mapping_json)
-                .unwrap();
+        let doc_mapper = get_or_try_build_doc_mapper(
+            &mut doc_mappers,
+            idx1.clone(),
+            doc_mapping_uid,
+            &doc_mapping_json,
+        )
+        .unwrap();
         assert_eq!(doc_mappers.len(), 1);
         assert_eq!(doc_mapper.doc_mapping_uid(), doc_mapping_uid);
         assert_eq!(Arc::strong_count(&doc_mapper), 1);
+        let cached =
+            get_or_try_build_doc_mapper(&mut doc_mappers, idx1.clone(), doc_mapping_uid, "");
+        assert!(Arc::ptr_eq(&doc_mapper, &cached.unwrap()));
+        let other = doc_mapping_json.replace("message", "body");
+        let other =
+            get_or_try_build_doc_mapper(&mut doc_mappers, idx2.clone(), doc_mapping_uid, &other)
+                .unwrap();
+        assert_eq!(doc_mappers.len(), 2);
+        assert!(other.schema().get_field("body").is_ok());
 
         drop(doc_mapper);
         assert!(
             doc_mappers
-                .get(&doc_mapping_uid)
+                .get(&(idx1.clone(), doc_mapping_uid))
                 .unwrap()
                 .upgrade()
                 .is_none()
         );
 
-        let error = get_or_try_build_doc_mapper(&mut doc_mappers, doc_mapping_uid, "").unwrap_err();
+        let error =
+            get_or_try_build_doc_mapper(&mut doc_mappers, idx1, doc_mapping_uid, "").unwrap_err();
         assert!(
             matches!(error, IngestV2Error::Internal(message) if message.contains("parse doc mapping"))
         );
-        assert_eq!(doc_mappers.len(), 0);
+        assert_eq!(doc_mappers.len(), 1);
+        assert!(doc_mappers.contains_key(&(idx2, doc_mapping_uid)));
     }
 
     #[test]

@@ -57,7 +57,11 @@ pub(super) struct IngesterState {
 
 pub(super) struct InnerIngesterState {
     pub shards: HashMap<QueueId, IngesterShard>,
-    pub doc_mappers: HashMap<DocMappingUid, Weak<DocMapper>>,
+    /// Weakly cached doc mappers keyed by `(IndexUid, DocMappingUid)`.
+    ///
+    /// Pre-0.9 index configs deserialize with `DocMappingUid::default()`, so `DocMappingUid` alone
+    /// is not unique across indexes.
+    pub doc_mappers: HashMap<(IndexUid, DocMappingUid), Weak<DocMapper>>,
     cluster: Cluster,
     pub wal_capacity_tracker: WalCapacityTracker,
     disk_capacity: ByteSize,
@@ -609,9 +613,14 @@ impl FullyLockedIngesterState<'_> {
                         // the lock.
                         if Arc::strong_count(&doc_mapper) == 1 {
                             let doc_mapping_uid = doc_mapper.doc_mapping_uid();
+                            let doc_mapper_key = (shard.index_uid, doc_mapping_uid);
 
-                            if self.doc_mappers.remove(&doc_mapping_uid).is_some() {
-                                info!("evicted doc mapper `{doc_mapping_uid}` from cache`");
+                            if self.doc_mappers.remove(&doc_mapper_key).is_some() {
+                                info!(
+                                    index_uid = %doc_mapper_key.0,
+                                    doc_mapping_uid = %doc_mapping_uid,
+                                    "evicted doc mapper from cache"
+                                );
                             }
                         }
                     }
@@ -1247,5 +1256,27 @@ mod tests {
                 .truncation_position_inclusive,
             Position::eof(1u64)
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_shard_evicts_only_matching_index_doc_mapper() {
+        let (_temp_dir, state) = IngesterState::for_test(test_cluster().await).await;
+        let mut guard = state.lock_fully("test").await.unwrap();
+        let uid = DocMappingUid::default();
+        let json = format!(r#"{{"doc_mapping_uid":"{uid}"}}"#);
+        let idx1 = IndexUid::for_test("idx-1", 0);
+        let idx2 = IndexUid::for_test("idx-2", 0);
+        for idx in [&idx1, &idx2] {
+            let mapper = super::super::doc_mapper::try_build_doc_mapper(&json).unwrap();
+            let weak = Arc::downgrade(&mapper);
+            guard.doc_mappers.insert((idx.clone(), uid), weak);
+            let mut shard = open_shard(idx.clone(), "src".into(), ShardId::from(1));
+            shard.doc_mapper_opt = Some(mapper);
+            guard.shards.insert(shard.queue_id(), shard);
+        }
+        let q1 = queue_id(&idx1, "src", &ShardId::from(1));
+        guard.delete_shard(&q1, "test").await;
+        assert!(!guard.doc_mappers.contains_key(&(idx1, uid)));
+        assert!(guard.doc_mappers.contains_key(&(idx2, uid)));
     }
 }
