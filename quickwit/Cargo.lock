@@ -529,6 +529,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-rds"
+version = "1.156.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f2cde7bbb99ee0ddc046de71f7c79661142523341da0d7506e716e7a577f3d6"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-sigv4",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "aws-sdk-s3"
 version = "1.154.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7999,6 +8027,8 @@ version = "0.9.3"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-config",
+ "aws-sdk-rds",
  "bytes",
  "bytesize",
  "dotenvy",
@@ -8009,6 +8039,8 @@ dependencies = [
  "md5",
  "mockall",
  "ouroboros",
+ "percent-encoding",
+ "quickwit-aws",
  "quickwit-common",
  "quickwit-config",
  "quickwit-doc-mapper",
