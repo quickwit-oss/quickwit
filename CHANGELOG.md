@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - (Jaeger) Query resource attributes when Jaeger request carries tags
+- (Jaeger) The REST API derives process IDs from both the service name and the process tags, so processes of the same service with different tags (e.g. different hosts) are no longer merged (#4314)
 - Azure Blob Storage: workload identity no longer fails 24 hours after start, since `azure_identity` 1.0 re-reads the projected service account token (#6672)
 - A source whose VRL transform no longer compiles, for example after a VRL upgrade, no longer makes its index metadata unreadable, which failed index listing and control plane startup. Transforms are compiled when a source is created or updated and when its indexing pipeline starts
 

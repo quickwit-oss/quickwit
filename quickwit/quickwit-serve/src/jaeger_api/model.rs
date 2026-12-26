@@ -86,32 +86,31 @@ impl JaegerTrace {
         }
     }
 
-    /// Processes a collection of spans, updating the `process_id` field based on the unique
-    /// `service_name` values. The function uses an accumulator (`acc`) to keep track of
-    /// processed `JaegerProcess` objects and assigns a new key to each unique `service_name` value.
+    /// Assigns a `process_id` to each span and returns the map of unique processes, keyed by
+    /// process ID. Two spans share a process ID if and only if their processes have the same
+    /// service name and the same tags.
     /// The logic has been replicated from
     /// <https://github.com/jaegertracing/jaeger/blob/995231c42cadd70bce2bbbf02579e33f6e6329c8/model/converter/json/process_hashtable.go#L37>
-    /// TODO: use also tags to identify processes.
     fn build_process_map(spans: &mut [JaegerSpan]) -> HashMap<String, JaegerProcess> {
-        let mut service_name_to_process_id: HashMap<String, String> = HashMap::new();
+        let mut service_name_to_process_ids: HashMap<String, Vec<String>> = HashMap::new();
         let mut process_map: HashMap<String, JaegerProcess> = HashMap::new();
-        let mut process_counter: i32 = 0;
         for span in spans.iter_mut() {
             let Some(current_process) = span.process.as_mut() else {
                 continue;
             };
-            if let Some(process_id) = service_name_to_process_id.get(&current_process.service_name)
-            {
+            let process_ids = service_name_to_process_ids
+                .entry(current_process.service_name.clone())
+                .or_default();
+            let existing_process_id = process_ids
+                .iter()
+                .find(|process_id| process_map[*process_id].tags == current_process.tags);
+            if let Some(process_id) = existing_process_id {
                 span.process_id = Some(process_id.clone());
             } else {
-                process_counter += 1;
-                current_process.key = format!("p{process_counter}");
+                current_process.key = format!("p{}", process_map.len() + 1);
                 span.process_id = Some(current_process.key.clone());
+                process_ids.push(current_process.key.clone());
                 process_map.insert(current_process.key.clone(), current_process.clone());
-                service_name_to_process_id.insert(
-                    current_process.service_name.clone(),
-                    current_process.key.clone(),
-                );
             }
         }
         process_map
@@ -341,7 +340,7 @@ fn convert_duration_to_microsecs(duration: Duration) -> i64 {
 mod tests {
     use quickwit_proto::jaeger::api_v2::Log;
 
-    use crate::jaeger_api::model::{JaegerSpan, build_jaeger_traces};
+    use crate::jaeger_api::model::{JaegerSpan, JaegerTrace, build_jaeger_traces};
 
     #[test]
     fn test_convert_grpc_jaeger_spans_into_jaeger_ui_model() {
@@ -355,6 +354,50 @@ mod tests {
         let traces = build_jaeger_traces(jaeger_spans).unwrap();
         let trace_json: serde_json::Value = serde_json::to_value(traces[0].clone()).unwrap();
         assert_json_diff::assert_json_eq!(expected_jaeger_trace, trace_json);
+    }
+
+    #[test]
+    fn test_build_process_map_uses_service_name_and_tags() {
+        let process_tag = |value: &str| quickwit_proto::jaeger::api_v2::KeyValue {
+            key: "hostname".to_string(),
+            v_type: 0,
+            v_str: value.to_string(),
+            ..Default::default()
+        };
+        let span = |span_id: u8, service_name: &str, tags| {
+            let grpc_span = quickwit_proto::jaeger::api_v2::Span {
+                trace_id: vec![1],
+                span_id: vec![span_id],
+                process: Some(quickwit_proto::jaeger::api_v2::Process {
+                    service_name: service_name.to_string(),
+                    tags,
+                }),
+                ..Default::default()
+            };
+            JaegerSpan::try_from(grpc_span).unwrap()
+        };
+        let mut spans = vec![
+            span(1, "service-x", vec![process_tag("host-a")]),
+            span(2, "service-x", vec![process_tag("host-b")]),
+            span(3, "service-x", vec![process_tag("host-a")]),
+            span(4, "service-y", vec![process_tag("host-a")]),
+            span(5, "service-x", Vec::new()),
+            span(6, "service-x", Vec::new()),
+        ];
+        let processes = JaegerTrace::build_process_map(&mut spans);
+        let process_ids: Vec<&str> = spans
+            .iter()
+            .map(|span| span.process_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(process_ids, ["p1", "p2", "p1", "p3", "p4", "p4"]);
+        assert_eq!(processes.len(), 4);
+        for (process_id, span_idx) in [("p1", 0), ("p2", 1), ("p3", 3), ("p4", 4)] {
+            let process = &processes[process_id];
+            let span_process = spans[span_idx].process.as_ref().unwrap();
+            assert_eq!(process.key, process_id);
+            assert_eq!(process.service_name, span_process.service_name);
+            assert_eq!(process.tags, span_process.tags);
+        }
     }
 
     fn get_jaeger_ui_trace_filepath() -> String {
