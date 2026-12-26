@@ -21,6 +21,7 @@ use std::time::Duration;
 use std::{fmt, io};
 
 use async_trait::async_trait;
+use bytesize::ByteSize;
 use futures::AsyncWriteExt as FuturesAsyncWriteExt;
 use opendal::Operator;
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
@@ -42,6 +43,7 @@ use crate::{
 const GCS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(3);
 const GCS_READ_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const GCS_WRITE_IO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const GCS_TARGET_PART_NUM_BYTES: ByteSize = ByteSize::gib(1);
 
 struct OpendalAsyncRead<R: AsyncRead + Send + Unpin> {
     read: R,
@@ -115,8 +117,16 @@ impl OpendalStorage {
             uri,
             op_read,
             op_write,
-            // limits are the same as on S3
-            multipart_policy: MultiPartPolicy::default(),
+            // OpenDAL buffers each multipart chunk in memory before issuing the HTTP upload
+            // request (unlike S3, which streams parts directly). Cap part size at 1 GiB (down
+            // from the 5 GiB default) to bound per-upload RAM without multiplying PUT requests,
+            // and align `multipart_threshold_num_bytes` so `part_num_bytes(len) <= len` holds
+            // and uploads below 1 GiB stay single-part.
+            multipart_policy: MultiPartPolicy {
+                target_part_num_bytes: GCS_TARGET_PART_NUM_BYTES,
+                multipart_threshold_num_bytes: GCS_TARGET_PART_NUM_BYTES,
+                ..MultiPartPolicy::default()
+            },
         }
     }
 
@@ -628,5 +638,30 @@ mod tests {
             err.to_string().contains("timeout"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_gcs_default_multipart_part_size() {
+        let cfg = opendal::services::Gcs::default()
+            .bucket("quickwit-test-bucket")
+            .endpoint("http://127.0.0.1:1")
+            .skip_signature()
+            .disable_config_load()
+            .disable_vm_metadata();
+        let storage = OpendalStorage::new_google_cloud_storage(
+            Uri::for_test("gs://quickwit-test-bucket"),
+            cfg,
+        )
+        .unwrap();
+        let policy = &storage.multipart_policy;
+        assert_eq!(policy.target_part_num_bytes, ByteSize::gib(1));
+        assert_eq!(policy.multipart_threshold_num_bytes, ByteSize::gib(1));
+        for (len, expected) in [
+            (ByteSize::mib(512), ByteSize::mib(512)),
+            (ByteSize::gib(1), ByteSize::gib(1)),
+            (ByteSize::gib(2), ByteSize::gib(1)),
+        ] {
+            assert_eq!(policy.part_num_bytes(len.as_u64()), expected.as_u64());
+        }
     }
 }
