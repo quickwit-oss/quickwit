@@ -139,9 +139,55 @@ pub struct RegexTokenizerOption {
 
 #[cfg(test)]
 mod tests {
-    use super::{NgramTokenizerOption, TokenizerType};
+    use super::{NgramTokenizerOption, TokenizerConfig, TokenizerType, analyze_text};
     use crate::TokenizerEntry;
     use crate::doc_mapper::RegexTokenizerOption;
+
+    fn analyze_tokens(tokenizer_config_json: &str, text: &str) -> Vec<String> {
+        let tokenizer_config: TokenizerConfig =
+            serde_json::from_str(tokenizer_config_json).unwrap();
+        analyze_text(text, &tokenizer_config)
+            .unwrap()
+            .into_iter()
+            .map(|token| token.text)
+            .collect()
+    }
+
+    #[test]
+    fn test_analyze_text_documented_examples() {
+        assert_eq!(
+            analyze_tokens(
+                r#"{"type": "ngram", "min_gram": 2, "max_gram": 3, "filters": ["lower_caser"]}"#,
+                "Logs"
+            ),
+            ["lo", "log", "og", "ogs", "gs"]
+        );
+        assert_eq!(
+            analyze_tokens(
+                r#"{"type": "ngram", "min_gram": 2, "max_gram": 4, "prefix_only": true}"#,
+                "Search"
+            ),
+            ["Se", "Sea", "Sear"]
+        );
+        assert_eq!(
+            analyze_tokens(
+                r#"{"type": "regex", "pattern": "[^/]+"}"#,
+                "/api/v1/indexes"
+            ),
+            ["api", "v1", "indexes"]
+        );
+        assert_eq!(
+            analyze_tokens(r#"{"type": "source_code"}"#, "PigCaféFactory2"),
+            ["Pig", "Café", "Factory", "2"]
+        );
+        assert_eq!(
+            analyze_tokens(
+                r#"{"type": "simple", "filters": ["ascii_folding"]}"#,
+                "Crème Brûlée"
+            ),
+            ["Creme", "Brulee"]
+        );
+    }
 
     #[test]
     fn test_deserialize_tokenizer_entry() {

@@ -96,6 +96,7 @@ The doc mapping defines how a document and the fields it contains are stored and
 | `timestamp_field`      | Timestamp field* used for sharding documents in splits. The field has to be of type `datetime`. [Learn more about time sharding](./../overview/architecture.md).  | `None` |
 | `partition_key`   |  If set, quickwit will route documents into different splits depending on the field name declared as the `partition_key`. | `null` |
 | `max_num_partitions`  | Limits the number of splits created through partitioning. (See [Partitioning](../overview/concepts/querying.md#partitioning))  |    `200` |
+| `tokenizers` | Collection of custom tokenizers that fields of this index can use, in addition to the built-in ones. (See [custom tokenizers](#custom-tokenizers)) | `[]` |
 | `index_field_presence` | `exists` queries are enabled automatically for fast fields. To enable it for all other fields set this parameter to `true`. Enabling it can have a significant CPU-cost on indexing.  |  false |
 
 *: tags fields and timestamp field are expressed as a path from the root of the JSON object to the given field. If a field name contains a `.` character, it needs to be escaped with a `\` character.
@@ -132,7 +133,7 @@ fast:
 | `description` | Optional description for the field. | `None` |
 | `stored`    | Whether value is stored in the document store | `true` |
 | `indexed`   | Whether value should be indexed so it can be searched | `true` |
-| `tokenizer` | Name of the `Tokenizer`. ([See tokenizers](#description-of-available-tokenizers)) for a list of available tokenizers.  | `default` |
+| `tokenizer` | Name of the `Tokenizer`: a built-in tokenizer ([see the list of available tokenizers](#description-of-available-tokenizers)) or a [custom tokenizer](#custom-tokenizers) declared in the doc mapping. | `default` |
 | `record`    | Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `fieldnorms` | Whether to store fieldnorms for the field. Fieldnorms are required to calculate the BM25 Score of the document. | `false` |
 | `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. The codec of the fast field can be configured via `codec: plain` ([See fast field codecs](#description-of-available-fast-field-codecs)). | `false` |
@@ -162,10 +163,14 @@ fast:
 | `raw`         | Does not process nor tokenize text. Filters out tokens larger than 255 bytes. This is similar to the `keyword` type in Elasticsearch. |
 | `raw_lowercase` | Does not tokenize text, but lowercase it. Filters out tokens larger than 255 bytes.  |
 | `default`     | Chops the text on according to whitespace and punctuation, removes tokens that are too long, and converts to lowercase. Filters out tokens larger than 255 bytes. |
-| `en_stem`     | Like `default`, but also applies stemming on the resulting tokens. Filters out tokens larger than 255 bytes.  |
 | `whitespace`  | Chops the text on according to whitespace only. Doesn't remove long tokens or converts to lowercase. |
 | `chinese_compatible` |  Chop between each CJK character in addition to what `default` does. Should be used with `record: position` to be able to properly search |
 | `lowercase`   | Applies a lowercase transformation on the text. It does not tokenize the text. |
+| `source_code_default` | Splits identifiers on case changes, digits, and punctuation, as used in code (`camelCase`, `PascalCase`, `snake_case`): `RPCResult` gives `rpc` and `result`. Then lowercases and removes accents (`Café` gives `cafe`). Filters out tokens larger than 255 bytes. |
+| `source_code_with_hex` | Like `source_code_default`, but keeps runs of hexadecimal characters as one token: the trace ID `4bf92f3577b34da6a3ce929d0e0e4736` stays whole instead of being split into `4`, `bf`, `92`, and so on. Hyphens still split a UUID into groups, and a group that mixes letter cases, such as `Fa63bbbf`, can split further. |
+| `datadog`, `unicode_segmenter` | Splits at Unicode word boundaries, lowercases tokens, and applies the 255-byte token-length limit. Unlike `default`, it keeps words with inner punctuation such as `can't` or `3.14` as one token. |
+
+If none of these tokenizers fits your data, you can declare your own in the doc mapping. See [custom tokenizers](#custom-tokenizers).
 
 ##### Description of available normalizers
 
@@ -393,7 +398,7 @@ Stored primitive types are inferred from the JSON value types using the followin
 | `stored`    | Whether value is stored in the document store | `true` |
 | `indexed`   | Whether value is indexed | `true` |
 | `fast`     | Whether value is stored in a fast field. The default behaviour for text in the JSON is to store the text unchanged. A normalizer can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. | `false` |
-| `tokenizer` | **Only affects strings in the json object**. Name of the `Tokenizer`, choices between `raw`, `default`, `en_stem` and `chinese_compatible` | `raw` |
+| `tokenizer` | **Only affects strings in the json object**. Name of the `Tokenizer`: a [built-in tokenizer](#description-of-available-tokenizers) or a [custom tokenizer](#custom-tokenizers). | `raw` |
 | `record`    | **Only affects strings in the json object**. Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `expand_dots`    | If true, json keys containing a `.` should be expanded. For instance, if `expand_dots` is set to true, `{"k8s.node.id": "node-2"}` will be indexed as if it was `{"k8s": {"node": {"id": "node2"}}}`. The benefit is that escaping the `.` will not be required at query time. In other words, `k8s.node.id:node2` will match the document. This does not impact the way the document is stored.  | `true` |
 
@@ -522,6 +527,79 @@ plan:
 - add ip (at index time, convert to single token; at search time, emit both tokenized and "raw" version of the ip)
 - allow optionally indexing json path (how do we tokenize it? split at each dot, or not?)
 -->
+
+### Custom tokenizers
+
+When the [built-in tokenizers](#description-of-available-tokenizers) don't fit your data, you can declare custom tokenizers in the `tokenizers` section of the doc mapping, then refer to them by name in the `tokenizer` parameter of `text`, `json`, and `concatenate` fields, or of the [dynamic mapping](#dynamic-mapping).
+
+A custom tokenizer is made of a tokenizer type, which splits the text into tokens, and an optional list of token filters, which are applied to each token in order.
+
+```yaml
+doc_mapping:
+  tokenizers:
+    - name: autocomplete
+      type: ngram
+      min_gram: 2
+      max_gram: 10
+      prefix_only: true
+      filters:
+        - lower_caser
+    - name: url_path
+      type: regex
+      pattern: "[^/]+"
+    - name: folded_text
+      type: simple
+      filters:
+        - remove_long
+        - lower_caser
+        - ascii_folding
+  field_mappings:
+    - name: title
+      type: text
+      tokenizer: autocomplete
+    - name: request_path
+      type: text
+      tokenizer: url_path
+    - name: body
+      type: text
+      tokenizer: folded_text
+      record: position
+```
+
+**Parameters for a custom tokenizer**
+
+| Variable  | Description | Default value |
+| --------- | ----------- | ------------- |
+| `name`    | Name of the tokenizer, used in the `tokenizer` parameter of fields. It must be unique and different from the names of the built-in tokenizers. | _required_ |
+| `type`    | Tokenizer type: `simple`, `source_code`, `ngram`, or `regex`. ([See tokenizer types](#custom-tokenizer-types)) | _required_ |
+| `filters` | List of token filters applied to each token, in the given order. ([See token filters](#token-filters)) | `[]` |
+
+Unlike most built-in tokenizers, a custom tokenizer has no filters by default: tokens are not lowercased unless you add the `lower_caser` filter. Without the `remove_long` filter, tokens larger than 255 bytes are kept, but tokens larger than 65,530 bytes are still dropped at indexing time. The [analyze API](../reference/rest-api.md#analyze-api) returns those tokens anyway.
+
+#### Custom tokenizer types
+
+| Type          | Description | Options |
+| ------------- | ----------- | ------- |
+| `simple`      | Splits the text on whitespace and punctuation. With the `remove_long` and `lower_caser` filters, it is equivalent to the `default` tokenizer. | None |
+| `source_code` | Splits the text on whitespace and punctuation, and splits identifiers on case changes and digits: `PigCaféFactory2` gives `Pig`, `Café`, `Factory`, `2`. With the `remove_long`, `lower_caser`, and `ascii_folding` filters, it is equivalent to the `source_code_default` tokenizer. | None |
+| `ngram`       | Emits all the substrings of the text that have between `min_gram` and `max_gram` characters. The text is not split on whitespace first, so this type is best suited to short values such as names or identifiers. With `min_gram: 2`, `max_gram: 3` and the `lower_caser` filter, `Logs` gives `lo`, `log`, `og`, `ogs`, `gs`. | `min_gram` (required), `max_gram` (required, greater than or equal to `min_gram`), `prefix_only` (default `false`): only emit the n-grams that start at the beginning of the text, so `Search` with `min_gram: 2` and `max_gram: 4` gives `Se`, `Sea`, `Sear`. |
+| `regex`       | Emits each match of a regular expression as a token. Tokenization stops at the first empty match, so avoid patterns that can match an empty string: with `\w*`, `foo bar` only gives `foo`. The parts of the text that don't match are dropped: with the pattern `[^/]+`, `/api/v1/indexes` gives `api`, `v1`, `indexes`. The pattern uses the [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax). | `pattern` (required) |
+
+#### Token filters
+
+| Filter          | Description |
+| --------------- | ----------- |
+| `remove_long`   | Removes tokens larger than 255 bytes. |
+| `lower_caser`   | Converts tokens to lowercase. |
+| `ascii_folding` | Converts alphabetic, numeric, and symbolic characters that are not in the Basic Latin Unicode block into their ASCII equivalent, if one exists: `Crème Brûlée` gives `Creme Brulee`. |
+
+Keep in mind that:
+- An invalid configuration, such as an unknown filter, an `ngram` tokenizer with `min_gram` greater than `max_gram`, or an invalid regular expression, is rejected when the index is created or updated.
+- At query time, if the field tokenizer has the `lower_caser` filter, Quickwit lowercases the literal parts of wildcard queries and makes regex queries case-insensitive by prefixing them with `(?i)`, unless the pattern already starts with the case-insensitive flag, as in `(?i)` or `(?is)`. String range queries run on the fast field, so their bounds follow the fast field normalizer (for example `fast: {normalizer: lowercase}`), not the tokenizer.
+- Custom tokenizers can't be used as fast field normalizers.
+- When you update the doc mapping of an existing index, you can add custom tokenizers, but you can't remove or modify the existing ones: the update is rejected. To change a tokenizer, keep the old definition, add the new one under a new name, and switch the field to it. The new tokenizer only applies to new splits. See [updating the doc mapping](../reference/updating-mapper.md).
+
+You can check how a tokenizer configuration splits a text with the [analyze API](../reference/rest-api.md#analyze-api), without creating an index.
 
 ### Mode
 
