@@ -21,6 +21,7 @@ http = { workspace = true }
 itertools = { workspace = true }
 mockall = { workspace = true, optional = true }
 ouroboros = { workspace = true }
+percent-encoding = { workspace = true, optional = true }
 rand = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
@@ -35,6 +36,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"], optional = true }
 tower = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true, features = ["serde"] }
@@ -56,7 +58,6 @@ futures = { workspace = true }
 hyper-util = { workspace = true }
 md5 = { workspace = true }
 mockall = { workspace = true }
-percent-encoding = { workspace = true }
 rand = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
@@ -74,10 +75,12 @@ ci-test = []
 postgres = [
   "aws-config",
   "aws-sdk-rds",
+  "percent-encoding",
   "quickwit-aws",
   "quickwit-proto/postgres",
   "sea-query",
   "sea-query-sqlx",
   "sqlx",
+  "tokio-util",
 ]
 testsuite = ["mockall", "tempfile", "quickwit-config/testsuite"]

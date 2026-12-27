@@ -79,8 +79,12 @@ pub(super) async fn establish_connection(
         // this isn't a security mechanism, only a safeguard against involontary missuse
         connect_options = connect_options.options([("default_transaction_read_only", "on")]);
     }
-    if auth_mode == PostgresAuthMode::AwsIam {
-        connect_options = aws_iam::with_auth_token(connect_options, get_aws_config().await)
+    let aws_config_opt = match auth_mode {
+        PostgresAuthMode::Password => None,
+        PostgresAuthMode::AwsIam => Some(get_aws_config().await),
+    };
+    if let Some(aws_config) = aws_config_opt {
+        connect_options = aws_iam::with_auth_token(connect_options, aws_config)
             .await
             .map_err(|error| {
                 error!(connection_uri=%connection_uri, error=?error, "failed to create AWS IAM database token");
@@ -98,11 +102,14 @@ pub(super) async fn establish_connection(
                 message: error.to_string(),
             }
         })?;
-    if auth_mode == PostgresAuthMode::AwsIam {
-        let aws_config = get_aws_config().await.clone();
-        aws_iam::spawn_auth_token_refresh(sqlx_pool.clone(), connect_options, aws_config);
-    }
-    Ok(TrackedPool::new(sqlx_pool, metastore_kind))
+    let auth_token_refresh_handle = aws_config_opt.map(|aws_config| {
+        aws_iam::spawn_auth_token_refresh(sqlx_pool.clone(), connect_options, aws_config.clone())
+    });
+    Ok(TrackedPool::new(
+        sqlx_pool,
+        metastore_kind,
+        auth_token_refresh_handle,
+    ))
 }
 
 /// Extends an existing SQL string with the generated filter range appended to the query.
