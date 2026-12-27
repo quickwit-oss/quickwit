@@ -12,6 +12,8 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+aws-config = { workspace = true, optional = true }
+aws-sdk-rds = { workspace = true, optional = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 futures = { workspace = true }
@@ -19,6 +21,7 @@ http = { workspace = true }
 itertools = { workspace = true }
 mockall = { workspace = true, optional = true }
 ouroboros = { workspace = true }
+percent-encoding = { workspace = true, optional = true }
 rand = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
@@ -33,12 +36,14 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"], optional = true }
 tower = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true, features = ["serde"] }
 uuid = { workspace = true }
 utoipa = { workspace = true }
 
+quickwit-aws = { workspace = true, optional = true }
 quickwit-common = { workspace = true }
 quickwit-metrics = { workspace = true }
 quickwit-config = { workspace = true }
@@ -56,6 +61,7 @@ mockall = { workspace = true }
 rand = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 
 quickwit-common = { workspace = true, features = ["testsuite"] }
@@ -66,5 +72,15 @@ quickwit-storage = { workspace = true, features = ["testsuite"] }
 
 [features]
 ci-test = []
-postgres = ["quickwit-proto/postgres", "sea-query", "sea-query-sqlx", "sqlx"]
+postgres = [
+  "aws-config",
+  "aws-sdk-rds",
+  "percent-encoding",
+  "quickwit-aws",
+  "quickwit-proto/postgres",
+  "sea-query",
+  "sea-query-sqlx",
+  "sqlx",
+  "tokio-util",
+]
 testsuite = ["mockall", "tempfile", "quickwit-config/testsuite"]

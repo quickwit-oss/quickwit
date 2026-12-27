@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use quickwit_metrics::{Gauge, GaugeGuard, gauge, labels};
@@ -20,6 +22,7 @@ use sqlx::pool::maybe::MaybePoolConnection;
 use sqlx::{
     Acquire, Database, Describe, Either, Error, Execute, Executor, Pool, Postgres, Transaction,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 use super::metrics::{
     ACQUIRE_CONNECTIONS, ACTIVE_CONNECTIONS, IDLE_CONNECTIONS, MAX_CONNECTIONS, MetastoreKind,
@@ -49,10 +52,16 @@ impl TrackedPoolMetrics {
 pub(super) struct TrackedPool<DB: Database> {
     inner_pool: Pool<DB>,
     metrics: TrackedPoolMetrics,
+    // The task holds a handle to the pool, so the pool only closes if the task stops with it.
+    _auth_token_refresh_handle: Option<Arc<AbortOnDropHandle<()>>>,
 }
 
 impl TrackedPool<Postgres> {
-    pub fn new(inner_pool: Pool<Postgres>, kind: MetastoreKind) -> Self {
+    pub fn new(
+        inner_pool: Pool<Postgres>,
+        kind: MetastoreKind,
+        auth_token_refresh_handle: Option<AbortOnDropHandle<()>>,
+    ) -> Self {
         let metrics = TrackedPoolMetrics::new(kind);
         metrics
             .max_connections
@@ -60,6 +69,7 @@ impl TrackedPool<Postgres> {
         Self {
             inner_pool,
             metrics,
+            _auth_token_refresh_handle: auth_token_refresh_handle.map(Arc::new),
         }
     }
 }
@@ -69,6 +79,7 @@ impl<DB: Database> Clone for TrackedPool<DB> {
         Self {
             inner_pool: self.inner_pool.clone(),
             metrics: self.metrics.clone(),
+            _auth_token_refresh_handle: self._auth_token_refresh_handle.clone(),
         }
     }
 }

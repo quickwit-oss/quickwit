@@ -214,6 +214,7 @@ File-backed metastore doesn't have any node level configuration. You can configu
 
 | Property | Description | Default value |
 | --- | --- | --- |
+| `auth_mode` | How Quickwit signs in to PostgreSQL: `password` uses the password in the metastore URI, and `aws_iam` uses [AWS IAM database authentication](./metastore-config.md#aws-iam-authentication). | `password` |
 | `min_connections` | Minimum number of connections to maintain in the pool at all times. Must be less than or equal to `max_connections`. | `0` |
 | `max_connections` | Maximum number of connections to maintain in the pool. | `10` |
 | `acquire_connection_timeout` | Maximum amount of time to spend waiting for an available connection before aborting a query. | `10s` |

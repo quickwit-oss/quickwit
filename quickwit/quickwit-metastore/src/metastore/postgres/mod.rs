@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod aws_iam;
 mod error;
 mod factory;
 mod metastore;

@@ -17,7 +17,9 @@ use std::ops::Bound;
 use std::str::FromStr;
 use std::time::Duration;
 
+use quickwit_aws::get_aws_config;
 use quickwit_common::uri::Uri;
+use quickwit_config::PostgresAuthMode;
 use quickwit_proto::metastore::{MetastoreError, MetastoreResult};
 use quickwit_proto::types::SplitId;
 use sea_query::{ArrayType, Expr, ExprTrait, Func, Order, SelectStatement, Value, any};
@@ -26,6 +28,7 @@ use sqlx::{ConnectOptions, Postgres};
 use tracing::error;
 use tracing::log::LevelFilter;
 
+use super::aws_iam;
 use super::metrics::MetastoreKind;
 use super::model::{Splits, ToTimestampFunc};
 use super::pool::TrackedPool;
@@ -35,6 +38,7 @@ use crate::{ListSplitsQuery, SplitMaturity, SplitMetadata};
 
 pub(super) struct PostgresqlConnectionOptions<'a> {
     pub(super) connection_uri: &'a Uri,
+    pub(super) auth_mode: PostgresAuthMode,
     pub(super) min_connections: usize,
     pub(super) max_connections: usize,
     pub(super) acquire_timeout: Duration,
@@ -50,6 +54,7 @@ pub(super) async fn establish_connection(
 ) -> MetastoreResult<TrackedPool<Postgres>> {
     let PostgresqlConnectionOptions {
         connection_uri,
+        auth_mode,
         min_connections,
         max_connections,
         acquire_timeout,
@@ -74,8 +79,22 @@ pub(super) async fn establish_connection(
         // this isn't a security mechanism, only a safeguard against involontary missuse
         connect_options = connect_options.options([("default_transaction_read_only", "on")]);
     }
+    let aws_config_opt = match auth_mode {
+        PostgresAuthMode::Password => None,
+        PostgresAuthMode::AwsIam => Some(get_aws_config().await),
+    };
+    if let Some(aws_config) = aws_config_opt {
+        connect_options = aws_iam::with_auth_token(connect_options, aws_config)
+            .await
+            .map_err(|error| {
+                error!(connection_uri=%connection_uri, error=?error, "failed to create AWS IAM database token");
+                MetastoreError::Connection {
+                    message: format!("failed to create AWS IAM database token: {error}"),
+                }
+            })?;
+    }
     let sqlx_pool = pool_options
-        .connect_with(connect_options)
+        .connect_with(connect_options.clone())
         .await
         .map_err(|error| {
             error!(connection_uri=%connection_uri, error=?error, "failed to establish connection to database");
@@ -83,7 +102,14 @@ pub(super) async fn establish_connection(
                 message: error.to_string(),
             }
         })?;
-    Ok(TrackedPool::new(sqlx_pool, metastore_kind))
+    let auth_token_refresh_handle = aws_config_opt.map(|aws_config| {
+        aws_iam::spawn_auth_token_refresh(sqlx_pool.clone(), connect_options, aws_config.clone())
+    });
+    Ok(TrackedPool::new(
+        sqlx_pool,
+        metastore_kind,
+        auth_token_refresh_handle,
+    ))
 }
 
 /// Extends an existing SQL string with the generated filter range appended to the query.

@@ -156,9 +156,22 @@ impl From<PostgresMetastoreConfig> for MetastoreConfig {
     }
 }
 
+/// How Quickwit signs in to PostgreSQL.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresAuthMode {
+    /// Uses the password from the connection URI, if any.
+    #[default]
+    Password,
+    /// Uses AWS IAM database authentication, for Amazon RDS and Aurora.
+    AwsIam,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresMetastoreConfig {
+    #[serde(default)]
+    pub auth_mode: PostgresAuthMode,
     #[serde(default = "PostgresMetastoreConfig::default_min_connections")]
     pub min_connections: usize,
     #[serde(
@@ -177,6 +190,7 @@ pub struct PostgresMetastoreConfig {
 impl Default for PostgresMetastoreConfig {
     fn default() -> Self {
         Self {
+            auth_mode: PostgresAuthMode::default(),
             min_connections: Self::default_min_connections(),
             max_connections: Self::default_max_connections(),
             acquire_connection_timeout: Self::default_acquire_connection_timeout(),
@@ -353,6 +367,7 @@ mod tests {
         }
         {
             let pg_metastore_config_yaml = r#"
+                auth_mode: aws_iam
                 min_connections: 6
                 max_connections: 12
                 acquire_connection_timeout: 500ms
@@ -363,6 +378,7 @@ mod tests {
                 serde_yaml::from_str(pg_metastore_config_yaml).unwrap();
 
             let expected_pg_metastore_config = PostgresMetastoreConfig {
+                auth_mode: PostgresAuthMode::AwsIam,
                 min_connections: 6,
                 max_connections: NonZeroUsize::new(12).unwrap(),
                 acquire_connection_timeout: "500ms".to_string(),
@@ -395,6 +411,7 @@ mod tests {
                 serde_yaml::from_str(pg_metastore_config_yaml).unwrap();
 
             let expected_pg_metastore_config = PostgresMetastoreConfig {
+                auth_mode: PostgresAuthMode::Password,
                 min_connections: 6,
                 max_connections: NonZeroUsize::new(12).unwrap(),
                 acquire_connection_timeout: "15s".to_string(),
