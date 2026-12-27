@@ -233,6 +233,26 @@ fn is_wildcard(phrase: &str) -> bool {
         .is_break()
 }
 
+/// Removes the escape sequences that the query grammar leaves in unquoted terms.
+///
+/// The grammar keeps the backslash in front of these characters so that we can tell an escaped `*`
+/// or `?` from a wildcard. Any other backslash belongs to the text, as in `C:\tmp`.
+fn unescape_special_chars(phrase: &str) -> String {
+    let mut unescaped = String::with_capacity(phrase.len());
+    let mut chars = phrase.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(special_char) =
+                chars.next_if(|next| matches!(next, '*' | '?' | '+' | '~' | '!' | '/'))
+        {
+            unescaped.push(special_char);
+        } else {
+            unescaped.push(c);
+        }
+    }
+    unescaped
+}
+
 /// Convert a leaf of a text query AST to a QueryAst.
 /// This may generate more than a single leaf if there are multiple default fields.
 fn convert_user_input_literal(
@@ -271,6 +291,11 @@ fn convert_user_input_literal(
         zero_terms_query: crate::MatchAllOrNone::MatchNone,
     };
     let wildcard = delimiter == Delimiter::None && is_wildcard(&phrase);
+    let phrase = if delimiter == Delimiter::None && !wildcard && phrase.contains('\\') {
+        unescape_special_chars(&phrase)
+    } else {
+        phrase
+    };
     let mut phrase_queries: Vec<QueryAst> = field_names
         .into_iter()
         .map(|field_name| {
@@ -537,6 +562,49 @@ mod tests {
                 FullTextMode::PhraseFallbackToIntersection
             );
         }
+    }
+
+    #[track_caller]
+    fn parse_single_field_query(user_text: &str) -> QueryAst {
+        UserInputQuery {
+            user_text: user_text.to_string(),
+            default_fields: None,
+            default_operator: BooleanOperand::And,
+            lenient: false,
+        }
+        .parse_user_query(&[])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_user_input_query_escaped_special_chars_are_literals() {
+        for (user_text, expected_text) in [
+            (r"field:b\*d", "b*d"),
+            (r"field:/search\?q=1", "/search?q=1"),
+            (r"field:SELECT\ \*\ FROM\ t", "SELECT * FROM t"),
+            (r"field:\/api\/v1", "/api/v1"),
+            (r"field:C\+\+", "C++"),
+            (r"field:a\~b\!", "a~b!"),
+            // Quoted terms do not need these escapes.
+            (r#"field:"b*d""#, "b*d"),
+            // Other backslashes are part of the text.
+            (r"field:C\:\\tmp\\log", r"C:\tmp\log"),
+            (r"field:a\\\/b", r"a\/b"),
+        ] {
+            let QueryAst::FullText(full_text_query) = parse_single_field_query(user_text) else {
+                panic!("expected a full text query for `{user_text}`");
+            };
+            assert_eq!(full_text_query.text, expected_text, "query: `{user_text}`");
+        }
+    }
+
+    #[test]
+    fn test_user_input_query_wildcard_keeps_escaped_special_chars() {
+        // `WildcardQuery` needs the escape sequences to tell literals from wildcards.
+        let QueryAst::Wildcard(wildcard_query) = parse_single_field_query(r"field:b\**") else {
+            panic!("expected a wildcard query");
+        };
+        assert_eq!(wildcard_query.value, r"b\**");
     }
 
     #[test]

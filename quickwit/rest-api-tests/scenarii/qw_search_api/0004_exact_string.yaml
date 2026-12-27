@@ -34,6 +34,21 @@ json:
 expected:
   num_hits: 0
 ---
+# escaped special characters are literals
+endpoint: nested/search
+method: POST
+json:
+  query: 'text_raw:\/search\?q=a\*b'
+expected:
+  num_hits: 1
+---
+endpoint: nested/search
+method: POST
+json:
+  query: 'text_raw:\/search\?q=*'
+expected:
+  num_hits: 2
+---
 ## using a fast field (use a range query to force using the fast field)
 endpoint: nested/search
 method: POST
