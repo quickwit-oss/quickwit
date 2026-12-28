@@ -240,14 +240,14 @@ fn is_wildcard(phrase: &str) -> bool {
 fn unescape_special_chars(phrase: &str) -> String {
     let mut unescaped = String::with_capacity(phrase.len());
     let mut chars = phrase.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\'
+    while let Some(current_char) = chars.next() {
+        if current_char == '\\'
             && let Some(special_char) =
                 chars.next_if(|next| matches!(next, '*' | '?' | '+' | '~' | '!' | '/'))
         {
             unescaped.push(special_char);
         } else {
-            unescaped.push(c);
+            unescaped.push(current_char);
         }
     }
     unescaped
