@@ -38,10 +38,14 @@ use crate::{SearchSplitCache, Storage, StorageErrorKind, StorageResult};
 /// cache) return before reaching the backend, so the counters measure downloads from object
 /// storage.
 ///
-/// When concurrent readers coalesce onto a single in-flight backend read (via `storage_cache`
-/// for `get_slice` or `stream_debouncer` for `get_slice_stream`), only the leader reader that
-/// initiates the backend call records the download. If the leader cancels mid-flight while a
-/// waiter finishes the shared read, the download remains attributed to the leader's counters.
+/// When concurrent `get_slice` readers coalesce onto a single in-flight backend read via
+/// `storage_cache`, only the leader reader that initiates the backend call records the download.
+/// If the leader cancels mid-flight while a waiter finishes the shared read, the download remains
+/// attributed to the leader's counters.
+///
+/// For `get_slice_stream`, each caller that misses `storage_cache` and `split_cache` records its
+/// request before entering `stream_debouncer`, so an exhausted or cancelled leader cannot poison
+/// concurrent waiters.
 #[derive(Debug, Default)]
 pub struct DownloadCounters {
     bytes: AtomicU64,
@@ -96,8 +100,8 @@ impl DownloadCounters {
 ///
 /// - `get_slice`: `storage_cache` (upsert, concurrent-miss deduplication) -> `split_cache` ->
 ///   `timeout_policy` -> `backend` -> `download_counters`.
-/// - `get_slice_stream`: `storage_cache` (lookup only) -> `split_cache` -> `stream_debouncer` ->
-///   `timeout_policy` -> `backend` -> `download_counters`.
+/// - `get_slice_stream`: `storage_cache` (lookup only) -> `split_cache` -> `download_counters` ->
+///   `stream_debouncer` -> `timeout_policy` -> `backend`.
 /// - `file_num_bytes`: `backend` directly.
 #[derive(Clone)]
 pub struct SplitStorageReader {
@@ -206,28 +210,17 @@ impl SplitStorageReader {
             .into_string();
         let cache_key = split_slice_key(&object_uri, &range);
         let download_size = range.len();
-        let fallthrough_permit = Arc::new(Mutex::new(None));
-        let fallthrough_permit_clone = fallthrough_permit.clone();
+
+        let fallthrough_permit =
+            (self.storage_cache.config().disk_capacity() > 0).then(|| Arc::new(Mutex::new(None)));
+        let fallthrough_permit_for_fetch = fallthrough_permit.clone();
         let reader = self.clone();
         let path_owned = path.to_owned();
 
-        // Decides whether to fall through to S3 instead of waiting for a disk read. Will
-        // only be called if disk cache is enabled.
-        // We want to maximize both interfaces, but don't know their exact limits, so this is
-        // just a best guess for now.
-        let should_fall_through = move || {
-            if download_size < *FALLTHROUGH_MIN_BYTES {
-                return false;
-            }
-            let Ok(permit) = FALLTHROUGH_DOWNLOADS.try_acquire() else {
-                return false;
-            };
-            *fallthrough_permit_clone.lock().unwrap() = Some(permit);
-            true
-        };
-
         let download_slice = move || async move {
-            let _permit = fallthrough_permit.lock().unwrap().take();
+            let _permit = fallthrough_permit_for_fetch
+                .as_ref()
+                .and_then(|permit| permit.lock().unwrap().take());
             if let Some(split_cache) = &reader.split_cache
                 && let Some(bytes) = split_cache
                     .get_slice(reader.backend.uri(), &path_owned, range.clone())
@@ -261,17 +254,39 @@ impl SplitStorageReader {
             Ok(buffer)
         };
 
-        self.storage_cache
-            .get_or_fetch_with_disk_fallthrough(&cache_key, should_fall_through, download_slice)
-            .await
+        let result = if let Some(fallthrough_permit) = fallthrough_permit {
+            // Decides whether to fall through to S3 instead of waiting for a disk read.
+            // We want to maximize both interfaces, but don't know their exact limits, so this
+            // is just a best guess for now.
+            let should_fall_through = move || {
+                if download_size < *FALLTHROUGH_MIN_BYTES {
+                    return false;
+                }
+                let Ok(permit) = FALLTHROUGH_DOWNLOADS.try_acquire() else {
+                    return false;
+                };
+                *fallthrough_permit.lock().unwrap() = Some(permit);
+                true
+            };
+            self.storage_cache
+                .get_or_fetch_with_disk_fallthrough(&cache_key, should_fall_through, download_slice)
+                .await
+        } else {
+            self.storage_cache
+                .get_or_fetch(&cache_key, download_slice)
+                .await
+        };
+
+        result
             .map(into_owned_bytes)
             .map_err(|GetOrFetchError::Callback(error)| error)
     }
 
     /// Streams an exact byte slice through the configured pipeline.
     ///
-    /// Cache hits in `storage_cache` or `split_cache` are served directly. Cache misses stream
-    /// through `stream_debouncer` and timeout/retry without inserting into `storage_cache`.
+    /// Cache hits in `storage_cache` or `split_cache` are served directly. Cache misses check
+    /// `max_num_read_requests`, then stream through `stream_debouncer` and timeout/retry without
+    /// inserting into `storage_cache`.
     pub async fn get_slice_stream(
         &self,
         path: &Path,
@@ -297,38 +312,34 @@ impl SplitStorageReader {
         {
             return Ok(stream);
         }
+        self.download_counters
+            .start_read_request(self.max_num_read_requests, path)?;
         let range_len = range.len() as u64;
         let backend = self.backend.clone();
         let timeout_policy = self.timeout_policy.clone();
-        let download_counters = self.download_counters.clone();
-        let max_num_read_requests = self.max_num_read_requests;
         let path_owned = path.to_owned();
         let range_clone = range.clone();
         let open_stream = Box::pin(async move {
             // Only opening the stream is timed and retried. Mid-body stalls rely on outer
             // deadlines.
-            let stream = with_retry_on_timeout(
+            with_retry_on_timeout(
                 timeout_policy.as_ref(),
                 &path_owned,
                 range_clone.len(),
                 0,
-                || async {
-                    download_counters.start_read_request(max_num_read_requests, &path_owned)?;
-                    backend
-                        .get_slice_stream(&path_owned, range_clone.clone())
-                        .await
-                },
+                || backend.get_slice_stream(&path_owned, range_clone.clone()),
             )
-            .await?;
-            // We approximate the bytes by the requested range length on success.
-            // The stream may yield fewer bytes if the caller drops it early, but
-            // that is rare and the over-count is bounded by the requested range.
-            download_counters.record_downloaded_bytes(range_len);
-            Ok(stream)
-        });
-        self.stream_debouncer
-            .get_slice_stream(self.backend.uri(), path, range, open_stream)
             .await
+        });
+        let stream = self
+            .stream_debouncer
+            .get_slice_stream(self.backend.uri(), path, range, open_stream)
+            .await?;
+        // We approximate the bytes by the requested range length on success.
+        // The stream may yield fewer bytes if the caller drops it early, but
+        // that is rare and the over-count is bounded by the requested range.
+        self.download_counters.record_downloaded_bytes(range_len);
+        Ok(stream)
     }
 }
 
@@ -431,12 +442,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_download_counters_count_coalesced_stream_once() {
-        let backend = Arc::new(
-            RamStorageBuilder::default()
-                .put("foo", b"hello world")
-                .build(),
-        );
+    async fn test_download_counters_for_coalesced_stream() {
+        let mut backend = crate::MockStorage::new();
+        backend
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///bucket"));
+        backend
+            .expect_get_slice_stream()
+            .times(1)
+            .returning(|_, _| Ok(Box::new(io::Cursor::new(b"hello".to_vec()))));
+        let backend: Arc<dyn Storage> = Arc::new(backend);
         let cache = feuer::Cache::builder()
             .history_entry_limit(0)
             .open()
@@ -458,7 +473,59 @@ mod tests {
         assert!(leader_stream.is_ok());
         assert!(waiter_stream.is_ok());
 
+        // Each caller accounts for its own cache miss before entering `StreamDebouncer`, while
+        // the backend only receives a single stream open.
         assert_eq!(leader.download_counters().snapshot(), (5, 1));
-        assert_eq!(waiter.download_counters().snapshot(), (0, 0));
+        assert_eq!(waiter.download_counters().snapshot(), (5, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stream_debouncer_isolates_exhausted_and_cancelled_leaders() {
+        let backend = Arc::new(
+            RamStorageBuilder::default()
+                .put("foo", b"hello world")
+                .build(),
+        );
+        let cache = feuer::Cache::builder()
+            .history_entry_limit(0)
+            .open()
+            .unwrap();
+        let debouncer = Arc::new(StreamDebouncer::default());
+
+        // Exhausted leader fails before entering the debouncer and never poisons healthy waiters.
+        let exhausted = SplitStorageReader::new(backend.clone(), cache.clone(), debouncer.clone())
+            .with_max_num_read_requests(0);
+        let healthy = SplitStorageReader::new(backend.clone(), cache.clone(), debouncer.clone())
+            .with_max_num_read_requests(10);
+        let (exhausted_res, healthy_res) = tokio::join!(
+            exhausted.get_slice_stream(Path::new("foo"), 0..5),
+            healthy.get_slice_stream(Path::new("foo"), 0..5),
+        );
+        assert_eq!(
+            exhausted_res.err().unwrap().kind(),
+            StorageErrorKind::RequestLimitExceeded
+        );
+        assert!(healthy_res.is_ok());
+        assert_eq!(healthy.download_counters().snapshot(), (5, 1));
+
+        // Cancelling a healthy leader inside the join window leaves the surviving waiter with
+        // its own data and counters.
+        let cancelled = SplitStorageReader::new(backend.clone(), cache.clone(), debouncer.clone())
+            .with_max_num_read_requests(10);
+        let survivor =
+            SplitStorageReader::new(backend, cache, debouncer).with_max_num_read_requests(10);
+        let mut cancelled_fut = Box::pin(cancelled.get_slice_stream(Path::new("foo"), 6..11));
+        tokio::select! {
+            _ = &mut cancelled_fut => panic!("stream debouncer should wait for the join window"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let mut survivor_fut = Box::pin(survivor.get_slice_stream(Path::new("foo"), 6..11));
+        tokio::select! {
+            _ = &mut survivor_fut => panic!("stream debouncer should wait for the join window"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(cancelled_fut);
+        assert!(survivor_fut.await.is_ok());
+        assert_eq!(survivor.download_counters().snapshot(), (5, 1));
     }
 }

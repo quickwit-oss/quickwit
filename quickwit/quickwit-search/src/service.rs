@@ -533,15 +533,16 @@ impl SearcherContext {
     }
 
     /// Constructs a [`SplitStorageReader`] wired with this searcher's storage cache, optional
-    /// whole-split cache, global stream debouncer, timeout policy, and per-split read request
-    /// limit.
+    /// whole-split cache, global stream debouncer, and timeout policy.
+    ///
+    /// Callers that enforce a per-split read request cap (such as `leaf_search_single_split`)
+    /// attach [`SplitStorageReader::with_max_num_read_requests`] explicitly.
     pub fn split_storage_reader(&self, backend: Arc<dyn Storage>) -> SplitStorageReader {
         let mut reader = SplitStorageReader::new(
             backend,
             self.storage_cache.clone(),
             self.stream_debouncer.clone(),
-        )
-        .with_max_num_read_requests(self.split_search_max_num_storage_requests);
+        );
         if let Some(split_cache) = &self.split_cache_opt {
             reader = reader.with_split_cache(split_cache.clone());
         }
@@ -704,5 +705,22 @@ mod tests {
                 .to_string()
                 .contains("storage_cache_directory must be set")
         );
+    }
+
+    #[tokio::test]
+    async fn test_split_storage_reader_does_not_apply_leaf_search_request_limit() {
+        let mut context = SearcherContext::new_without_invoker(SearcherConfig::default(), None);
+        context.split_search_max_num_storage_requests = 0;
+        let storage = std::sync::Arc::new(
+            quickwit_storage::RamStorageBuilder::default()
+                .put("split", b"hello")
+                .build(),
+        );
+        let reader = context.split_storage_reader(storage);
+        let bytes = reader
+            .get_slice(std::path::Path::new("split"), 0..5)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_slice(), b"hello");
     }
 }

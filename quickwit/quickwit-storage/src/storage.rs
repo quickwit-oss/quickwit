@@ -119,7 +119,8 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
 
     /// Reads exactly `range` into the supplied buffer and returns it.
     /// `buffer.as_ref().len()` must equal `range.len()`.
-    /// Empty ranges succeed without accessing storage.
+    ///
+    /// Might panic, return an error, or return the buffer unchanged if the range is empty.
     ///
     /// Backends can use [`default_get_slice_into`] to stream directly into the buffer without
     /// collecting a separate payload.

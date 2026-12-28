@@ -825,7 +825,10 @@ async fn leaf_search_single_split(
     }
 
     let split_id = split.split_id.to_string();
-    let reader = ctx.searcher_context.split_storage_reader(storage);
+    let reader = ctx
+        .searcher_context
+        .split_storage_reader(storage)
+        .with_max_num_read_requests(ctx.searcher_context.split_search_max_num_storage_requests);
     let download_counters = reader.download_counters().clone();
     let (index, split_directory) = open_split_index(
         &ctx.searcher_context,
