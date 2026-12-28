@@ -403,7 +403,7 @@ pub fn es_compat_index_search_handler(
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
     elastic_index_search_filter()
         .and(with_arg(search_service))
-        .then(es_compat_index_search)
+        .then(es_compat_index_search_with_source)
         .map(|result| make_elastic_api_response(result, BodyFormat::default()))
         .recover(recover_fn)
         .boxed()
@@ -427,7 +427,7 @@ pub fn es_compat_index_multi_search_handler(
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
     elastic_multi_search_filter()
         .and(with_arg(search_service))
-        .then(es_compat_index_multi_search)
+        .then(es_compat_index_multi_search_with_source)
         .map(|result: Result<MultiSearchResponse, ElasticsearchError>| {
             let status_code = match &result {
                 Ok(_) => StatusCode::OK,
@@ -475,6 +475,7 @@ fn build_request_for_es_api(
     index_id_patterns: Vec<String>,
     search_params: SearchQueryParams,
     search_body: SearchBody,
+    query_source: Option<String>,
 ) -> Result<(quickwit_proto::search::SearchRequest, bool), ElasticsearchError> {
     let default_operator = search_params.default_operator.unwrap_or(BooleanOperand::Or);
     // The query string, if present, takes priority over what can be in the request
@@ -581,6 +582,7 @@ fn build_request_for_es_api(
             count_hits,
             ignore_missing_indexes,
             skip_aggregation_finalization: false,
+            query_source: query_source.unwrap_or_default(),
             ..Default::default()
         },
         has_doc_id_field,
@@ -663,7 +665,7 @@ pub(crate) async fn es_compat_index_count(
     let mut search_params: SearchQueryParams = search_params.into();
     search_params.track_total_hits = Some(TrackTotalHits::Track(true));
     let (search_request, _append_shard_doc) =
-        build_request_for_es_api(index_id_patterns, search_params, search_body)?;
+        build_request_for_es_api(index_id_patterns, search_params, search_body, None)?;
     let search_response: SearchResponse = search_service.root_search(search_request).await?;
     let search_response_rest: ElasticsearchCountResponse = ElasticsearchCountResponse {
         count: search_response.num_hits,
@@ -671,10 +673,28 @@ pub(crate) async fn es_compat_index_count(
     Ok(search_response_rest)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn es_compat_index_search(
     index_id_patterns: Vec<String>,
     search_params: SearchQueryParams,
     search_body: SearchBody,
+    search_service: Arc<dyn SearchService>,
+) -> Result<ElasticsearchResponse, ElasticsearchError> {
+    es_compat_index_search_with_source(
+        index_id_patterns,
+        search_params,
+        search_body,
+        None,
+        search_service,
+    )
+    .await
+}
+
+async fn es_compat_index_search_with_source(
+    index_id_patterns: Vec<String>,
+    search_params: SearchQueryParams,
+    search_body: SearchBody,
+    query_source: Option<String>,
     search_service: Arc<dyn SearchService>,
 ) -> Result<ElasticsearchResponse, ElasticsearchError> {
     if search_params.scroll.is_some() && !search_params.allow_partial_search_results() {
@@ -688,7 +708,7 @@ pub(crate) async fn es_compat_index_search(
     let start_instant = Instant::now();
     let allow_partial_search_results = search_params.allow_partial_search_results();
     let (search_request, append_shard_doc) =
-        build_request_for_es_api(index_id_patterns, search_params, search_body)?;
+        build_request_for_es_api(index_id_patterns, search_params, search_body, query_source)?;
     let search_response: SearchResponse = search_service.root_search(search_request).await?;
     let elapsed = start_instant.elapsed();
     let mut search_response_rest: ElasticsearchResponse = convert_to_es_search_response(
@@ -975,9 +995,20 @@ fn convert_hit(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn es_compat_index_multi_search(
     payload: Bytes,
     multi_search_params: MultiSearchQueryParams,
+    search_service: Arc<dyn SearchService>,
+) -> Result<MultiSearchResponse, ElasticsearchError> {
+    es_compat_index_multi_search_with_source(payload, multi_search_params, None, search_service)
+        .await
+}
+
+async fn es_compat_index_multi_search_with_source(
+    payload: Bytes,
+    multi_search_params: MultiSearchQueryParams,
+    query_source: Option<String>,
     search_service: Arc<dyn SearchService>,
 ) -> Result<MultiSearchResponse, ElasticsearchError> {
     let mut search_requests = Vec::new();
@@ -1032,8 +1063,12 @@ pub(crate) async fn es_compat_index_multi_search(
         if let Some(extra_filters) = &multi_search_params.extra_filters {
             search_query_params.extra_filters = Some(extra_filters.to_vec());
         }
-        let es_request =
-            build_request_for_es_api(index_ids_patterns, search_query_params, search_body)?;
+        let es_request = build_request_for_es_api(
+            index_ids_patterns,
+            search_query_params,
+            search_body,
+            query_source.clone(),
+        )?;
         search_requests.push(es_request);
     }
 
@@ -1466,5 +1501,65 @@ mod tests {
                 assert_eq!(es_search_resp.shards.failed, 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_es_search_query_source_header() {
+        use quickwit_search::MockSearchService;
+
+        let mut mock_search = MockSearchService::new();
+        mock_search
+            .expect_root_search()
+            .withf(|req| req.query_source == "measure:queries/cardinality_host")
+            .times(1)
+            .returning(|_| Ok(SearchResponse::default()));
+
+        let handler = es_compat_index_search_handler(Arc::new(mock_search));
+        let resp = warp::test::request()
+            .method("POST")
+            .path("/_elastic/datadog/_search")
+            .header("x-query-source", "measure:queries/cardinality_host")
+            .body(r#"{"query":{"match_all":{}}}"#)
+            .reply(&handler)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut mock_search_empty = MockSearchService::new();
+        mock_search_empty
+            .expect_root_search()
+            .withf(|req| req.query_source.is_empty())
+            .times(1)
+            .returning(|_| Ok(SearchResponse::default()));
+
+        let handler_empty = es_compat_index_search_handler(Arc::new(mock_search_empty));
+        let resp_empty = warp::test::request()
+            .method("POST")
+            .path("/_elastic/datadog/_search")
+            .body(r#"{"query":{"match_all":{}}}"#)
+            .reply(&handler_empty)
+            .await;
+        assert_eq!(resp_empty.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_es_multi_search_query_source_header() {
+        use quickwit_search::MockSearchService;
+
+        let mut mock_search = MockSearchService::new();
+        mock_search
+            .expect_root_search()
+            .withf(|req| req.query_source == "measure:queries/msearch_test")
+            .times(1)
+            .returning(|_| Ok(SearchResponse::default()));
+
+        let handler = es_compat_index_multi_search_handler(Arc::new(mock_search));
+        let resp = warp::test::request()
+            .method("POST")
+            .path("/_elastic/_msearch")
+            .header("x-query-source", "measure:queries/msearch_test")
+            .body("{\"index\":\"datadog\"}\n{\"query\":{\"match_all\":{}}}\n")
+            .reply(&handler)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
