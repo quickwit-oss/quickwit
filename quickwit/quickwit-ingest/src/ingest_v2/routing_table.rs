@@ -45,7 +45,7 @@ impl IngesterNode {
         ingester_pool: &IngesterPool,
         unavailable_ingesters: &mut HashSet<NodeId>,
     ) -> bool {
-        if self.capacity_score == 0 || self.open_shard_count == 0 {
+        if self.open_shard_count == 0 {
             return false;
         }
         if unavailable_ingesters.contains(&self.node_id) {
@@ -110,8 +110,7 @@ fn is_ingester_eligible(
     ingester_pool: &IngesterPool,
     unavailable_ingesters: &HashSet<NodeId>,
 ) -> bool {
-    node.capacity_score > 0
-        && node.open_shard_count > 0
+    node.open_shard_count > 0
         && ingester_pool
             .get(&node.node_id)
             .map(|entry| entry.status.is_ready() && entry.generation_id == node.generation_id)
@@ -129,18 +128,31 @@ impl RoutingEntry {
         unavailable_ingesters: &HashSet<NodeId>,
         self_availability_zone: &Option<AvailabilityZone>,
     ) -> Option<&IngesterNode> {
-        let (local_ingesters, remote_ingesters): (Vec<&IngesterNode>, Vec<&IngesterNode>) = self
-            .nodes
-            .values()
-            .filter(|node| is_ingester_eligible(node, ingester_pool, unavailable_ingesters))
-            .partition(|node| {
-                let node_az = ingester_pool
-                    .get(&node.node_id)
-                    .and_then(|h| h.availability_zone.clone());
-                node_az == *self_availability_zone
-            });
+        let mut local_healthy: Vec<&IngesterNode> = Vec::new();
+        let mut remote_healthy: Vec<&IngesterNode> = Vec::new();
+        let mut local_zero_capacity: Vec<&IngesterNode> = Vec::new();
+        let mut remote_zero_capacity: Vec<&IngesterNode> = Vec::new();
 
-        pick_from(local_ingesters).or_else(|| pick_from(remote_ingesters))
+        for node in self.nodes.values() {
+            if !is_ingester_eligible(node, ingester_pool, unavailable_ingesters) {
+                continue;
+            }
+            let is_local = ingester_pool
+                .get(&node.node_id)
+                .map(|entry| entry.availability_zone.as_ref() == self_availability_zone.as_ref())
+                .unwrap_or(false);
+            match (node.capacity_score > 0, is_local) {
+                (true, true) => local_healthy.push(node),
+                (true, false) => remote_healthy.push(node),
+                (false, true) => local_zero_capacity.push(node),
+                (false, false) => remote_zero_capacity.push(node),
+            }
+        }
+
+        pick_from(local_healthy)
+            .or_else(|| pick_from(remote_healthy))
+            .or_else(|| pick_from(local_zero_capacity))
+            .or_else(|| pick_from(remote_zero_capacity))
     }
 }
 
@@ -393,10 +405,9 @@ mod tests {
         let pool = IngesterPool::default();
         pool.insert(NodeId::from_str("node-1"), mocked_ingester(None));
 
-        // No capacity or no open shards: not a routing candidate, not reported as unavailable.
         let mut unavailable_ingesters = HashSet::new();
         assert!(
-            !ingester_node("node-1", 0, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
+            ingester_node("node-1", 0, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
         );
         assert!(
             !ingester_node("node-1", 5, 0).is_routing_candidate(&pool, &mut unavailable_ingesters)
@@ -635,7 +646,6 @@ mod tests {
             &mut unavailable_ingesters
         ));
 
-        // Node with capacity_score=0 is not eligible and is not reported as unavailable.
         table.apply_capacity_update(
             NodeId::from_str("node-2"),
             GenerationId::from(1u64),
@@ -646,7 +656,7 @@ mod tests {
         );
         let mut unavailable_ingesters: HashSet<NodeId> =
             HashSet::from([NodeId::from_str("node-1")]);
-        assert!(!table.has_any_routing_candidate(
+        assert!(table.has_any_routing_candidate(
             "test-index",
             "test-source",
             &pool,
@@ -753,6 +763,63 @@ mod tests {
             .pick_node("test-index", "test-source", &pool, &HashSet::new())
             .unwrap();
         assert_eq!(picked.node_id, NodeId::from_str("node-2"));
+    }
+
+    #[test]
+    fn test_pick_node_zero_capacity_fallback() {
+        struct Case {
+            nodes: &'static [(&'static str, &'static str, usize)],
+            unavailable: &'static [&'static str],
+            expected: Option<&'static str>,
+        }
+
+        let cases = [
+            Case {
+                nodes: &[("local-full", "az-1", 0), ("remote-ok", "az-2", 5)],
+                unavailable: &[],
+                expected: Some("remote-ok"),
+            },
+            Case {
+                nodes: &[("local-full", "az-1", 0), ("remote-full", "az-2", 0)],
+                unavailable: &[],
+                expected: Some("local-full"),
+            },
+            Case {
+                nodes: &[("remote-full", "az-2", 0)],
+                unavailable: &[],
+                expected: Some("remote-full"),
+            },
+            Case {
+                nodes: &[("local-full", "az-1", 0)],
+                unavailable: &["local-full"],
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            let mut table = RoutingTable::new(Some(AvailabilityZone::from("az-1")));
+            let pool = IngesterPool::default();
+            for &(node_id, az, capacity_score) in case.nodes {
+                table.apply_capacity_update(
+                    NodeId::from_str(node_id),
+                    GenerationId::from(1u64),
+                    IndexUid::for_test("test-index", 0),
+                    "test-source".into(),
+                    capacity_score,
+                    1,
+                );
+                pool.insert(NodeId::from_str(node_id), mocked_ingester(Some(az)));
+            }
+            let unavailable_set: HashSet<NodeId> = case
+                .unavailable
+                .iter()
+                .map(|node_id| NodeId::from_str(node_id))
+                .collect();
+            let picked = table
+                .pick_node("test-index", "test-source", &pool, &unavailable_set)
+                .map(|node| node.node_id.as_str());
+            assert_eq!(picked, case.expected);
+        }
     }
 
     #[test]
