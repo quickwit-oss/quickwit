@@ -26,19 +26,13 @@ struct CacheValue {
     bytes: OwnedBytes,
 }
 
+#[derive(Default)]
 struct FileByteRangeCacheState {
     blocks: BTreeMap<usize, CacheValue>,
     num_bytes: u64,
 }
 
 impl FileByteRangeCacheState {
-    fn with_infinite_capacity() -> Self {
-        FileByteRangeCacheState {
-            blocks: BTreeMap::new(),
-            num_bytes: 0,
-        }
-    }
-
     fn get_slice(&mut self, byte_range: Range<usize>) -> Option<OwnedBytes> {
         if byte_range.start == byte_range.end {
             return Some(OwnedBytes::empty());
@@ -190,7 +184,7 @@ impl FileByteRangeCacheState {
 /// Clones share the same cached ranges. Obtain this cache from
 /// [`ByteRangeCache::get_file_cache`] so that all handles for one path share it.
 #[derive(Clone)]
-pub struct FileByteRangeCache {
+pub(crate) struct FileByteRangeCache {
     state: Arc<Mutex<FileByteRangeCacheState>>,
     total_num_stored_bytes: Arc<AtomicU64>,
 }
@@ -198,7 +192,7 @@ pub struct FileByteRangeCache {
 impl FileByteRangeCache {
     fn with_total_num_stored_bytes(total_num_stored_bytes: Arc<AtomicU64>) -> Self {
         FileByteRangeCache {
-            state: Arc::new(Mutex::new(FileByteRangeCacheState::with_infinite_capacity())),
+            state: Arc::new(Mutex::new(FileByteRangeCacheState::default())),
             total_num_stored_bytes,
         }
     }
@@ -240,18 +234,19 @@ impl FileByteRangeCache {
 /// once when opening a file, avoiding a path lookup and cross-file lock
 /// contention for each range read.
 ///
-/// Contrary to `MemorySizedCache`, it's able to answer subset of known ranges,
-/// does not have any eviction, and assumes an infinite capacity.
+/// It answers arbitrary sub-ranges of cached slices without eviction, and has no built-in
+/// capacity limit.
 ///
 /// This cache assume immutable data: if you put a new slice and it overlap with
 /// cached data, the changes may or may not get recorded.
 ///
 /// At the moment this is hardly a cache as it features no eviction policy.
-#[derive(Clone)]
-pub struct ByteRangeCache {
+#[derive(Clone, Default)]
+pub(crate) struct ByteRangeCache {
     inner_arc: Arc<Inner>,
 }
 
+#[derive(Default)]
 struct Inner {
     total_num_stored_bytes: Arc<AtomicU64>,
     // Paths identify virtual Tantivy files within this split, not storage object paths.
@@ -259,17 +254,6 @@ struct Inner {
 }
 
 impl ByteRangeCache {
-    /// Creates a slice cache that never removes any entry.
-    pub fn with_infinite_capacity() -> Self {
-        let inner = Inner {
-            total_num_stored_bytes: Arc::new(AtomicU64::default()),
-            file_caches: Mutex::new(FxHashMap::default()),
-        };
-        ByteRangeCache {
-            inner_arc: Arc::new(inner),
-        }
-    }
-
     /// Returns the shared byte-range cache for `path`.
     pub fn get_file_cache(&self, path: &Path) -> FileByteRangeCache {
         let mut file_caches = self
@@ -302,9 +286,9 @@ mod tests {
     use std::path::Path;
 
     use proptest::prelude::*;
+    use tantivy::directory::OwnedBytes;
 
     use super::ByteRangeCache;
-    use crate::OwnedBytes;
 
     #[derive(Debug)]
     enum Operation {
@@ -355,7 +339,7 @@ mod tests {
             state.insert("path1", vec![false; 12]);
             state.insert("path2", vec![false; 12]);
 
-            let cache = ByteRangeCache::with_infinite_capacity();
+            let cache = ByteRangeCache::default();
 
             for op in ops {
                 match op {
@@ -419,7 +403,7 @@ mod tests {
 
     #[test]
     fn test_byte_range_cache_is_shared_for_same_path() {
-        let cache = ByteRangeCache::with_infinite_capacity();
+        let cache = ByteRangeCache::default();
         let first_file_cache = cache.get_file_cache(Path::new("path1"));
         let second_file_cache = cache.get_file_cache(Path::new("path1"));
         let other_file_cache = cache.get_file_cache(Path::new("path2"));
@@ -433,7 +417,7 @@ mod tests {
 
     #[test]
     fn test_byte_range_cache_put_slice_returns_num_added_bytes() {
-        let cache = ByteRangeCache::with_infinite_capacity();
+        let cache = ByteRangeCache::default();
         let file_cache = cache.get_file_cache(Path::new("key"));
         let bytes =
             |range: Range<usize>| OwnedBytes::new(range.map(|i| i as u8).collect::<Vec<u8>>());
@@ -451,7 +435,7 @@ mod tests {
 
     #[test]
     fn test_byte_range_cache_doesnt_merge_unnecessarily() {
-        let cache = ByteRangeCache::with_infinite_capacity();
+        let cache = ByteRangeCache::default();
         let file_cache = cache.get_file_cache(Path::new("key"));
 
         file_cache.put_slice(0..5, OwnedBytes::new((0..5).collect::<Vec<_>>()));

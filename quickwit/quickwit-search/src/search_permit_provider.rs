@@ -91,7 +91,7 @@ pub enum SearchPermitMessage {
     /// Sent when a permit is dropped.
     ///
     /// The permit memory is freed separately, with a `MemoryFreed` message, once the split's
-    /// `CachingDirectory` is dropped too.
+    /// `SplitDirectory` is dropped too.
     Drop {
         warmup_slot_freed: bool,
     },
@@ -485,7 +485,7 @@ impl SearchPermitActor {
 pub struct SearchPermit {
     _ongoing_gauge_guard: GaugeGuard,
     msg_sender: mpsc::WeakUnboundedSender<SearchPermitMessage>,
-    /// Shared with the split's `CachingDirectory`, see [`SearchPermit::warmup_memory`].
+    /// Shared with the split's `SplitDirectory`, see [`SearchPermit::warmup_memory`].
     warmup_memory: Arc<SplitWarmupMemory>,
     warmup_slot_freed: bool,
     job_cost: usize,
@@ -501,7 +501,7 @@ impl SearchPermit {
         self.wait_for_acquisition
     }
 
-    /// Warmup memory of this split search, to give to the split's `CachingDirectory`.
+    /// Warmup memory of this split search, to give to the split's `SplitDirectory`.
     ///
     /// The memory is freed when both the permit and all the clones returned here are dropped.
     pub fn warmup_memory(&self) -> Arc<SplitWarmupMemory> {
@@ -1148,7 +1148,7 @@ mod tests {
             ByteSize::mb(95),
         );
         let permit = get_single_permit(&permit_provider, 95).await;
-        // Held by the split's `CachingDirectory` in practice.
+        // Held by the split's `SplitDirectory` in practice.
         let warmup_memory = permit.warmup_memory();
         let mut pending_permit_futs = permit_provider
             .get_permits(make_splits(10, 2, 5, 0))

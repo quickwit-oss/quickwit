@@ -18,10 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fmt, io};
 
-use quickwit_storage::{
-    BundleFileRanges, OwnedBytes, Storage, StorageErrorKind, StorageResult,
-    locate_split_footer_range, strip_split_footer_trailer,
-};
+use quickwit_storage::{BundleFileRanges, OwnedBytes, strip_split_footer_trailer};
 use tantivy::directory::error::OpenReadError;
 use tantivy::directory::{FileHandle, FileSlice};
 use tantivy::{Directory, HasLen};
@@ -29,7 +26,7 @@ use tantivy::{Directory, HasLen};
 /// `BundleDirectory` is a read-only directory that opens a "split bundle" and serves its files
 /// through Tantivy's [`Directory`] interface.
 ///
-/// It is the `Directory` equivalent of `BundleStorage`.
+/// It is the local-file `Directory` counterpart of `SplitBundle`.
 ///
 /// A split has the following layout (all integer fields are little-endian):
 ///
@@ -60,8 +57,7 @@ use tantivy::{Directory, HasLen};
 /// ```
 ///
 /// The split footer starts at the bundle footer, so it contains the bundle footer, hotcache, and
-/// hotcache length. The optional trailer points to that start offset but is not part of the split
-/// footer returned by [`read_split_footer`].
+/// hotcache length. The optional trailer points to that start offset.
 #[derive(Clone)]
 pub struct BundleDirectory {
     file: FileSlice,
@@ -80,44 +76,6 @@ impl Debug for BundleDirectory {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "BundleDirectory")
     }
-}
-
-/// Loads the split footer and its nested bundle footer from storage.
-///
-/// The first returned slice is the complete split footer:
-///
-/// ```text
-/// [bundle metadata (`BundleFileRanges`)][bundle metadata length][hotcache][hotcache length]
-/// ```
-///
-/// The second returned slice is its bundle footer:
-///
-/// ```text
-/// [bundle metadata (`BundleFileRanges`)][bundle metadata length]
-/// ```
-pub async fn read_split_footer(
-    storage: Arc<dyn Storage>,
-    path: &Path,
-) -> StorageResult<(OwnedBytes, OwnedBytes)> {
-    let split_len = storage.file_num_bytes(path).await?;
-    let footer_range = locate_split_footer_range(storage.as_ref(), path, split_len)
-        .await
-        .map_err(|error| StorageErrorKind::Internal.with_error(error))?;
-    let split_footer_with_trailer = storage
-        .get_slice(path, footer_range.start as usize..footer_range.end as usize)
-        .await?;
-    let split_footer =
-        strip_split_footer_trailer(FileSlice::new(Arc::new(split_footer_with_trailer)))
-            .and_then(|footer| footer.read_bytes().map_err(anyhow::Error::from))
-            .map_err(|error| StorageErrorKind::Internal.with_error(error))?;
-
-    let hotcache_len = read_u32_le(&split_footer[split_footer.len() - 4..]) as usize;
-    let metadata_len_offset = split_footer.len() - 4 - hotcache_len - 4;
-    let metadata_len =
-        read_u32_le(&split_footer[metadata_len_offset..metadata_len_offset + 4]) as usize;
-    let bundle_footer = split_footer.slice(0..metadata_len + 4);
-
-    Ok((split_footer, bundle_footer))
 }
 
 /// Splits a complete split into `[bundle][hotcache]`, discarding the hotcache length and optional

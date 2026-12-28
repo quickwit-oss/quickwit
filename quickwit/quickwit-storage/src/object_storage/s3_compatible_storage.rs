@@ -1111,12 +1111,12 @@ impl Storage for S3CompatibleObjectStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        if buffer.is_empty() {
-            return Ok(());
+        buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        if buffer.as_ref().is_empty() {
+            return Ok(buffer);
         }
-        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
+        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.as_ref().len());
         default_get_slice_into(self, path, range, buffer).await
     }
 
@@ -1280,7 +1280,7 @@ mod tests {
     use quickwit_common::uri::Uri;
 
     use super::*;
-    use crate::{DebouncedStorage, MultiPartPolicy, S3CompatibleObjectStorage};
+    use crate::{MultiPartPolicy, S3CompatibleObjectStorage};
 
     #[tokio::test]
     async fn test_md5_calc() -> std::io::Result<()> {
@@ -1460,7 +1460,7 @@ mod tests {
             .http_client(client.clone())
             .credentials_provider(credentials)
             .build();
-        let storage = DebouncedStorage::new(S3CompatibleObjectStorage {
+        let storage = S3CompatibleObjectStorage {
             s3_client: S3Client::from_conf(config),
             uri: Uri::for_test("s3://bucket/indexes"),
             bucket: "bucket".to_string(),
@@ -1470,7 +1470,7 @@ mod tests {
             disable_multi_object_delete: false,
             disable_multipart_upload: false,
             checksum_algorithm: quickwit_config::ChecksumAlgorithm::Crc32c,
-        });
+        };
 
         let pages: Vec<Vec<ObjectMetadata>> =
             storage.list(Path::new("")).try_collect().await.unwrap();
@@ -1804,19 +1804,23 @@ mod tests {
             let in_flight_bytes_before = OBJECT_STORAGE_GET_SLICE_IN_FLIGHT_NUM_BYTES.get();
 
             storage
-                .get_slice_into(Path::new("object"), 2..2, &mut [])
+                .get_slice_into(
+                    Path::new("object"),
+                    2..2,
+                    crate::storage::allocate_test_buffer(0),
+                )
                 .await
                 .unwrap();
             assert_eq!(client.actual_requests().count(), 0);
             assert_eq!(OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.get(), bytes_before);
 
-            let mut buffer = [0; 5];
+            let buffer = crate::storage::allocate_test_buffer(5);
             let result = storage
-                .get_slice_into(Path::new("object"), 2..7, &mut buffer)
+                .get_slice_into(Path::new("object"), 2..7, buffer)
                 .await;
-            assert_eq!(result.is_ok(), succeeds, "{result:?}");
+            assert_eq!(result.is_ok(), succeeds, "{:?}", result.as_ref().err());
             if succeeds {
-                assert_eq!(&buffer, b"world");
+                assert_eq!(result.unwrap().as_ref(), b"world");
             }
             assert_eq!(
                 OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.get() - bytes_before,

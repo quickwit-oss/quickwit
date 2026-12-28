@@ -364,6 +364,21 @@ mod startup_tests {
             let error = open(&config).unwrap_err();
             assert!(error.to_string().contains("disk cache capacity must be"));
         }
+        config.disk_capacity = ByteSize::mib(8);
+        let error = queues
+            .open(
+                &config,
+                "../bad",
+                "storage",
+                Arc::new(feuer::FetchCostScorer::default()),
+                1,
+                1024 * 1024,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<feuer::CacheOpenError>(),
+            Some(feuer::CacheOpenError::Config(_))
+        ));
     }
 
     #[test]

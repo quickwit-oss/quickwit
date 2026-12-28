@@ -79,8 +79,8 @@ impl Storage for PrefixStorage {
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> crate::StorageResult<()> {
+        buffer: feuer::AlignedBuffer,
+    ) -> crate::StorageResult<feuer::AlignedBuffer> {
         self.storage
             .get_slice_into(&self.prefix.join(path), range, buffer)
             .await

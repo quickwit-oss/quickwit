@@ -37,7 +37,7 @@ pub enum StorageErrorKind {
     Timeout,
     /// Io error.
     Io,
-    /// The request went over its limit of read requests. See `CountingStorage`.
+    /// The request went over its limit of read requests. See `SplitStorageReader`.
     ///
     /// Retrying the same request would fail again.
     RequestLimitExceeded,

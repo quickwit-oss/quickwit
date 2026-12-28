@@ -23,9 +23,7 @@ use tokio::sync::OnceCell;
 
 use super::s3_compatible_storage::create_s3_client;
 use crate::storage_factory::STORAGE_CACHE_CAPACITY;
-use crate::{
-    DebouncedStorage, S3CompatibleObjectStorage, Storage, StorageFactory, StorageResolverError,
-};
+use crate::{S3CompatibleObjectStorage, Storage, StorageFactory, StorageResolverError};
 
 /// S3 compatible object storage resolver.
 pub struct S3CompatibleObjectStorageFactory {
@@ -36,10 +34,9 @@ pub struct S3CompatibleObjectStorageFactory {
     // end up being used, or if something like azure, gcs, or even local files, will be used
     // instead.
     s3_client: OnceCell<S3Client>,
-    // Bounded LRU cache of per-URI `DebouncedStorage` instances so concurrent requests targeting
-    // the same S3 URI share a debouncer without retaining unbounded entries for transient
-    // prefixes.
-    storage_cache: Mutex<LruCache<Uri, Arc<DebouncedStorage<S3CompatibleObjectStorage>>>>,
+    // Bounded LRU cache of per-URI storage instances without retaining unbounded entries for
+    // transient prefixes.
+    storage_cache: Mutex<LruCache<Uri, Arc<S3CompatibleObjectStorage>>>,
 }
 
 impl S3CompatibleObjectStorageFactory {
@@ -81,7 +78,7 @@ impl StorageFactory for S3CompatibleObjectStorageFactory {
             .storage_cache
             .lock()
             .expect("lock poisoned")
-            .get_or_insert(uri.clone(), || Arc::new(DebouncedStorage::new(storage)))
+            .get_or_insert(uri.clone(), || Arc::new(storage))
             .clone();
         Ok(storage)
     }
@@ -107,7 +104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_s3_factory_caches_debounced_storage_per_uri() {
+    async fn test_s3_factory_caches_storage_per_uri() {
         let factory = test_factory();
 
         let uri_a = Uri::from_str("s3://bucket/index-a").unwrap();

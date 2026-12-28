@@ -31,8 +31,8 @@ use tracing::warn;
 use crate::metrics::object_storage_get_slice_in_flight_guards;
 use crate::storage::SendableAsync;
 use crate::{
-    BulkDeleteError, DebouncedStorage, DeleteFailure, OwnedBytes, Storage, StorageError,
-    StorageErrorKind, StorageFactory, StorageResolverError, StorageResult,
+    BulkDeleteError, DeleteFailure, OwnedBytes, Storage, StorageError, StorageErrorKind,
+    StorageFactory, StorageResolverError, StorageResult,
 };
 
 /// File system compatible storage implementation.
@@ -236,17 +236,30 @@ impl Storage for LocalFileStorage {
         })?
     }
 
+    #[tracing::instrument(
+        name = "storage.local_file.get_slice_into",
+        skip(self, buffer),
+        level = "debug"
+    )]
     async fn get_slice_into(
         &self,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        if buffer.is_empty() {
-            return Ok(());
-        }
-        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
-        crate::default_get_slice_into(self, path, range, buffer).await
+        mut buffer: feuer::AlignedBuffer,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        let full_path = self.full_path(path)?;
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek};
+            let mut file = std::fs::File::open(full_path)?;
+            file.seek(SeekFrom::Start(range.start as u64))?;
+            let _in_flight_guards = object_storage_get_slice_in_flight_guards(range.len());
+            file.read_exact(buffer.as_mut())?;
+            Ok(buffer)
+        })
+        .await
+        .map_err(|_| {
+            StorageErrorKind::Internal.with_error(anyhow::anyhow!("reading file panicked"))
+        })?
     }
 
     #[tracing::instrument(
@@ -389,7 +402,7 @@ impl StorageFactory for LocalFileStorageFactory {
 
     async fn resolve(&self, uri: &Uri) -> Result<Arc<dyn Storage>, StorageResolverError> {
         let storage = LocalFileStorage::from_uri(uri)?;
-        Ok(Arc::new(DebouncedStorage::new(storage)))
+        Ok(Arc::new(storage))
     }
 }
 

@@ -15,10 +15,10 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 postcard = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 tantivy = { workspace = true }
 tantivy-common = { workspace = true }
-time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
@@ -27,6 +27,7 @@ quickwit-metrics = { workspace = true }
 quickwit-storage = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tantivy-fst = { workspace = true }
 quickwit-storage = { workspace = true, features = ["testsuite"] }
 rand = { workspace = true }

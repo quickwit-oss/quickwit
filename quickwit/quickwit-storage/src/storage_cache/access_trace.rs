@@ -164,8 +164,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_trace_callback_exports_miss_hit_and_error_on_drop() {
+        use crate::SplitStorageReader;
         use crate::storage_cache::open_storage_cache;
-        use crate::wrap_storage_with_storage_cache;
 
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let mut storage = MockStorage::new();
@@ -189,9 +189,9 @@ mod tests {
             .expect_get_slice_into()
             .withf(|path, range, _| path == Path::new("object") && range == &(0..4))
             .times(1)
-            .returning(|_, _, buffer| {
-                buffer.copy_from_slice(b"data");
-                Ok(())
+            .returning(|_, _, mut buffer| {
+                buffer.as_mut().copy_from_slice(b"data");
+                Ok(buffer)
             });
         lower
             .expect_get_slice_into()
@@ -200,10 +200,10 @@ mod tests {
             .returning(|_, _, _| {
                 Err(StorageErrorKind::Io.with_error(anyhow::anyhow!("source failed")))
             });
-        let storage = wrap_storage_with_storage_cache(cache, Arc::new(lower));
+        let reader = SplitStorageReader::for_test(Arc::new(lower)).with_storage_cache(cache);
         for _ in 0..2 {
             assert_eq!(
-                storage
+                reader
                     .get_slice(Path::new("object"), 0..4)
                     .await
                     .unwrap()
@@ -211,8 +211,8 @@ mod tests {
                 b"data"
             );
         }
-        assert!(storage.get_slice(Path::new("error"), 0..1).await.is_err());
-        drop(storage);
+        assert!(reader.get_slice(Path::new("error"), 0..1).await.is_err());
+        drop(reader);
         let bytes = tokio::time::timeout(Duration::from_secs(5), receiver)
             .await
             .unwrap()
