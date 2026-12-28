@@ -27,7 +27,9 @@ defaultable_clause = term | term_prefix | term_set | phrase | phrase_prefix
 ## Writing Queries
 ### Escaping Special Characters
 
-Some characters need to be escaped in non quoted terms because they are syntactically significant otherwise: special reserved characters are: `+` , `^`, `` ` ``, `:`, `{`, `}`, `"`, `[`, `]`, `(`, `)`, `~`, `!`, `\\`, `*`, `SPACE`. If such characters appear in query terms, they need to be escaped by prefixing them with an anti-slash `\`.
+Some characters need to be escaped in non quoted terms because they are syntactically significant otherwise: special reserved characters are: `+` , `^`, `` ` ``, `:`, `{`, `}`, `"`, `[`, `]`, `(`, `)`, `~`, `!`, `\\`, `*`, `?`, `/`, `SPACE`. If such characters appear in query terms, they need to be escaped by prefixing them with an anti-slash `\`.
+
+In a term set (`field:IN [...]`), do not escape `*`, `?`, `+`, `~`, `!` or `/`: write `path:IN [a/b]` or `path:IN ["a/b"]`. In an unquoted value, a backslash before one of these characters is part of the value.
 
 In quoted terms, the quote character in use `'` or `"` needs to be escaped.
 

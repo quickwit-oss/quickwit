@@ -96,6 +96,9 @@ ndjson:
   - {"object_multi": {"object_fast_field": 2}}
   - {"text_raw": "indexed-with-raw-tokenizer-dashes"}
   - {"text_raw": "indexed with raw tokenizer dashes"}
+  - {"text_raw": "/search?q=a*b"}
+  - {"text_raw": "/search?q=axb"}
+  - {"text_raw": "/searchXq=a*b"}
   - {"text_fast": "fast-text-value-dashes"}
   - {"text_fast": "fast text value whitespaces"}
 ---
