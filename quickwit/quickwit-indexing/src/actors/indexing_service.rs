@@ -51,14 +51,16 @@ use quickwit_proto::metastore::{
     ListIndexesMetadataRequest, ListSplitsRequest, MetastoreResult, MetastoreService,
     MetastoreServiceClient,
 };
-use quickwit_proto::types::{IndexId, IndexUid, IndexingPlanId, NodeId, PipelineUid, ShardId};
+use quickwit_proto::types::{
+    DocMappingUid, IndexId, IndexUid, IndexingPlanId, NodeId, PipelineUid, ShardId,
+};
 use quickwit_storage::StorageResolver;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
-use super::merge_pipeline::{MergePipeline, MergePipelineParams};
+use super::merge_pipeline::{MergePipeline, MergePipelineParams, RestartWithParams};
 use super::{FinishPendingMergesAndShutdownPipeline, MergePlanner, MergeSchedulerService};
 use crate::docs_clustering::Fingerprinter;
 use crate::models::{DetachIndexingPipeline, DetachMergePipeline, ObservePipeline, SpawnPipeline};
@@ -88,6 +90,7 @@ pub struct IndexingServiceCounters {
 struct MergePipelineHandle {
     mailbox: Mailbox<MergePlanner>,
     handle: ActorHandle<MergePipeline>,
+    doc_mapping_uid: DocMappingUid,
 }
 
 struct IndexingPipelineHandle {
@@ -358,11 +361,10 @@ impl IndexingService {
                     max_concurrent_split_uploads: self.max_concurrent_split_uploads,
                     event_broker: self.event_broker.clone(),
                 };
-                Some(self.get_or_create_merge_pipeline(
-                    merge_pipeline_params,
-                    immature_splits_opt,
-                    ctx,
-                )?)
+                let merge_planner_mailbox = self
+                    .get_or_create_merge_pipeline(merge_pipeline_params, immature_splits_opt, ctx)
+                    .await?;
+                Some(merge_planner_mailbox)
             } else {
                 None
             };
@@ -603,16 +605,30 @@ impl IndexingService {
         Ok(())
     }
 
-    fn get_or_create_merge_pipeline(
+    async fn get_or_create_merge_pipeline(
         &mut self,
         merge_pipeline_params: MergePipelineParams,
         immature_splits_opt: Option<Vec<SplitMetadata>>,
         ctx: &ActorContext<Self>,
     ) -> Result<Mailbox<MergePlanner>, IndexingError> {
+        let doc_mapping_uid = merge_pipeline_params.doc_mapper.doc_mapping_uid();
         if let Some(merge_pipeline_handle) = self
             .merge_pipeline_handles
-            .get(&merge_pipeline_params.pipeline_id)
+            .get_mut(&merge_pipeline_params.pipeline_id)
         {
+            // if the doc mapping changed we restart the merge pipeline
+            if merge_pipeline_handle.doc_mapping_uid != doc_mapping_uid {
+                merge_pipeline_handle
+                    .handle
+                    .mailbox()
+                    .send_message(RestartWithParams(merge_pipeline_params))
+                    .await
+                    .map_err(|error| {
+                        let message = format!("failed to restart merge pipeline: {error}");
+                        IndexingError::Internal(message)
+                    })?;
+                merge_pipeline_handle.doc_mapping_uid = doc_mapping_uid;
+            }
             return Ok(merge_pipeline_handle.mailbox.clone());
         }
         let merge_pipeline_id = merge_pipeline_params.pipeline_id.clone();
@@ -623,6 +639,7 @@ impl IndexingService {
         let merge_pipeline_handle = MergePipelineHandle {
             mailbox: merge_planner_mailbox.clone(),
             handle: pipeline_handle,
+            doc_mapping_uid,
         };
         self.merge_pipeline_handles
             .insert(merge_pipeline_id, merge_pipeline_handle);
@@ -1069,20 +1086,21 @@ mod tests {
     use quickwit_cluster::{ChitchatTransport, create_cluster_for_test};
     use quickwit_common::ServiceStream;
     use quickwit_common::rand::append_random_suffix;
+    use quickwit_config::merge_policy_config::{MergePolicyConfig, StableLogMergePolicyConfig};
     use quickwit_config::{
         IngestApiConfig, KafkaSourceParams, SourceConfig, SourceInputFormat, SourceParams,
         VecSourceParams,
     };
     use quickwit_ingest::{CreateQueueIfNotExistsRequest, init_ingest_api};
     use quickwit_metastore::{
-        AddSourceRequestExt, CreateIndexRequestExt, ListIndexesMetadataResponseExt, Split,
-        metastore_for_test,
+        AddSourceRequestExt, CreateIndexRequestExt, ListIndexesMetadataResponseExt,
+        MetastoreServiceStreamSplitsExt, Split, UpdateIndexRequestExt, metastore_for_test,
     };
     use quickwit_proto::indexing::IndexingTask;
     use quickwit_proto::metastore::{
         AddSourceRequest, CreateIndexRequest, DeleteIndexRequest, IndexMetadataResponse,
         IndexesMetadataResponse, ListIndexesMetadataResponse, ListSplitsResponse,
-        MockMetastoreService,
+        MockMetastoreService, UpdateIndexRequest,
     };
 
     use super::*;
@@ -1986,6 +2004,124 @@ mod tests {
                 .handle
                 .check_health(true))
         }
+    }
+
+    #[tokio::test]
+    async fn test_indexing_service_restarts_merge_pipeline_on_doc_mapping_update() {
+        quickwit_common::setup_logging_for_test();
+        let transport = ChitchatTransport::default();
+        let cluster = create_cluster_for_test(Vec::new(), &["indexer"], &transport, true)
+            .await
+            .unwrap();
+        let metastore = metastore_for_test();
+
+        let index_id = append_random_suffix("test-indexing-service-doc-mapping-update");
+        let index_uri = format!("ram:///indexes/{index_id}");
+        let mut index_config = IndexConfig::for_test(&index_id, &index_uri);
+        index_config.doc_mapping.tag_fields.clear();
+        index_config.indexing_settings.merge_policy =
+            MergePolicyConfig::StableLog(StableLogMergePolicyConfig {
+                merge_factor: 2,
+                max_merge_factor: 2,
+                ..Default::default()
+            });
+
+        let void_source_config = SourceConfig {
+            source_id: "test-source".to_string(),
+            num_pipelines: NonZeroUsize::MIN,
+            enabled: true,
+            source_params: SourceParams::void(),
+            transform_config: None,
+            input_format: SourceInputFormat::Json,
+        };
+        let create_index_request = CreateIndexRequest::try_from_index_and_source_configs(
+            &index_config,
+            std::slice::from_ref(&void_source_config),
+        )
+        .unwrap();
+        let index_uid: IndexUid = metastore
+            .create_index(create_index_request)
+            .await
+            .unwrap()
+            .index_uid()
+            .clone();
+
+        let universe = Universe::with_accelerated_time();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (indexing_service, indexing_service_handle) =
+            spawn_indexing_service_for_test(temp_dir.path(), &universe, metastore.clone(), cluster)
+                .await;
+
+        indexing_service
+            .ask_for_res(SpawnPipeline {
+                index_id: index_id.clone(),
+                source_config: void_source_config.clone(),
+                pipeline_uid: PipelineUid::for_test(0u128),
+            })
+            .await
+            .unwrap();
+
+        index_config.doc_mapping.doc_mapping_uid = DocMappingUid::random();
+        index_config
+            .doc_mapping
+            .tag_fields
+            .insert("owner".to_string());
+        let update_index_request = UpdateIndexRequest::try_from_updates(
+            index_uid.clone(),
+            &index_config.doc_mapping,
+            &index_config.indexing_settings,
+            &index_config.ingest_settings,
+            &index_config.search_settings,
+            &index_config.retention_policy_opt,
+        )
+        .unwrap();
+        metastore.update_index(update_index_request).await.unwrap();
+
+        for pipeline_ord in 1..=2u128 {
+            let doc = r#"{"timestamp": 1631072713, "body": "hello", "owner": "alice"}"#;
+            let source_config = SourceConfig {
+                source_params: SourceParams::Vec(VecSourceParams {
+                    docs: vec![doc.into()],
+                    batch_num_docs: 10,
+                    partition: format!("partition-{pipeline_ord}"),
+                }),
+                ..void_source_config.clone()
+            };
+            indexing_service
+                .ask_for_res(SpawnPipeline {
+                    index_id: index_id.clone(),
+                    source_config,
+                    pipeline_uid: PipelineUid::for_test(pipeline_ord),
+                })
+                .await
+                .unwrap();
+        }
+
+        let mut merged_split_opt: Option<SplitMetadata> = None;
+        for _ in 0..600 {
+            let list_splits_request =
+                ListSplitsRequest::try_from_index_uid(index_uid.clone()).unwrap();
+            merged_split_opt = metastore
+                .list_splits(list_splits_request)
+                .await
+                .unwrap()
+                .collect_splits_metadata()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|split_metadata| split_metadata.num_merge_ops > 0);
+            if merged_split_opt.is_some() {
+                break;
+            }
+            universe.sleep(Duration::from_secs(1)).await;
+        }
+        let merged_split = merged_split_opt.expect("the two splits should be merged");
+        assert_eq!(merged_split.num_docs, 2);
+        assert!(merged_split.tags.contains("owner:alice"));
+
+        let observation = indexing_service_handle.observe().await;
+        assert_eq!(observation.num_running_merge_pipelines, 1);
+        universe.quit().await;
     }
 
     #[tokio::test]

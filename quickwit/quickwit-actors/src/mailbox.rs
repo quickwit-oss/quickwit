@@ -346,6 +346,10 @@ impl<A: Actor> Inbox<A> {
         self.inner.rx.try_recv()
     }
 
+    pub async fn discard_messages(&self) {
+        while self.recv().await.is_ok() {}
+    }
+
     #[cfg(any(test, feature = "testsuite"))]
     pub async fn recv_typed_message<M: 'static>(&self) -> Result<M, RecvError> {
         loop {
