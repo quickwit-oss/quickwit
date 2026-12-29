@@ -74,7 +74,7 @@ Open-source search engine for observability (logs, traces, and soon metrics!).
 
 ![Quickwit Distributed Tracing](./docs/assets/images/quickwit-overview-light.svg#gh-light-mode-only)![Quickwit Distributed Tracing](./docs/assets/images/quickwit-overview-dark.svg#gh-dark-mode-only)
 
-- [Architecture overview]([https://quickwit.io/docs/distributed-tracing/overview](https://quickwit.io/docs/overview/architecture))
+- [Architecture overview](https://quickwit.io/docs/overview/architecture)
 - [Log management](https://quickwit.io/docs/log-management/overview)
 - [Distributed traces](https://quickwit.io/docs/distributed-tracing/overview)
 
