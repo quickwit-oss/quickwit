@@ -14,26 +14,32 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use futures::StreamExt;
-use pulsar::authentication::oauth2::{OAuth2Authentication, OAuth2Params};
-use pulsar::consumer::Message;
-use pulsar::message::proto::MessageIdData;
-use pulsar::{
-    Authentication, Consumer, DeserializeMessage, Payload, Pulsar, SubType, TokioExecutor,
-};
+use futures::future::{join_all, try_join_all};
+use magnetar::proto::pb::command_subscribe::SubType;
+use magnetar::proto::{IncomingMessage, TokenAuth};
+use magnetar::runtime_tokio::{ClientError, Consumer};
+use magnetar::{HandleState, MessageId, PulsarClient, SupervisorConfig};
+use magnetar_auth_oauth2::{ClientCredentialsFlow, Credentials};
 use quickwit_actors::{ActorExitStatus, Mailbox};
 use quickwit_config::{PulsarSourceAuth, PulsarSourceParams};
 use quickwit_metastore::checkpoint::{PartitionId, SourceCheckpoint};
 use quickwit_proto::metastore::SourceType;
 use quickwit_proto::types::{IndexUid, Position};
-use serde_json::{Value as JsonValue, json};
+use serde::Deserialize;
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time;
 use tracing::{debug, info, warn};
+use url::Url;
 
 use crate::actors::DocProcessor;
 use crate::source::{
@@ -41,7 +47,34 @@ use crate::source::{
     SourceRuntime, TypedSourceFactory,
 };
 
-type PulsarConsumer = Consumer<PulsarMessage, TokioExecutor>;
+/// How often the source looks at the state of each partition consumer. A
+/// consumer that is detached keeps `receive()` pending: reading its state is
+/// the only way to tell a partition nobody reads from an idle one.
+const HEALTH_CHECK_PERIOD: Duration = Duration::from_secs(10);
+
+/// How often a partition that stays detached from its broker is reported.
+const DETACHED_PARTITION_WARN_PERIOD: Duration = Duration::from_secs(60);
+
+/// Deadline for closing the consumers in the finalize of the source.
+/// `Consumer::close()` awaits a broker response, and runs inside
+/// `ActorHandle::kill().await`, which the indexing service awaits while
+/// applying an indexing plan — left unbounded, one silent broker wedges every
+/// pipeline shutdown/spawn on the node for good.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Messages the partition consumers may hand over ahead of the source. Small
+/// on purpose: each consumer already holds its own receiver queue, and a full
+/// channel is what stops it from asking its broker for more.
+const MESSAGE_CHANNEL_CAPACITY: usize = 64;
+
+/// How often the OAuth2 token is checked for renewal. The client reads the
+/// cached token on each (re)connection and never renews it by itself.
+const OAUTH2_REFRESH_PERIOD: Duration = Duration::from_secs(10);
+
+/// Deadline for a request to the OAuth2 issuer. An issuer that accepts a
+/// connection and never answers must not hold the renewal of the token back
+/// until the token expires.
+const OAUTH2_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct PulsarSourceFactory;
 
@@ -74,9 +107,12 @@ pub struct PulsarSourceState {
 pub struct PulsarSource {
     source_runtime: SourceRuntime,
     source_params: PulsarSourceParams,
-    pulsar_consumer: PulsarConsumer,
+    partition_consumers: PartitionConsumers,
     subscription_name: String,
     current_positions: BTreeMap<PartitionId, Position>,
+    // Last time the state of the partition consumers was read (see
+    // [`HEALTH_CHECK_PERIOD`]).
+    last_health_check_at: Instant,
     state: PulsarSourceState,
 }
 
@@ -111,45 +147,44 @@ impl PulsarSource {
         // Current positions are built mapping the topic ID to the last-saved
         // message ID, pulsar ensures these topics (and topic partitions) are
         // unique so that we don't inadvertently clash.
+        let partition_topics = partition_topics(pulsar.client(), &source_params.topics).await?;
         let mut current_positions = BTreeMap::new();
-        for topic in source_params.topics.iter() {
-            let partitions = pulsar.lookup_partitioned_topic(topic).await?;
+        for partition_topic in &partition_topics {
+            let partition_id = PartitionId::from(partition_topic.as_str());
+            let position_opt = checkpoint.position_for_partition(&partition_id).cloned();
 
-            for (partition, _) in partitions {
-                let partition_id = PartitionId::from(partition);
-                let position_opt = checkpoint.position_for_partition(&partition_id).cloned();
-
-                if let Some(position) = position_opt {
-                    current_positions.insert(partition_id, position);
-                }
+            if let Some(position) = position_opt {
+                current_positions.insert(partition_id, position);
             }
         }
-        let pulsar_consumer = create_pulsar_consumer(
-            subscription_name.clone(),
-            source_params.clone(),
+        let partition_consumers = PartitionConsumers::subscribe(
             pulsar,
-            current_positions.clone(),
+            partition_topics,
+            &subscription_name,
+            &source_params.consumer_name,
+            &current_positions,
         )
         .await?;
 
         Ok(Self {
             source_runtime,
             source_params,
-            pulsar_consumer,
+            partition_consumers,
             subscription_name,
             current_positions,
+            last_health_check_at: Instant::now(),
             state: PulsarSourceState::default(),
         })
     }
 
     fn process_message(
         &mut self,
-        message: Message<PulsarMessage>,
+        topic: &str,
+        message: IncomingMessage,
         batch: &mut BatchBuilder,
     ) -> anyhow::Result<()> {
-        let current_position = msg_id_to_position(message.message_id());
-        let doc = message.deserialize();
-        self.add_doc_to_batch(&message.topic, current_position, doc, batch)
+        let current_position = msg_id_to_position(&message.message_id);
+        self.add_doc_to_batch(topic, current_position, message.payload, batch)
     }
 
     fn add_doc_to_batch(
@@ -196,16 +231,14 @@ impl PulsarSource {
         Ok(())
     }
 
-    async fn try_ack_messages(&mut self, checkpoint: SourceCheckpoint) -> anyhow::Result<()> {
+    fn ack_messages(&mut self, checkpoint: SourceCheckpoint) {
         debug!(ckpt = ?checkpoint, "truncating message queue");
         for (partition, position) in checkpoint.iter() {
-            if let Some(msg_id) = msg_id_from_position(&position) {
-                self.pulsar_consumer
-                    .cumulative_ack_with_id(partition.0.as_ref(), msg_id)
-                    .await?;
+            if let Some(message_id) = msg_id_from_position(&position) {
+                self.partition_consumers
+                    .ack_cumulative(&partition, message_id);
             }
         }
-        Ok(())
     }
 }
 
@@ -223,15 +256,10 @@ impl Source for PulsarSource {
 
         loop {
             tokio::select! {
-                // This does not actually acquire the lock of the mutex internally
-                // we're using the mutex in order to convince the Rust compiler
-                // that we can use the consumer within this Sync context.
-                message = self.pulsar_consumer.next() => {
-                    let message = message
-                        .ok_or_else(|| ActorExitStatus::from(anyhow!("consumer was dropped")))?
-                        .map_err(|e| ActorExitStatus::from(anyhow!("failed to get message from consumer: {:?}", e)))?;
+                received = self.partition_consumers.receive() => {
+                    let (topic, message) = received.map_err(ActorExitStatus::from)?;
 
-                    self.process_message(message, &mut batch_builder).map_err(ActorExitStatus::from)?;
+                    self.process_message(&topic, message, &mut batch_builder).map_err(ActorExitStatus::from)?;
 
                     if batch_builder.num_bytes >= BATCH_NUM_BYTES_LIMIT {
                         break;
@@ -254,6 +282,14 @@ impl Source for PulsarSource {
             let message = batch_builder.build();
             ctx.send_message(doc_processor_mailbox, message).await?;
         }
+        if self.last_health_check_at.elapsed() >= HEALTH_CHECK_PERIOD {
+            // Whether messages flow or not: the other partitions keep the
+            // source busy while one of them is read by nobody.
+            self.partition_consumers
+                .check_health()
+                .map_err(ActorExitStatus::from)?;
+            self.last_health_check_at = Instant::now();
+        }
         Ok(Duration::default())
     }
 
@@ -262,7 +298,8 @@ impl Source for PulsarSource {
         checkpoint: SourceCheckpoint,
         _ctx: &SourceContext,
     ) -> anyhow::Result<()> {
-        self.try_ack_messages(checkpoint).await
+        self.ack_messages(checkpoint);
+        Ok(())
     }
 
     fn name(&self) -> String {
@@ -274,7 +311,14 @@ impl Source for PulsarSource {
         _exit_status: &ActorExitStatus,
         _ctx: &SourceContext,
     ) -> anyhow::Result<()> {
-        self.pulsar_consumer.close().await?;
+        // Best effort: the brokers reap the consumers of a client that goes
+        // away, whereas a source that hangs here holds its pipeline back.
+        if time::timeout(CLOSE_TIMEOUT, self.partition_consumers.close())
+            .await
+            .is_err()
+        {
+            warn!("closing pulsar consumers timed out");
+        }
         Ok(())
     }
 
@@ -285,6 +329,7 @@ impl Source for PulsarSource {
             "topics": self.source_params.topics,
             "subscription_name": self.subscription_name,
             "consumer_name": self.source_params.consumer_name,
+            "partitions": self.partition_consumers.observable_state(),
             "num_bytes_processed": self.state.num_bytes_processed,
             "num_messages_processed": self.state.num_messages_processed,
             "num_invalid_messages": self.state.num_invalid_messages,
@@ -292,53 +337,259 @@ impl Source for PulsarSource {
     }
 }
 
-#[derive(Debug)]
-struct PulsarMessage;
+/// A message and the partition topic it was read from, or why reading that
+/// partition failed.
+type ReceivedMessage = (Arc<str>, Result<IncomingMessage, ClientError>);
 
-impl DeserializeMessage for PulsarMessage {
-    type Output = Bytes;
+/// A background task that stops with the value that owns it.
+struct AbortOnDrop(JoinHandle<()>);
 
-    fn deserialize_message(payload: &Payload) -> Self::Output {
-        Bytes::from(payload.data.clone())
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
-#[tracing::instrument(name = "pulsar-consumer", skip(pulsar))]
-/// Creates a new pulsar consumer
-async fn create_pulsar_consumer(
-    subscription_name: String,
-    params: PulsarSourceParams,
-    pulsar: Pulsar<TokioExecutor>,
-    current_positions: BTreeMap<PartitionId, Position>,
-) -> anyhow::Result<PulsarConsumer> {
-    let mut consumer: Consumer<PulsarMessage, _> = pulsar
-        .consumer()
-        .with_topics(&params.topics)
-        .with_consumer_name(&params.consumer_name)
-        .with_subscription(subscription_name)
-        .with_subscription_type(SubType::Failover)
-        .build()
-        .await?;
+struct PartitionConsumer {
+    consumer: Consumer,
+    // Hands the messages of the partition over to the source.
+    _forwarder: AbortOnDrop,
+    // Last time this partition was reported as detached from its broker.
+    last_detached_warning_at: Option<Instant>,
+}
 
-    let consumer_ids = consumer
-        .consumer_id()
-        .into_iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>();
-    info!(positions = ?current_positions, "seeking to last checkpoint positions");
-    for (_, position) in current_positions {
-        let seek_to = msg_id_from_position(&position);
+/// One consumer per topic partition, all on the subscription of the source.
+///
+/// The source holds the consumer of each partition, not a multi-topics
+/// consumer, for two reasons. A partition whose consumer is lost for good has
+/// to stop the source, and a multi-topics consumer keeps serving the other
+/// partitions without a word. And only the consumer of a partition can be
+/// sought to the checkpoint of that partition alone.
+struct PartitionConsumers {
+    // `None` once closed.
+    connection: Option<PulsarConnection>,
+    consumers: BTreeMap<Arc<str>, PartitionConsumer>,
+    messages_rx: mpsc::Receiver<ReceivedMessage>,
+}
 
-        if seek_to.is_some() {
-            consumer
-                .seek(Some(consumer_ids.clone()), seek_to, None, pulsar.clone())
-                .await?;
+impl PartitionConsumers {
+    /// Subscribes to every partition topic, then moves the partitions that have
+    /// a checkpoint to it.
+    #[tracing::instrument(name = "pulsar-consumer", skip(connection, current_positions))]
+    async fn subscribe(
+        connection: PulsarConnection,
+        partition_topics: Vec<String>,
+        subscription_name: &str,
+        consumer_name: &str,
+        current_positions: &BTreeMap<PartitionId, Position>,
+    ) -> anyhow::Result<Self> {
+        let client = connection.client();
+        let consumers: Vec<Consumer> =
+            try_join_all(partition_topics.iter().map(|partition_topic| async move {
+                client
+                    .consumer(partition_topic.as_str())
+                    .name(consumer_name)
+                    .subscription(subscription_name)
+                    .subscription_type(SubType::Failover)
+                    .subscribe()
+                    .await
+                    .with_context(|| format!("failed to subscribe to `{partition_topic}`"))
+            }))
+            .await?;
+
+        info!(positions = ?current_positions, "seeking to last checkpoint positions");
+        let seeks =
+            partition_topics
+                .iter()
+                .zip(&consumers)
+                .filter_map(|(partition_topic, consumer)| {
+                    let partition_id = PartitionId::from(partition_topic.as_str());
+                    let message_id = msg_id_from_position(current_positions.get(&partition_id)?)?;
+                    Some(async move {
+                        consumer
+                            .seek_to_message(message_id)
+                            .await
+                            .with_context(|| format!("failed to seek `{partition_topic}`"))
+                    })
+                });
+        try_join_all(seeks).await?;
+
+        let (messages_tx, messages_rx) = mpsc::channel(MESSAGE_CHANNEL_CAPACITY);
+        let consumers = partition_topics
+            .into_iter()
+            .zip(consumers)
+            .map(|(partition_topic, consumer)| {
+                let partition_topic: Arc<str> = Arc::from(partition_topic);
+                let forwarder = tokio::spawn(forward_messages(
+                    partition_topic.clone(),
+                    consumer.clone(),
+                    messages_tx.clone(),
+                ));
+                let partition_consumer = PartitionConsumer {
+                    consumer,
+                    _forwarder: AbortOnDrop(forwarder),
+                    last_detached_warning_at: None,
+                };
+                (partition_topic, partition_consumer)
+            })
+            .collect();
+
+        Ok(Self {
+            connection: Some(connection),
+            consumers,
+            messages_rx,
+        })
+    }
+
+    /// The next message of any partition, with the partition topic it was read
+    /// from. Fails when a partition cannot be read any more. Dropping the future
+    /// loses no message.
+    async fn receive(&mut self) -> anyhow::Result<(Arc<str>, IncomingMessage)> {
+        let (partition_topic, result) = self
+            .messages_rx
+            .recv()
+            .await
+            .context("pulsar consumers are closed")?;
+        let message = result
+            .with_context(|| format!("failed to receive a message from `{partition_topic}`"))?;
+        Ok((partition_topic, message))
+    }
+
+    /// Acknowledges every message of a partition up to the given one. The
+    /// acknowledgement is handed to the client and sent without waiting for the
+    /// broker: the source loop must not wait on a broker that does not answer,
+    /// and the next acknowledgement of the partition covers this one. A
+    /// partition this source does not read is left alone: a checkpoint keeps the
+    /// partitions of the topics a source no longer lists.
+    fn ack_cumulative(&self, partition_id: &PartitionId, message_id: MessageId) {
+        if let Some(partition_consumer) = self.consumers.get(partition_id.0.as_str()) {
+            partition_consumer
+                .consumer
+                .ack_grouped_cumulative(message_id);
         }
     }
-    Ok(consumer)
+
+    /// Fails when the consumer of a partition is lost for good: nothing but a
+    /// new source reads that partition again. A consumer detached from its
+    /// broker re-attaches by itself for as long as it takes, so it is reported
+    /// and left to it.
+    fn check_health(&mut self) -> anyhow::Result<()> {
+        for (partition_topic, partition_consumer) in &mut self.consumers {
+            match partition_consumer.consumer.state() {
+                HandleState::Ready => partition_consumer.last_detached_warning_at = None,
+                HandleState::Reattaching {
+                    attempts,
+                    last_error,
+                } => {
+                    let warning_due = match partition_consumer.last_detached_warning_at {
+                        Some(warned_at) => warned_at.elapsed() >= DETACHED_PARTITION_WARN_PERIOD,
+                        None => true,
+                    };
+                    if warning_due {
+                        warn!(
+                            topic=%partition_topic,
+                            attempts,
+                            ?last_error,
+                            "pulsar consumer is detached from its broker and re-attaching"
+                        );
+                        partition_consumer.last_detached_warning_at = Some(Instant::now());
+                    }
+                }
+                state @ (HandleState::Terminated(_) | HandleState::Closed) => {
+                    bail!("pulsar consumer of `{partition_topic}` is lost: {state:?}");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The state of the consumer of each partition.
+    fn observable_state(&self) -> JsonValue {
+        let partitions: JsonMap<String, JsonValue> = self
+            .consumers
+            .iter()
+            .map(|(partition_topic, partition_consumer)| {
+                let state = match partition_consumer.consumer.state() {
+                    HandleState::Ready => "ready",
+                    HandleState::Reattaching { .. } => "reattaching",
+                    HandleState::Terminated(_) => "terminated",
+                    HandleState::Closed => "closed",
+                    _ => "unknown",
+                };
+                (partition_topic.to_string(), JsonValue::from(state))
+            })
+            .collect();
+        JsonValue::Object(partitions)
+    }
+
+    /// Closes the consumers, then the client. Waits for the brokers to answer:
+    /// the caller bounds it.
+    async fn close(&mut self) {
+        let consumers = std::mem::take(&mut self.consumers);
+        let closes =
+            consumers
+                .into_iter()
+                .map(|(partition_topic, partition_consumer)| async move {
+                    let PartitionConsumer {
+                        consumer,
+                        _forwarder,
+                        ..
+                    } = partition_consumer;
+                    drop(_forwarder);
+                    if let Err(error) = consumer.close().await {
+                        warn!(topic=%partition_topic, %error, "failed to close pulsar consumer");
+                    }
+                });
+        join_all(closes).await;
+        if let Some(connection) = self.connection.take() {
+            connection.close().await;
+        }
+    }
 }
 
-fn msg_id_to_position(msg: &MessageIdData) -> Position {
+/// Hands the messages of a partition over to the source, until the source goes
+/// away or reading fails. The source stops on a failure, so the task ends with
+/// it: nothing is read past a message that was not handed over.
+async fn forward_messages(
+    partition_topic: Arc<str>,
+    consumer: Consumer,
+    messages_tx: mpsc::Sender<ReceivedMessage>,
+) {
+    loop {
+        let result = consumer.receive().await;
+        let failed = result.is_err();
+        let source_gone = messages_tx
+            .send((partition_topic.clone(), result))
+            .await
+            .is_err();
+        if failed || source_gone {
+            return;
+        }
+    }
+}
+
+/// The topics to subscribe to: a partitioned topic is read through one topic
+/// per partition, named `<topic>-partition-<n>`, and any other topic as it is.
+/// These names are the partition IDs of the source checkpoint.
+async fn partition_topics(client: &PulsarClient, topics: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut partition_topics = Vec::new();
+    for topic in topics {
+        let num_partitions = client
+            .partitions_for_topic(topic)
+            .await
+            .with_context(|| format!("failed to look up the partitions of `{topic}`"))?;
+        if num_partitions == 0 {
+            partition_topics.push(topic.clone());
+            continue;
+        }
+        partition_topics
+            .extend((0..num_partitions).map(|partition| format!("{topic}-partition-{partition}")));
+    }
+    Ok(partition_topics)
+}
+
+fn msg_id_to_position(msg: &MessageId) -> Position {
     // The order of these fields are important as they affect the sorting
     // of the checkpoint positions.
     //
@@ -355,25 +606,28 @@ fn msg_id_to_position(msg: &MessageIdData) -> Position {
         "{:0>20},{:0>20},{},{},{}",
         msg.ledger_id,
         msg.entry_id,
-        msg.batch_index
-            .map(|v| format!("{v:010}"))
-            .unwrap_or_default(),
-        msg.partition
-            .and_then(|v| if v < 0 {
-                None
-            } else {
-                Some(format!("{v:010}"))
-            })
-            .unwrap_or_default(),
-        msg.batch_size
-            .map(|v| format!("{v:010}"))
-            .unwrap_or_default(),
+        optional_id_part(msg.batch_index),
+        optional_id_part(msg.partition),
+        // The last part is the size of the batch. It is left empty: the positions
+        // committed so far have none, and the position of a message must read the
+        // same whichever client read the message, or the message at the checkpoint
+        // is taken for a new one and indexed twice.
+        "",
     );
 
     Position::from(position_str)
 }
 
-fn msg_id_from_position(position: &Position) -> Option<MessageIdData> {
+/// A part of a message ID that the message may not have: `-1` stands for
+/// "none" in a [`MessageId`] and is written as an empty string in a position.
+fn optional_id_part(value: i32) -> String {
+    if value < 0 {
+        return String::new();
+    }
+    format!("{value:010}")
+}
+
+fn msg_id_from_position(position: &Position) -> Option<MessageId> {
     let Position::Offset(offset) = position else {
         return None;
     };
@@ -381,33 +635,69 @@ fn msg_id_from_position(position: &Position) -> Option<MessageIdData> {
 
     let ledger_id = parts.next()?.parse::<u64>().ok()?;
     let entry_id = parts.next()?.parse::<u64>().ok()?;
-    let batch_index = parts.next()?.parse::<i32>().ok();
+    let batch_index = parts.next()?.parse::<i32>().unwrap_or(-1);
     let partition = parts.next()?.parse::<i32>().unwrap_or(-1);
-    let batch_size = parts.next()?.parse::<i32>().ok();
+    let batch_size = parts.next()?.parse::<i32>().unwrap_or(-1);
 
-    Some(MessageIdData {
+    Some(MessageId {
         ledger_id,
         entry_id,
+        partition,
         batch_index,
         batch_size,
-        partition: Some(partition),
-        ack_set: Vec::new(),
-        first_chunk_message_id: None,
     })
 }
 
-async fn connect_pulsar(params: &PulsarSourceParams) -> anyhow::Result<Pulsar<TokioExecutor>> {
-    let mut builder = Pulsar::builder(&params.address, TokioExecutor);
+/// A Pulsar client and what keeps it usable.
+struct PulsarConnection {
+    // `None` once closed.
+    client: Option<PulsarClient>,
+    // Renews the OAuth2 token for as long as the client is used.
+    _oauth2_refresher: Option<AbortOnDrop>,
+}
+
+impl PulsarConnection {
+    fn client(&self) -> &PulsarClient {
+        self.client
+            .as_ref()
+            .expect("the client should be there until the connection is closed")
+    }
+
+    /// Closes the connections of the client and waits for them.
+    async fn close(mut self) {
+        if let Some(client) = self.client.take() {
+            client.close().await;
+        }
+    }
+}
+
+impl Drop for PulsarConnection {
+    /// A client that is only dropped keeps its connections, and reconnects
+    /// them for ever: a source that fails while it is set up, or whose finalize
+    /// times out, must not leave one behind each time its pipeline is spawned.
+    fn drop(&mut self) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(client.close());
+        }
+    }
+}
+
+async fn connect_pulsar(params: &PulsarSourceParams) -> anyhow::Result<PulsarConnection> {
+    let mut builder = PulsarClient::builder()
+        .service_url(params.address.as_str())
+        // Without it the client gives up on the first transport error. With it,
+        // the client reconnects for as long as it takes and re-attaches its
+        // consumers by itself.
+        .enable_reconnect(SupervisorConfig::default());
+    let mut oauth2_refresher = None;
 
     match params.authentication.clone() {
         None => {}
         Some(PulsarSourceAuth::Token(token)) => {
-            let auth = Authentication {
-                name: "token".to_string(),
-                data: token.as_bytes().to_vec(),
-            };
-
-            builder = builder.with_auth(auth);
+            builder = builder.auth(Arc::new(TokenAuth::from_string(token)));
         }
         Some(PulsarSourceAuth::Oauth2 {
             issuer_url,
@@ -415,27 +705,270 @@ async fn connect_pulsar(params: &PulsarSourceParams) -> anyhow::Result<Pulsar<To
             audience,
             scope,
         }) => {
-            let auth = OAuth2Params {
-                issuer_url,
-                credentials_url,
-                audience,
-                scope,
-            };
-            builder = builder.with_auth_provider(OAuth2Authentication::client_credentials(auth));
+            let flow = Arc::new(oauth2_flow(&issuer_url, &credentials_url, audience, scope).await?);
+            // The client reads the cached token when it connects.
+            time::timeout(OAUTH2_REQUEST_TIMEOUT, flow.ensure_fresh())
+                .await
+                .context("fetching the OAuth2 token timed out")?
+                .context("failed to fetch the OAuth2 token")?;
+            oauth2_refresher = Some(AbortOnDrop(tokio::spawn(refresh_oauth2_token(
+                flow.clone(),
+            ))));
+            builder = builder.auth(flow);
         }
     }
-    let pulsar: Pulsar<_> = builder.build().await?;
-    Ok(pulsar)
+    let client = builder.build().await?;
+    Ok(PulsarConnection {
+        client: Some(client),
+        _oauth2_refresher: oauth2_refresher,
+    })
+}
+
+async fn oauth2_flow(
+    issuer_url: &str,
+    credentials_url: &str,
+    audience_opt: Option<String>,
+    scope_opt: Option<String>,
+) -> anyhow::Result<ClientCredentialsFlow> {
+    let credentials = oauth2_credentials(credentials_url).await?;
+    let issuer_url = Url::parse(issuer_url).context("invalid OAuth2 issuer URL")?;
+    let token_endpoint = oauth2_token_endpoint(&issuer_url).await?;
+    let mut builder = ClientCredentialsFlow::builder()
+        .issuer_url(issuer_url)
+        .token_endpoint(token_endpoint)
+        .credentials(credentials);
+    if let Some(audience) = audience_opt {
+        builder = builder.audience(audience);
+    }
+    if let Some(scope) = scope_opt {
+        builder = builder.scope(scope);
+    }
+    builder.build().context("invalid OAuth2 parameters")
+}
+
+/// What an OAuth2 issuer publishes about itself (OpenID Connect discovery).
+#[derive(Deserialize)]
+struct OidcConfiguration {
+    token_endpoint: String,
+}
+
+/// Asks the issuer where tokens are requested. The client would otherwise
+/// assume the layout of one identity provider.
+async fn oauth2_token_endpoint(issuer_url: &Url) -> anyhow::Result<Url> {
+    let discovery_url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer_url.as_str().trim_end_matches('/')
+    );
+    let configuration: OidcConfiguration = reqwest::Client::new()
+        .get(&discovery_url)
+        .timeout(OAUTH2_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .with_context(|| format!("failed to fetch `{discovery_url}`"))?
+        .json()
+        .await
+        .with_context(|| format!("failed to parse `{discovery_url}`"))?;
+    Url::parse(&configuration.token_endpoint).context("invalid OAuth2 token endpoint")
+}
+
+/// The key file of an OAuth2 client, as Pulsar clients read it.
+#[derive(Deserialize)]
+struct OAuth2KeyFile {
+    client_id: String,
+    client_secret: String,
+}
+
+/// Reads the key file that `credentials_url` holds (`data:` URL) or points to
+/// (`file:` URL).
+async fn oauth2_credentials(credentials_url: &str) -> anyhow::Result<Credentials> {
+    let key_file_content = match credentials_url.strip_prefix("data:") {
+        Some(data) => oauth2_key_file_from_data_url(data)?,
+        None => {
+            let credentials_url =
+                Url::parse(credentials_url).context("invalid OAuth2 credentials URL")?;
+            if credentials_url.scheme() != "file" {
+                bail!(
+                    "unsupported OAuth2 credentials URL scheme `{}`: `file` and `data` are \
+                     supported",
+                    credentials_url.scheme()
+                );
+            }
+            let key_file_path = credentials_url
+                .to_file_path()
+                .map_err(|_| anyhow!("invalid OAuth2 credentials file URL"))?;
+            tokio::fs::read(&key_file_path).await.with_context(|| {
+                format!(
+                    "failed to read the OAuth2 credentials file `{}`",
+                    key_file_path.display()
+                )
+            })?
+        }
+    };
+    let key_file: OAuth2KeyFile = serde_json::from_slice(&key_file_content)
+        .context("failed to parse the OAuth2 credentials")?;
+    Ok(Credentials::KeyFile {
+        client_id: key_file.client_id,
+        client_secret: key_file.client_secret,
+    })
+}
+
+/// The content of a `data:` URL, without its scheme: `<media type>[;base64],<data>`.
+fn oauth2_key_file_from_data_url(data_url: &str) -> anyhow::Result<Vec<u8>> {
+    let (header, data) = data_url
+        .split_once(',')
+        .context("invalid OAuth2 credentials data URL")?;
+    if !header.ends_with(";base64") {
+        return Ok(data.as_bytes().to_vec());
+    }
+    BASE64_STANDARD
+        .decode(data)
+        .context("invalid base64 in the OAuth2 credentials data URL")
+}
+
+/// Keeps the cached OAuth2 token valid: the client reads it on each connection
+/// and does not renew it.
+async fn refresh_oauth2_token(flow: Arc<ClientCredentialsFlow>) {
+    let mut interval = time::interval(OAUTH2_REFRESH_PERIOD);
+    loop {
+        interval.tick().await;
+        match time::timeout(OAUTH2_REQUEST_TIMEOUT, flow.ensure_fresh()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "failed to renew the OAuth2 token"),
+            Err(_) => warn!("renewing the OAuth2 token timed out"),
+        }
+    }
 }
 
 /// Checks whether we can establish a connection to the pulsar broker.
 pub(crate) async fn check_connectivity(params: &PulsarSourceParams) -> anyhow::Result<()> {
-    connect_pulsar(params).await?;
+    let connection = connect_pulsar(params).await?;
+    connection.close().await;
     Ok(())
 }
 
 fn subscription_name(index_uid: &IndexUid, source_id: &str) -> String {
     format!("quickwit-{index_uid}-{source_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use magnetar::MessageId;
+    use quickwit_proto::types::Position;
+
+    use super::{
+        msg_id_from_position, msg_id_to_position, oauth2_credentials, oauth2_key_file_from_data_url,
+    };
+
+    #[test]
+    fn test_position_serialization() {
+        // The position of a message has no batch size, whatever its ID carries:
+        // it is the position pulsar-rs wrote for that message.
+        let batch_member_id = MessageId {
+            ledger_id: 1,
+            entry_id: 134,
+            batch_index: 3,
+            partition: -1,
+            batch_size: 6,
+        };
+
+        let position = msg_id_to_position(&batch_member_id);
+        assert_eq!(
+            position.to_string(),
+            format!("{:0>20},{:0>20},{:010},,", 1, 134, 3)
+        );
+        let retrieved_id = msg_id_from_position(&position)
+            .expect("Successfully deserialize message ID from position.");
+        assert_eq!(
+            retrieved_id,
+            MessageId {
+                batch_size: -1,
+                ..batch_member_id
+            }
+        );
+
+        let partitioned_id = MessageId {
+            ledger_id: 1,
+            entry_id: 134,
+            batch_index: 3,
+            partition: 5,
+            batch_size: 6,
+        };
+
+        let position = msg_id_to_position(&partitioned_id);
+        assert_eq!(
+            position.to_string(),
+            format!("{:0>20},{:0>20},{:010},{:010},", 1, 134, 3, 5)
+        );
+        let retrieved_id = msg_id_from_position(&position)
+            .expect("Successfully deserialize message ID from position.");
+        assert_eq!(
+            retrieved_id,
+            MessageId {
+                batch_size: -1,
+                ..partitioned_id
+            }
+        );
+
+        for batch_size in [-1, 0] {
+            let unbatched_id = MessageId {
+                ledger_id: 1,
+                entry_id: 4,
+                batch_index: -1,
+                partition: -1,
+                batch_size,
+            };
+
+            let position = msg_id_to_position(&unbatched_id);
+            assert_eq!(position.to_string(), format!("{:0>20},{:0>20},,,", 1, 4));
+            let retrieved_id = msg_id_from_position(&position)
+                .expect("Successfully deserialize message ID from position.");
+            assert_eq!(
+                retrieved_id,
+                MessageId {
+                    batch_size: -1,
+                    ..unbatched_id
+                }
+            );
+        }
+
+        // A position that carries a batch size is still read.
+        let position_with_batch_size = Position::from(format!(
+            "{:0>20},{:0>20},{:010},{:010},{:010}",
+            1, 134, 3, 5, 6
+        ));
+        assert_eq!(
+            msg_id_from_position(&position_with_batch_size),
+            Some(partitioned_id)
+        );
+    }
+
+    #[test]
+    fn test_oauth2_key_file_from_data_url() {
+        let key_file = r#"{"client_id":"id","client_secret":"secret"}"#;
+        assert_eq!(
+            oauth2_key_file_from_data_url(&format!("application/json,{key_file}")).unwrap(),
+            key_file.as_bytes()
+        );
+        assert_eq!(
+            oauth2_key_file_from_data_url(
+                "application/json;base64,\
+                 eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ=="
+            )
+            .unwrap(),
+            key_file.as_bytes()
+        );
+        oauth2_key_file_from_data_url("application/json;base64").unwrap_err();
+        oauth2_key_file_from_data_url("application/json;base64,not base64").unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_credentials_rejects_other_schemes() {
+        let error = oauth2_credentials("https://example.com/key.json")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported"));
+    }
 }
 
 #[cfg(all(test, feature = "pulsar-broker-tests"))]
@@ -444,7 +977,7 @@ mod pulsar_broker_tests {
     use std::num::NonZeroUsize;
     use std::ops::Range;
 
-    use futures::future::join_all;
+    use magnetar::OutgoingMessage;
     use quickwit_actors::{ActorHandle, HEARTBEAT, Inbox, Universe};
     use quickwit_common::rand::append_random_suffix;
     use quickwit_config::{SourceConfig, SourceInputFormat, SourceParams};
@@ -455,7 +988,7 @@ mod pulsar_broker_tests {
 
     use super::*;
     use crate::actors::DocProcessor;
-    use crate::source::pulsar_source::{msg_id_from_position, msg_id_to_position};
+    use crate::source::pulsar_source::msg_id_to_position;
     use crate::source::test_setup_helper::setup_index;
     use crate::source::tests::SourceRuntimeBuilder;
     use crate::source::{RawDocBatch, SourceActor, SuggestTruncate, quickwit_supported_sources};
@@ -550,30 +1083,50 @@ mod pulsar_broker_tests {
     where
         M: Fn(&str, usize) -> JsonValue,
     {
-        let client = Pulsar::builder(PULSAR_URI, TokioExecutor).build().await?;
+        let client = PulsarClient::builder()
+            .service_url(PULSAR_URI)
+            .build()
+            .await?;
 
         let mut pending_messages = Vec::new();
         for topic in topics {
             let mut topic_messages = Vec::with_capacity(range_message_ids.len());
-            let mut producer = client
-                .producer()
-                .with_name(append_random_suffix(CLIENT_NAME))
-                .with_topic(topic.as_ref())
-                .build()
-                .await?;
-
             for id in range_message_ids.clone() {
                 let msg = (message_fn)(topic.as_ref(), id).to_string();
                 topic_messages.push(msg);
             }
 
-            let futures = producer.send_all(topic_messages.clone()).await?;
-            let receipts = join_all(futures).await;
+            let num_partitions = client.partitions_for_topic(topic.as_ref()).await?;
+            let mut message_ids: Vec<MessageId> = Vec::with_capacity(topic_messages.len());
+            if num_partitions == 0 {
+                let producer = client
+                    .producer(topic.as_ref())
+                    .name(append_random_suffix(CLIENT_NAME))
+                    .create()
+                    .await?;
+                let sends = topic_messages
+                    .iter()
+                    .map(|msg| producer.send(OutgoingMessage::with_payload(msg.clone()).into()));
+                for result in join_all(sends).await {
+                    message_ids.push(result?);
+                }
+                producer.close().await.expect("Close connection.");
+            } else {
+                let producer = client
+                    .partitioned_producer(topic.as_ref())
+                    .name(append_random_suffix(CLIENT_NAME))
+                    .create()
+                    .await?;
+                for msg in &topic_messages {
+                    let message = OutgoingMessage::with_payload(msg.clone());
+                    message_ids.push(producer.send(message).await?);
+                }
+                producer.close().await.expect("Close connection.");
+            }
 
             let mut last_expected_position = Position::Beginning;
-            for result in receipts {
-                let msg_id = result?.message_id.unwrap();
-                last_expected_position = msg_id_to_position(&msg_id);
+            for msg_id in &message_ids {
+                last_expected_position = msg_id_to_position(msg_id);
             }
 
             topic_messages.sort();
@@ -581,8 +1134,8 @@ mod pulsar_broker_tests {
                 messages: topic_messages,
                 expected_position: last_expected_position,
             });
-            producer.close().await.expect("Close connection.");
         }
+        client.close().await;
 
         Ok(pending_messages)
     }
@@ -620,6 +1173,43 @@ mod pulsar_broker_tests {
 
         let (_exit_status, exit_state) = source_handle.quit().await;
         exit_state
+    }
+
+    /// Waits until the source has processed `num_expected` messages.
+    async fn wait_for_messages(source_handle: &ActorHandle<SourceActor>, num_expected: usize) {
+        loop {
+            let observation = source_handle.observe().await;
+            let num_messages_processed = observation
+                .state
+                .get("num_messages_processed")
+                .unwrap()
+                .as_u64()
+                .unwrap();
+            if num_messages_processed >= num_expected as u64 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Unloads a topic from its broker. The broker detaches every consumer and
+    /// producer of the topic, as it does when it restarts or hands the topic
+    /// over to another broker.
+    async fn unload_topic(topic: &str) {
+        let client = reqwest::Client::new();
+        let res = client
+            .put(format!(
+                "{PULSAR_ADMIN_URI}/admin/v2/persistent/public/default/{topic}/unload"
+            ))
+            .send()
+            .await
+            .expect("Send admin request");
+
+        assert_eq!(
+            res.status(),
+            StatusCode::NO_CONTENT,
+            "Expect 204 status code."
+        );
     }
 
     async fn create_partitioned_topic(topic: &str, num_partitions: usize) {
@@ -679,72 +1269,6 @@ mod pulsar_broker_tests {
             })
             .collect();
         message_ids_topic.len()
-    }
-
-    #[test]
-    fn test_position_serialization() {
-        let populated_id = MessageIdData {
-            ledger_id: 1,
-            entry_id: 134,
-            batch_index: Some(3),
-            partition: Some(-1),
-            batch_size: Some(6),
-
-            // We never serialize these fields.
-            ack_set: Vec::new(),
-            first_chunk_message_id: None,
-        };
-
-        let position = msg_id_to_position(&populated_id);
-        assert_eq!(
-            position.to_string(),
-            format!("{:0>20},{:0>20},{:010},,{:010}", 1, 134, 3, 6)
-        );
-        let retrieved_id = msg_id_from_position(&position)
-            .expect("Successfully deserialize message ID from position.");
-        assert_eq!(retrieved_id, populated_id);
-
-        let partitioned_id = MessageIdData {
-            ledger_id: 1,
-            entry_id: 134,
-            batch_index: Some(3),
-            partition: Some(5),
-            batch_size: Some(6),
-
-            // We never serialize these fields.
-            ack_set: Vec::new(),
-            first_chunk_message_id: None,
-        };
-
-        let position = msg_id_to_position(&partitioned_id);
-        assert_eq!(
-            position.to_string(),
-            format!("{:0>20},{:0>20},{:010},{:010},{:010}", 1, 134, 3, 5, 6)
-        );
-        let retrieved_id = msg_id_from_position(&position)
-            .expect("Successfully deserialize message ID from position.");
-        assert_eq!(retrieved_id, partitioned_id);
-
-        let sparse_id = MessageIdData {
-            ledger_id: 1,
-            entry_id: 4,
-            batch_index: None,
-            partition: Some(-1),
-            batch_size: Some(0),
-
-            // We never serialize these fields.
-            ack_set: Vec::new(),
-            first_chunk_message_id: None,
-        };
-
-        let position = msg_id_to_position(&sparse_id);
-        assert_eq!(
-            position.to_string(),
-            format!("{:0>20},{:0>20},,,{:010}", 1, 4, 0)
-        );
-        let retrieved_id = msg_id_from_position(&position)
-            .expect("Successfully deserialize message ID from position.");
-        assert_eq!(retrieved_id, sparse_id);
     }
 
     #[tokio::test]
@@ -870,6 +1394,8 @@ mod pulsar_broker_tests {
             "topics": vec![topic],
             "subscription_name": subscription_name(&index_uid, &source_id),
             "consumer_name": CLIENT_NAME,
+            // Read once the source is closed: it holds no consumer any more.
+            "partitions": {},
             "num_bytes_processed": num_bytes,
             "num_messages_processed": 10,
             "num_invalid_messages": 0,
@@ -937,6 +1463,8 @@ mod pulsar_broker_tests {
             "topics": vec![topic1, topic2],
             "subscription_name": subscription_name(&index_uid, &source_id),
             "consumer_name": CLIENT_NAME,
+            // Read once the source is closed: it holds no consumer any more.
+            "partitions": {},
             "num_bytes_processed": num_bytes,
             "num_messages_processed": 20,
             "num_invalid_messages": 0,
@@ -991,11 +1519,72 @@ mod pulsar_broker_tests {
             "topics": vec![topic],
             "subscription_name": subscription_name(&index_uid, &source_id),
             "consumer_name": CLIENT_NAME,
+            // Read once the source is closed: it holds no consumer any more.
+            "partitions": {},
             "num_bytes_processed": num_bytes,
             "num_messages_processed": 10,
             "num_invalid_messages": 0,
         });
         assert_eq!(exit_state, expected_state);
+    }
+
+    #[tokio::test]
+    async fn test_partitioned_topic_ingestion_resumes_after_unload() {
+        let universe = Universe::with_accelerated_time();
+        let metastore = metastore_for_test();
+        let topic = append_random_suffix("test-pulsar-source--partitioned-unload--topic");
+
+        let index_id = append_random_suffix("test-pulsar-source--partitioned-unload--index");
+        let (_source_id, source_config) = get_source_config([&topic]);
+
+        create_partitioned_topic(&topic, 2).await;
+        let index_uid = setup_index(metastore.clone(), &index_id, &source_config, &[]).await;
+
+        let (source_handle, doc_processor_inbox) = create_source(
+            &universe,
+            metastore,
+            index_uid.clone(),
+            source_config,
+            SourceCheckpoint::default(),
+        )
+        .await
+        .expect("Create source");
+
+        let docs_before_unload = populate_topic([&topic], 0..10, message_generator)
+            .await
+            .unwrap();
+        wait_for_messages(&source_handle, 10).await;
+
+        // Both partitions lose their consumer. Nothing tells the source: it has
+        // to read them again by itself.
+        for partition in 0..2 {
+            unload_topic(&format!("{topic}-partition-{partition}")).await;
+        }
+
+        let docs_after_unload = populate_topic([&topic], 10..20, message_generator)
+            .await
+            .unwrap();
+
+        let exit_state = wait_for_completion(
+            source_handle,
+            20,
+            PartitionId::from(topic.clone()),
+            docs_after_unload[0].expected_position.clone(),
+        )
+        .await;
+        let messages: Vec<RawDocBatch> = doc_processor_inbox.drain_for_test_typed();
+        let batch = merge_doc_batches(messages);
+
+        let mut expected_messages = docs_before_unload[0].messages.clone();
+        expected_messages.extend(docs_after_unload[0].messages.iter().cloned());
+        expected_messages.sort();
+        // Each message once: what the broker delivers again after the unload is
+        // behind the positions of the source.
+        assert_eq!(batch.docs_for_test(), expected_messages);
+        assert_eq!(
+            exit_state.get("num_messages_processed").unwrap().as_u64(),
+            Some(20)
+        );
     }
 
     #[tokio::test]
@@ -1074,6 +1663,8 @@ mod pulsar_broker_tests {
             "topics": vec![topic],
             "subscription_name": subscription_name(&index_uid, &source_id),
             "consumer_name": CLIENT_NAME,
+            // Read once the source is closed: it holds no consumer any more.
+            "partitions": {},
             "num_bytes_processed": num_bytes,
             "num_messages_processed": 10,
             "num_invalid_messages": 0,
