@@ -418,14 +418,28 @@ fn validate_sort_by_fields_and_search_after(
     let mut search_after_sort_value_count = 0;
     // TODO: we could validate if the search after sort value types of consistent with the sort
     // field types.
-    if let Some(sort_by_value) = search_after_partial_hit.sort_value.as_ref() {
-        sort_by_value.sort_value.context("sort value must be set")?;
-        search_after_sort_value_count += 1;
-    }
-    if let Some(sort_by_value_2) = search_after_partial_hit.sort_value2.as_ref() {
-        sort_by_value_2
-            .sort_value
-            .context("sort value must be set")?;
+    // A `SortByValue` with no inner value represents a missing value for a fast-field sort. It
+    // still counts as a sort value: it keeps its position so that pagination can continue after a
+    // document that does not have the field. Other sort fields, such as `_score`, must have a
+    // value.
+    let non_doc_sort_field_names = sort_fields
+        .iter()
+        .filter(|sort_field| !SORT_DOC_FIELD_NAMES.contains(&sort_field.field_name.as_str()))
+        .map(|sort_field| sort_field.field_name.as_str())
+        .collect_vec();
+    let search_after_sort_values = [
+        &search_after_partial_hit.sort_value,
+        &search_after_partial_hit.sort_value2,
+    ];
+    for (sort_value_idx, sort_by_value_opt) in search_after_sort_values.into_iter().enumerate() {
+        let Some(sort_by_value) = sort_by_value_opt else {
+            continue;
+        };
+        if sort_by_value.sort_value.is_none()
+            && non_doc_sort_field_names.get(sort_value_idx) == Some(&"_score")
+        {
+            return Err(anyhow::anyhow!("sort value must be set").into());
+        }
         search_after_sort_value_count += 1;
     }
     if search_after_sort_value_count != sort_fields_without_doc_count {
@@ -2759,6 +2773,28 @@ mod tests {
             doc_id: 0,
         };
         validate_sort_by_fields_and_search_after(&sort_fields, &Some(partial_hit)).unwrap();
+    }
+
+    #[test]
+    fn test_validate_sort_by_fields_and_search_after_rejects_missing_score_value() {
+        let sort_fields = vec![SortField {
+            field_name: "_score".to_string(),
+            sort_order: 0,
+            sort_datetime_format: None,
+        }];
+        let partial_hit = PartialHit {
+            sort_value: Some(SortByValue { sort_value: None }),
+            sort_value2: None,
+            split_id: String::new(),
+            segment_ord: 0,
+            doc_id: 0,
+        };
+        let error =
+            validate_sort_by_fields_and_search_after(&sort_fields, &Some(partial_hit)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal error: `sort value must be set`"
+        );
     }
 
     #[test]

@@ -240,6 +240,9 @@ You can pass the `sort` value of the last hit in a subsequent request where othe
 
 This allows you to paginate your results.
 
+Documents that do not have a value for a sort field have `null` at that position in the `sort`
+array. You can pass that array unchanged as `search_after` to continue pagination.
+
 ### `_msearch` &nbsp; Multi search API
 
 ```
