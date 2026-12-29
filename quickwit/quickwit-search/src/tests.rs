@@ -984,6 +984,100 @@ async fn test_search_after_with_tie_breaker() {
 }
 
 #[tokio::test]
+async fn test_search_after_with_missing_sort_value() {
+    let index_id = "search_after_with_missing_sort_value";
+    let doc_mapping_yaml = r#"
+            mode: dynamic
+            field_mappings:
+              - name: id
+                type: u64
+                fast: true
+              - name: n
+                type: i64
+                fast: true
+            "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &[])
+        .await
+        .unwrap();
+    let docs = vec![
+        json!({"id": 1u64, "n": 5i64}),
+        json!({"id": 2u64, "n": 7i64}),
+        json!({"id": 3u64}),
+        json!({"id": 4u64}),
+    ];
+    test_sandbox.add_documents(docs).await.unwrap();
+
+    let sort_fields = vec![
+        SortField {
+            field_name: "n".to_string(),
+            sort_order: SortOrder::Asc as i32,
+            sort_datetime_format: None,
+        },
+        SortField {
+            field_name: "id".to_string(),
+            sort_order: SortOrder::Asc as i32,
+            sort_datetime_format: None,
+        },
+    ];
+    let mut request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: serde_json::to_string(&QueryAst::MatchAll).unwrap(),
+        max_hits: 3,
+        sort_fields,
+        ..Default::default()
+    };
+
+    let first_page = single_node_search(
+        request.clone(),
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_page.num_hits, 4);
+    assert_eq!(first_page.hits.len(), 3);
+    let last_hit = first_page.hits.last().unwrap().partial_hit.clone().unwrap();
+    assert_eq!(last_hit.sort_value, Some(SortByValue { sort_value: None }));
+    assert_eq!(
+        last_hit.sort_value2,
+        Some(SortByValue {
+            sort_value: Some(SortValue::U64(3)),
+        })
+    );
+
+    request.search_after = Some(last_hit);
+    let second_page = single_node_search(
+        request.clone(),
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_page.num_hits, 4);
+    assert_eq!(second_page.hits.len(), 1);
+    let last_hit = second_page.hits[0].partial_hit.clone().unwrap();
+    assert_eq!(last_hit.sort_value, Some(SortByValue { sort_value: None }));
+    assert_eq!(
+        last_hit.sort_value2,
+        Some(SortByValue {
+            sort_value: Some(SortValue::U64(4)),
+        })
+    );
+
+    request.search_after = Some(last_hit);
+    let third_page = single_node_search(
+        request,
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await
+    .unwrap();
+    assert!(third_page.hits.is_empty());
+
+    test_sandbox.assert_quit().await;
+}
+
+#[tokio::test]
 async fn test_sort_by_2_field() {
     let index_id = "sort_by_dynamic_field".to_string();
     // In this test, we will try sorting docs by several fields.

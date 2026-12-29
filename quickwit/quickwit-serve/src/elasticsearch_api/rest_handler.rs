@@ -634,7 +634,8 @@ fn partial_hit_from_search_after_param(
             let value = SortByValue::try_from_json(value).ok_or_else(|| {
                 ElasticsearchError::new(
                     StatusCode::BAD_REQUEST,
-                    "invalid search_after field value, expect bool, number or string".to_string(),
+                    "invalid search_after field value, expect bool, number, string or null"
+                        .to_string(),
                     None,
                 )
             })?;
@@ -1232,7 +1233,7 @@ pub(crate) fn str_lines(body: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use quickwit_proto::search::SplitSearchError;
+    use quickwit_proto::search::{SortField, SortValue, SplitSearchError};
     use warp::hyper::StatusCode;
 
     use super::{partial_hit_from_search_after_param, *};
@@ -1261,7 +1262,100 @@ mod tests {
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(
             error.error.reason,
-            "invalid search_after field value, expect bool, number or string"
+            "invalid search_after field value, expect bool, number, string or null"
+        );
+    }
+
+    #[test]
+    fn test_partial_hit_from_search_after_param_missing_sort_value() {
+        let search_after = vec![serde_json::json!(null), serde_json::json!(3)];
+        let sort_order = &[
+            quickwit_proto::search::SortField {
+                field_name: "n".to_string(),
+                sort_order: 1,
+                sort_datetime_format: None,
+            },
+            quickwit_proto::search::SortField {
+                field_name: "id".to_string(),
+                sort_order: 1,
+                sort_datetime_format: None,
+            },
+        ];
+        let partial_hit = partial_hit_from_search_after_param(search_after, sort_order)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            partial_hit.sort_value,
+            Some(SortByValue { sort_value: None })
+        );
+        assert_eq!(
+            partial_hit.sort_value2,
+            Some(SortByValue {
+                sort_value: Some(SortValue::U64(3)),
+            })
+        );
+    }
+
+    #[test]
+    fn test_convert_hit_keeps_placeholders_for_missing_sort_values() {
+        let make_hit = |sort_value: Option<SortByValue>, sort_value2: Option<SortByValue>| {
+            quickwit_proto::search::Hit {
+                json: "{\"id\":3}".to_string(),
+                partial_hit: Some(PartialHit {
+                    sort_value,
+                    sort_value2,
+                    split_id: "split".to_string(),
+                    segment_ord: 0,
+                    doc_id: 2,
+                }),
+                ..Default::default()
+            }
+        };
+        let hit = make_hit(
+            Some(SortByValue { sort_value: None }),
+            Some(SortByValue {
+                sort_value: Some(SortValue::U64(3)),
+            }),
+        );
+        let es_hit = convert_hit(hit, false, &None, &None);
+        assert_eq!(
+            es_hit.sort,
+            vec![serde_json::Value::Null, serde_json::json!(3)]
+        );
+        let sort_fields = [
+            SortField {
+                field_name: "n".to_string(),
+                sort_order: 1,
+                sort_datetime_format: None,
+            },
+            SortField {
+                field_name: "id".to_string(),
+                sort_order: 1,
+                sort_datetime_format: None,
+            },
+        ];
+        let partial_hit = partial_hit_from_search_after_param(es_hit.sort, &sort_fields)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            partial_hit.sort_value,
+            Some(SortByValue { sort_value: None })
+        );
+        assert_eq!(
+            partial_hit.sort_value2,
+            Some(SortByValue {
+                sort_value: Some(SortValue::U64(3)),
+            })
+        );
+
+        let hit = make_hit(
+            Some(SortByValue { sort_value: None }),
+            Some(SortByValue { sort_value: None }),
+        );
+        let es_hit = convert_hit(hit, false, &None, &None);
+        assert_eq!(
+            es_hit.sort,
+            vec![serde_json::Value::Null, serde_json::Value::Null]
         );
     }
 

@@ -207,6 +207,27 @@ impl SortingFieldExtractorComponent {
             SortingFieldExtractorComponent::Score => SortValue::F64(f64::from_u64(sort_value)),
         }
     }
+    /// Converts an optional u64 fast field value into a `SortByValue`.
+    ///
+    /// For a fast field, a missing value is kept as `Some(SortByValue { sort_value: None })` so
+    /// that consumers know the sort field is present but has no value for this document. For
+    /// example, the Elasticsearch API emits `null` at that position.
+    pub fn convert_opt_u64_ff_val_to_sort_by_value(
+        &self,
+        sort_value_opt: Option<u64>,
+    ) -> Option<SortByValue> {
+        if self.is_fast_field() {
+            Some(SortByValue {
+                sort_value: sort_value_opt
+                    .map(|sort_value| self.convert_u64_ff_val_to_sort_value(sort_value)),
+            })
+        } else {
+            sort_value_opt.map(|sort_value| SortByValue {
+                sort_value: Some(self.convert_u64_ff_val_to_sort_value(sort_value)),
+            })
+        }
+    }
+
     /// Converts fast field values into their u64 fast field representation.
     ///
     /// Returns None if value is out of bounds of target value.
@@ -500,23 +521,16 @@ impl SegmentPartialHit {
         second: &Option<SortingFieldExtractorComponent>,
     ) -> PartialHit {
         PartialHit {
-            sort_value: self
-                .sort_value
-                .map(|sort_value| first.convert_u64_ff_val_to_sort_value(sort_value))
-                .map(|sort_value| SortByValue {
-                    sort_value: Some(sort_value),
-                }),
-            sort_value2: self
-                .sort_value2
-                .map(|sort_value| {
-                    second
-                        .as_ref()
-                        .expect("Internal error: Got sort_value2, but no sort extractor")
-                        .convert_u64_ff_val_to_sort_value(sort_value)
-                })
-                .map(|sort_value| SortByValue {
-                    sort_value: Some(sort_value),
-                }),
+            sort_value: first.convert_opt_u64_ff_val_to_sort_by_value(self.sort_value),
+            sort_value2: match (second, self.sort_value2) {
+                (Some(second), sort_value2) => {
+                    second.convert_opt_u64_ff_val_to_sort_by_value(sort_value2)
+                }
+                (None, Some(_)) => {
+                    panic!("Internal error: Got sort_value2, but no sort extractor")
+                }
+                (None, None) => None,
+            },
             doc_id: self.doc_id,
             split_id: split_id.to_string(),
             segment_ord,
