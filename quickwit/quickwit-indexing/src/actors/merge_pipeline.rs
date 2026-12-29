@@ -383,15 +383,26 @@ impl MergePipeline {
 
     async fn terminate(&mut self) {
         self.kill_switch.kill();
-        if let Some(handles) = self.handles_opt.take() {
+        let Some(handles) = self.handles_opt.take() else {
+            return;
+        };
+        handles.merge_planner.kill().await;
+        let kill_other_actors = async {
             tokio::join!(
-                handles.merge_planner.kill(),
                 handles.merge_split_downloader.kill(),
                 handles.merge_executor.kill(),
                 handles.merge_packager.kill(),
                 handles.merge_uploader.kill(),
                 handles.merge_publisher.kill(),
-            );
+            )
+        };
+        // The planner is dead and no longer reads its mailbox.
+        // We drain it so that the publisher does not block on a full mailbox.
+        // The respawn reloads the discarded splits from the metastore.
+        tokio::select! {
+            biased;
+            _ = self.merge_planner_inbox.discard_messages() => {}
+            _ = kill_other_actors => {}
         }
     }
 
@@ -611,21 +622,23 @@ pub struct MergePipelineParams {
 mod tests {
     use std::ops::Bound;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use quickwit_actors::{ActorExitStatus, Universe};
+    use quickwit_actors::{ActorExitStatus, Command, Observe, Universe};
     use quickwit_common::ServiceStream;
     use quickwit_common::temp_dir::TempDirectory;
     use quickwit_doc_mapper::default_doc_mapper_for_test;
-    use quickwit_metastore::ListSplitsRequestExt;
+    use quickwit_metastore::{ListSplitsRequestExt, SplitMetadata};
     use quickwit_proto::indexing::MergePipelineId;
-    use quickwit_proto::metastore::{MetastoreServiceClient, MockMetastoreService};
+    use quickwit_proto::metastore::{EmptyResponse, MetastoreServiceClient, MockMetastoreService};
     use quickwit_proto::types::{IndexUid, NodeId};
     use quickwit_storage::RamStorage;
 
-    use super::{MergePipeline, MergePipelineParams};
+    use super::{MergePipeline, MergePipelineParams, RestartWithParams};
     use crate::IndexingSplitStore;
     use crate::actors::{MergePlanner, Publisher};
     use crate::merge_policy::default_merge_policy;
+    use crate::models::{NewSplits, SplitBatchContext, SplitsUpdate};
 
     #[tokio::test]
     async fn test_merge_pipeline_simple() -> anyhow::Result<()> {
@@ -691,5 +704,90 @@ mod tests {
 
         universe.assert_quit().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_pipeline_restart_with_full_planner_mailbox() {
+        let pipeline_id = MergePipelineId {
+            index_uid: IndexUid::for_test("test-index", 0),
+            source_id: "test-source".to_string(),
+            node_id: NodeId::from_str("test-node"),
+        };
+        let mut mock_metastore = MockMetastoreService::new();
+        mock_metastore
+            .expect_list_splits()
+            .times(2)
+            .returning(|_| Ok(ServiceStream::empty()));
+        mock_metastore
+            .expect_publish_splits()
+            .times(1)
+            .returning(|_| Ok(EmptyResponse {}));
+        let universe = Universe::new();
+        let split_store = IndexingSplitStore::create_without_local_store_for_test(Arc::new(
+            RamStorage::default(),
+        ));
+        let pipeline_params = MergePipelineParams {
+            pipeline_id: pipeline_id.clone(),
+            doc_mapper: Arc::new(default_doc_mapper_for_test()),
+            indexing_directory: TempDirectory::for_test(),
+            metastore: MetastoreServiceClient::from_mock(mock_metastore),
+            merge_scheduler_service: universe.get_or_spawn_one(),
+            split_store,
+            merge_policy: default_merge_policy(),
+            retention_policy: None,
+            max_concurrent_split_uploads: 2,
+            merge_io_throughput_limiter_opt: None,
+            event_broker: Default::default(),
+        };
+        let pipeline = MergePipeline::new(pipeline_params.clone(), None, universe.spawn_ctx());
+        let merge_planner_mailbox = pipeline.merge_planner_mailbox().clone();
+        let (pipeline_mailbox, pipeline_handle) = universe.spawn_builder().spawn(pipeline);
+        pipeline_mailbox.ask(Observe).await.unwrap();
+
+        merge_planner_mailbox.ask(Observe).await.unwrap();
+        merge_planner_mailbox
+            .send_message_with_high_priority(Command::Pause)
+            .unwrap()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        merge_planner_mailbox
+            .try_send_message(NewSplits {
+                new_splits: Vec::new(),
+            })
+            .unwrap();
+
+        let merge_publisher_mailbox = universe.get_one::<Publisher>().unwrap();
+        let splits_update = SplitsUpdate {
+            index_uid: pipeline_id.index_uid,
+            new_splits: vec![SplitMetadata::for_test("merged-split".into())],
+            replaced_split_ids: Vec::new(),
+            context: SplitBatchContext::default(),
+        };
+        let mut publish_reply = merge_publisher_mailbox
+            .send_message(splits_update)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), &mut publish_reply)
+            .await
+            .expect_err("the publisher should be blocked on the planner mailbox");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pipeline_mailbox.ask(RestartWithParams(pipeline_params)),
+        )
+        .await
+        .expect("the restart should not deadlock")
+        .unwrap();
+        publish_reply.await.unwrap();
+        assert_eq!(pipeline_handle.observe().await.generation, 2);
+
+        pipeline_mailbox
+            .ask(super::FinishPendingMergesAndShutdownPipeline)
+            .await
+            .unwrap();
+        let (pipeline_exit_status, _) = pipeline_handle.join().await;
+        assert!(matches!(pipeline_exit_status, ActorExitStatus::Success));
+        universe.quit().await;
     }
 }
