@@ -17,6 +17,7 @@ async-compression = { workspace = true }
 async-trait = { workspace = true }
 aws-sdk-kinesis = { workspace = true, optional = true }
 aws-sdk-sqs = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 fail = { workspace = true }
@@ -28,13 +29,15 @@ google-cloud-googleapis = { workspace = true, optional = true }
 google-cloud-pubsub = { workspace = true, optional = true }
 itertools = { workspace = true }
 libz-sys = { workspace = true, optional = true }
+magnetar = { workspace = true, optional = true }
+magnetar-auth-oauth2 = { workspace = true, optional = true }
 oneshot = { workspace = true }
 openssl = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
-pulsar = { workspace = true, optional = true }
 quickwit-query = { workspace = true }
 regex = { workspace = true }
 rdkafka = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
@@ -45,6 +48,7 @@ time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true }
+url = { workspace = true, optional = true }
 utoipa = { workspace = true }
 vrl = { workspace = true, optional = true }
 warp = { workspace = true, optional = true }
@@ -78,7 +82,13 @@ kinesis = [
   "quickwit-aws/kinesis",
 ]
 kinesis-localstack-tests = []
-pulsar = ["dep:pulsar"]
+pulsar = [
+  "dep:base64",
+  "dep:magnetar",
+  "dep:magnetar-auth-oauth2",
+  "dep:reqwest",
+  "dep:url",
+]
 pulsar-broker-tests = []
 queue-sources = []
 sqs = [

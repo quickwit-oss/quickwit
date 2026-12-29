@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A source whose VRL transform no longer compiles, for example after a VRL upgrade, no longer makes its index metadata unreadable, which failed index listing and control plane startup. Transforms are compiled when a source is created or updated and when its indexing pipeline starts
 
 ### Changed
+- Pulsar source: read Pulsar with the [magnetar](https://github.com/CleverCloud/magnetar) client instead of pulsar-rs, through one consumer per topic partition. A consumer that loses its broker re-attaches by itself, and a consumer lost for good fails the source, so the pipeline starts over instead of silently skipping a partition. Checkpoints keep their format. The observable state of the source gains `partitions`, the state of each partition consumer.
 - Azure Blob Storage: migrate to `azure_storage_blob` 1.0, the rewritten Azure SDK (#6672). Behavior changes with it:
   - the Azure CLI is no longer tried as a fallback, set `AZURE_CREDENTIAL_KIND=azurecli` to use it
   - `AZURE_CLIENT_ID` on its own selects a user-assigned managed identity, set `AZURE_CREDENTIAL_KIND=virtualmachine` to keep the system-assigned one

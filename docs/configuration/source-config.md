@@ -193,7 +193,9 @@ A tutorial is available [here](/docs/ingest-data/pulsar.md).
 
 **Pulsar source parameters**
 
-The Pulsar source consumes `topics` using the client library [pulsar-rs](https://github.com/streamnative/pulsar-rs).
+The Pulsar source consumes `topics` using the client library [magnetar](https://github.com/CleverCloud/magnetar).
+
+It reads each partition of a topic through a consumer of its own. A consumer that loses its broker re-attaches by itself, for as long as it takes. A consumer lost for good stops the source: the indexing pipeline starts over with a new one.
 
 | Property | Description | Default value |
 | --- | --- | --- |

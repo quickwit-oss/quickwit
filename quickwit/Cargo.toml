@@ -127,6 +127,11 @@ lambda_runtime = "1.4"
 json_comments = "0.2"
 libz-sys = "1.1"
 lru = "0.19"
+# Published as `magnetar-driver`: the `magnetar` name is taken on crates.io.
+magnetar = { package = "magnetar-driver", version = "2.4.2", features = [
+  "auth-oauth2",
+] }
+magnetar-auth-oauth2 = "2.4.2"
 matches = "0.1"
 md5 = "0.8"
 memchr = "2"
@@ -179,11 +184,6 @@ prost = { version = "0.14", default-features = false, features = [
 ] }
 prost-build = "0.14"
 prost-types = "0.14"
-pulsar = { version = "6.9", default-features = false, features = [
-  "auth-oauth2",
-  "compression",
-  "tokio-rustls-runtime",
-] }
 quanta = "0.13"
 quick_cache = "0.7"
 quote = "1.0"
@@ -294,6 +294,7 @@ ureq = "3"
 # We cannot upgrade to utoipa 5.0+ due to significant breaking changes:
 # 1. The `OpenApi` struct structure changed (fields are private), breaking our manual merging logic in openapi.rs
 # in `quickwit-serve`. This code is fundamentally incompatible with version 5.x.
+url = "2.5"
 utoipa = { version = "4.2", features = ["time", "ulid"] }
 unicode-segmentation = "1.13"
 uuid = { version = "1.28", features = ["v4", "serde"] }
