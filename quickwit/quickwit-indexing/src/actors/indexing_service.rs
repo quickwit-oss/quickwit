@@ -616,6 +616,7 @@ impl IndexingService {
             .merge_pipeline_handles
             .get_mut(&merge_pipeline_params.pipeline_id)
         {
+            // if the doc mapping changed we restart the merge pipeline
             if merge_pipeline_handle.doc_mapping_uid != doc_mapping_uid {
                 merge_pipeline_handle
                     .handle
