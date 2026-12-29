@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,18 @@ static SPAWN_PIPELINE_SEMAPHORE: Semaphore = Semaphore::const_new(10);
 /// instance, if one of the actor is stuck).
 #[derive(Debug, Clone, Copy)]
 pub struct FinishPendingMergesAndShutdownPipeline;
+
+pub(crate) struct RestartWithParams(pub MergePipelineParams);
+
+impl fmt::Debug for RestartWithParams {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter
+            .debug_struct("RestartWithParams")
+            .field("pipeline_id", &self.0.pipeline_id)
+            .field("doc_mapping_uid", &self.0.doc_mapper.doc_mapping_uid())
+            .finish()
+    }
+}
 
 pub const SUPERVISE_LOOP_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -513,6 +526,33 @@ impl Handler<FinishPendingMergesAndShutdownPipeline> for MergePipeline {
             // to do here.
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<RestartWithParams> for MergePipeline {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        RestartWithParams(params): RestartWithParams,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        if self.shutdown_initiated {
+            return Ok(());
+        }
+        info!(
+            index_uid=%params.pipeline_id.index_uid,
+            source_id=%params.pipeline_id.source_id,
+            previous_doc_mapping_uid=%self.params.doc_mapper.doc_mapping_uid(),
+            doc_mapping_uid=%params.doc_mapper.doc_mapping_uid(),
+            "restarting merge pipeline with new params"
+        );
+        self.perform_observe().await;
+        self.terminate().await;
+        self.params = params;
+        self.initial_immature_splits_opt = None;
+        self.handle(Spawn::default(), ctx).await
     }
 }
 
