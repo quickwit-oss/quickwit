@@ -371,6 +371,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_panic_in_actor_marks_failure_and_trips_kill_switch() -> anyhow::Result<()> {
+        let universe = Universe::new();
+        let kill_switch = crate::KillSwitch::default();
+        let (mailbox, handle) = universe
+            .spawn_builder()
+            .set_kill_switch(kill_switch.clone())
+            .spawn(PanickingActor::default());
+        mailbox.send_message(Panic).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while handle.state() != ActorState::Failure {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panicking actor should transition to ActorState::Failure on drop");
+        assert_eq!(
+            handle.check_health(false),
+            Health::FailureOrUnhealthy,
+            "panicking actor should report FailureOrUnhealthy without waiting for a progress check"
+        );
+        assert!(
+            kill_switch.is_dead(),
+            "panicking actor should trip its kill switch on drop"
+        );
+        let fault = kill_switch
+            .fault()
+            .expect("panic fault should be recorded on the kill switch");
+        assert!(
+            format!("{fault:#}").contains("panicked"),
+            "kill switch fault should mention that the actor panicked, got `{fault:#}`"
+        );
+        let (exit_status, _) = handle.join().await;
+        assert!(
+            matches!(exit_status, ActorExitStatus::Panicked),
+            "joining a panicked actor should return ActorExitStatus::Panicked, got \
+             `{exit_status:?}`"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_exit() -> anyhow::Result<()> {
         let universe = Universe::with_accelerated_time();
         let (mailbox, handle) = universe.spawn_builder().spawn(ExitActor::default());
