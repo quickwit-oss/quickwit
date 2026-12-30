@@ -264,7 +264,6 @@ struct ActorExecutionEnv<A: Actor> {
     actor: SyncWrapper<A>,
     inbox: Inbox<A>,
     ctx: ActorContext<A>,
-    exited: bool,
 }
 
 impl<A: Actor> ActorExecutionEnv<A> {
@@ -376,7 +375,7 @@ impl<A: Actor> Drop for ActorExecutionEnv<A> {
     // We rely on this object internally to fetch a post-mortem state,
     // even in case of a panic.
     fn drop(&mut self) {
-        if !self.exited && std::thread::panicking() {
+        if !self.ctx.state().is_exit() && std::thread::panicking() {
             let actor_instance_id = self.ctx.actor_instance_id();
             self.ctx.exit(
                 &ActorExitStatus::Panicked,
@@ -397,7 +396,6 @@ async fn actor_loop<A: Actor>(
         actor: SyncWrapper::new(actor),
         inbox,
         ctx,
-        exited: false,
     };
 
     let initialize_exit_status_res: Result<(), ActorExitStatus> = actor_env.initialize().await;
@@ -430,7 +428,6 @@ async fn actor_loop<A: Actor>(
         | ActorExitStatus::Killed => None,
     };
     // The last observation is collected on `ActorExecutionEnv::Drop`.
-    actor_env.exited = true;
     actor_env.ctx.exit(&final_exit_status, fault_opt);
     final_exit_status
 }
