@@ -375,6 +375,13 @@ impl<A: Actor> Drop for ActorExecutionEnv<A> {
     // We rely on this object internally to fetch a post-mortem state,
     // even in case of a panic.
     fn drop(&mut self) {
+        if !self.ctx.state().is_exit() && std::thread::panicking() {
+            let actor_instance_id = self.ctx.actor_instance_id();
+            self.ctx.exit(
+                &ActorExitStatus::Panicked,
+                Some(anyhow::anyhow!("{actor_instance_id} panicked")),
+            );
+        }
         self.ctx.observe(self.actor.get_mut());
     }
 }
