@@ -146,6 +146,8 @@ impl Handler<ReportStatusRequest> for CompactionPlanner {
         self.state.process_successes(&msg.successes);
         self.state.process_failures(&msg.failures);
         self.state.update_heartbeats(&node_id, &msg.in_progress);
+        self.state
+            .update_compactor_availability(&node_id, msg.available_slots);
         let new_tasks = self.assign_tasks(&node_id, msg.available_slots);
         Ok(Ok(ReportStatusResponse { new_tasks }))
     }
@@ -240,7 +242,16 @@ impl CompactionPlanner {
     }
 
     fn assign_tasks(&mut self, node_id: &NodeId, available_slots: u32) -> Vec<MergeTaskAssignment> {
-        let pending_merge_ops = self.state.pop_pending(available_slots as usize);
+        if available_slots == 0 || !self.state.has_pending() {
+            return Vec::new();
+        }
+        // Assign up to the lightest live compactor's task count (+1) so scan bursts spread evenly
+        // across compactors.
+        let max_tasks = self.state.max_tasks_for_compactor(node_id, available_slots);
+        if max_tasks == 0 {
+            return Vec::new();
+        }
+        let pending_merge_ops = self.state.pop_pending(max_tasks);
         let mut assignments = Vec::with_capacity(pending_merge_ops.len());
 
         for merge_op in pending_merge_ops {
@@ -263,6 +274,9 @@ impl CompactionPlanner {
 
             assignments.push(assignment);
         }
+        let remaining_slots = available_slots.saturating_sub(assignments.len() as u32);
+        self.state
+            .update_compactor_availability(node_id, remaining_slots);
         assignments
     }
 }
@@ -689,6 +703,9 @@ mod tests {
         let (mut planner, _) = planner_with_pending_merges(&["s1", "s2", "s3", "s4"]).await;
         let node_id = NodeId::from_str("worker-1");
 
+        // Zero available slots yields no assignments.
+        assert!(planner.assign_tasks(&node_id, 0).is_empty());
+
         // Request only 1 slot.
         let assignments = planner.assign_tasks(&node_id, 1);
         assert_eq!(assignments.len(), 1);
@@ -696,6 +713,84 @@ mod tests {
         // The remaining operation is still pending.
         let assignments = planner.assign_tasks(&node_id, 10);
         assert_eq!(assignments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_assign_tasks_spreads_burst_across_idle_workers() {
+        // 6 splits with merge_factor=2 produces 3 merge operations.
+        let (mut planner, _) =
+            planner_with_pending_merges(&["s1", "s2", "s3", "s4", "s5", "s6"]).await;
+        let worker_a = NodeId::from_str("worker-a");
+        let worker_b = NodeId::from_str("worker-b");
+        let worker_c = NodeId::from_str("worker-c");
+
+        // All 3 workers have recently reported free slots.
+        planner.state.update_compactor_availability(&worker_a, 10);
+        planner.state.update_compactor_availability(&worker_b, 10);
+        planner.state.update_compactor_availability(&worker_c, 10);
+
+        // Even when each worker advertises 10 slots, tasks spread 1 per worker because each
+        // worker stops once its in-flight task count exceeds the lightest idle peer (0).
+        assert_eq!(planner.assign_tasks(&worker_a, 10).len(), 1);
+        assert_eq!(planner.assign_tasks(&worker_b, 10).len(), 1);
+        assert_eq!(planner.assign_tasks(&worker_c, 10).len(), 1);
+        assert!(planner.assign_tasks(&worker_a, 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_assign_tasks_prefers_least_loaded_worker_and_fills_backlog() {
+        // 8 splits with merge_factor=2 produces 4 merge operations.
+        let (mut planner, _) =
+            planner_with_pending_merges(&["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]).await;
+        let worker_a = NodeId::from_str("worker-a");
+        let worker_b = NodeId::from_str("worker-b");
+
+        // worker-a already has 3 in-flight tasks; worker-b is idle with 2 free slots.
+        for idx in 1..=3 {
+            planner.state.record_assignment(
+                format!("a-{idx}"),
+                HashSet::from([SplitId::from(format!("existing-a-{idx}"))]),
+                worker_a.clone(),
+            );
+        }
+        planner.state.update_compactor_availability(&worker_a, 4);
+        planner.state.update_compactor_availability(&worker_b, 2);
+
+        // worker-a (3 tasks) yields to idle worker-b (0 tasks).
+        assert!(planner.assign_tasks(&worker_a, 4).is_empty());
+
+        // worker-b takes both of its available slots in a single RPC (no 1-task cap) and is
+        // removed from available peers once its slots are exhausted.
+        assert_eq!(planner.assign_tasks(&worker_b, 2).len(), 2);
+
+        // Even though worker-b still has fewer tasks (2 < 3), it has 0 free slots remaining so
+        // worker-a immediately picks up the remaining 2 pending tasks.
+        assert_eq!(planner.assign_tasks(&worker_a, 4).len(), 2);
+        assert!(planner.assign_tasks(&worker_a, 4).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_assign_tasks_ignores_full_and_stale_compactors() {
+        // 4 splits with merge_factor=2 produces 2 merge operations.
+        let (mut planner, _) = planner_with_pending_merges(&["s1", "s2", "s3", "s4"]).await;
+        let worker_a = NodeId::from_str("worker-a");
+        let worker_full = NodeId::from_str("worker-full");
+        let worker_stale = NodeId::from_str("worker-stale");
+
+        planner.state.record_assignment(
+            "existing-a".to_string(),
+            HashSet::from([SplitId::from("existing-s1")]),
+            worker_a.clone(),
+        );
+        planner.state.update_compactor_availability(&worker_a, 4);
+        planner.state.update_compactor_availability(&worker_full, 0);
+        planner
+            .state
+            .update_compactor_availability(&worker_stale, 4);
+        planner.state.expire_compactor(&worker_stale);
+
+        // Neither worker-full (0 available slots) nor worker-stale (past TTL) blocks worker-a.
+        assert_eq!(planner.assign_tasks(&worker_a, 4).len(), 2);
     }
 
     #[tokio::test]

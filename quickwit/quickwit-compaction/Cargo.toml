@@ -23,6 +23,7 @@ quickwit-metastore = { workspace = true }
 quickwit-metrics = { workspace = true }
 quickwit-proto = { workspace = true }
 quickwit-storage = { workspace = true }
+rand = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }
 tracing = { workspace = true }
