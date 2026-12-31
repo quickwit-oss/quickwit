@@ -294,7 +294,7 @@ impl CompactionPipeline {
         );
         let (merge_publisher_mailbox, merge_publisher_handle) = spawn_ctx
             .spawn_builder()
-            .set_kill_switch(self.kill_switch.child())
+            .set_kill_switch(self.kill_switch.clone())
             .spawn(merge_publisher);
 
         // Uploader
@@ -310,7 +310,7 @@ impl CompactionPipeline {
         );
         let (merge_uploader_mailbox, merge_uploader_handle) = spawn_ctx
             .spawn_builder()
-            .set_kill_switch(self.kill_switch.child())
+            .set_kill_switch(self.kill_switch.clone())
             .spawn(merge_uploader);
 
         // Packager
@@ -319,7 +319,7 @@ impl CompactionPipeline {
             Packager::new("MergePackager", tag_field_names, merge_uploader_mailbox);
         let (merge_packager_mailbox, merge_packager_handle) = spawn_ctx
             .spawn_builder()
-            .set_kill_switch(self.kill_switch.child())
+            .set_kill_switch(self.kill_switch.clone())
             .spawn(merge_packager);
 
         // MergeExecutor
@@ -339,7 +339,7 @@ impl CompactionPipeline {
         );
         let (merge_executor_mailbox, merge_executor_handle) = spawn_ctx
             .spawn_builder()
-            .set_kill_switch(self.kill_switch.child())
+            .set_kill_switch(self.kill_switch.clone())
             .spawn(merge_executor);
 
         // MergeSplitDownloader
@@ -351,7 +351,7 @@ impl CompactionPipeline {
         };
         let (merge_split_downloader_mailbox, merge_split_downloader_handle) = spawn_ctx
             .spawn_builder()
-            .set_kill_switch(self.kill_switch.child())
+            .set_kill_switch(self.kill_switch.clone())
             .spawn(merge_split_downloader);
 
         let now = Instant::now();
@@ -471,6 +471,29 @@ pub(crate) mod tests {
         // Calling again still returns Failed (sticky).
         let update = pipeline.pipeline_status_update();
         assert!(matches!(update.status, PipelineStatus::Failed { .. }));
+        universe.assert_quit().await;
+    }
+
+    #[tokio::test]
+    async fn test_actor_failure_trips_shared_kill_switch() {
+        let universe = Universe::new();
+        let mut pipeline = test_pipeline("task-shared-kill-switch", &["missing-split"]);
+        pipeline.spawn_pipeline(universe.spawn_ctx()).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !matches!(
+                pipeline.pipeline_status_update().status,
+                PipelineStatus::Failed { .. }
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pipeline should transition to Failed when downloader fails");
+        assert!(
+            pipeline.kill_switch.is_dead(),
+            "failing actor should trip the pipeline's shared kill switch"
+        );
         universe.assert_quit().await;
     }
 }
