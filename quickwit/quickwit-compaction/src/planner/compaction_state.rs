@@ -204,39 +204,35 @@ impl CompactionState {
     /// in-flight task count among other live compactors with free slots.
     pub fn max_tasks_for_compactor(&self, node_id: &NodeId, available_slots: u32) -> usize {
         let now = Instant::now();
-        let has_other_available_compactor =
-            self.compactors_with_free_slots
-                .iter()
-                .any(|(other_node_id, last_seen)| {
-                    other_node_id != node_id
-                        && now.duration_since(*last_seen) <= COMPACTOR_AVAILABILITY_TTL
-                });
-        if !has_other_available_compactor {
-            return available_slots as usize;
-        }
-
-        let mut task_counts: HashMap<&NodeId, usize> = HashMap::new();
-        for inflight in self.in_flight.values() {
-            *task_counts.entry(&inflight.node_id).or_insert(0) += 1;
-        }
-        let min_other_tasks = self
+        let mut other_task_counts: HashMap<&NodeId, usize> = self
             .compactors_with_free_slots
             .iter()
             .filter(|(other_node_id, last_seen)| {
                 *other_node_id != node_id
                     && now.duration_since(**last_seen) <= COMPACTOR_AVAILABILITY_TTL
             })
-            .map(|(other_node_id, _)| task_counts.get(other_node_id).copied().unwrap_or(0))
-            .min();
-        let node_tasks = task_counts.get(node_id).copied().unwrap_or(0);
-
-        match min_other_tasks {
-            Some(min_other) => min_other
-                .saturating_add(1)
-                .saturating_sub(node_tasks)
-                .min(available_slots as usize),
-            None => available_slots as usize,
+            .map(|(other_node_id, _)| (other_node_id, 0))
+            .collect();
+        if other_task_counts.is_empty() {
+            return available_slots as usize;
         }
+
+        let mut node_tasks = 0;
+        for inflight in self.in_flight.values() {
+            if &inflight.node_id == node_id {
+                node_tasks += 1;
+            } else if let Some(count) = other_task_counts.get_mut(&inflight.node_id) {
+                *count += 1;
+            }
+        }
+
+        let Some(min_other_tasks) = other_task_counts.values().copied().min() else {
+            return available_slots as usize;
+        };
+        min_other_tasks
+            .saturating_add(1)
+            .saturating_sub(node_tasks)
+            .min(available_slots as usize)
     }
 
     #[cfg(test)]
