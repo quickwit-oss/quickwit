@@ -185,7 +185,7 @@ pulsar = { version = "6.9", default-features = false, features = [
   "tokio-rustls-runtime",
 ] }
 quanta = "0.13"
-quick_cache = "0.7"
+quick_cache = "1.0"
 quote = "1.0"
 rand = "0.10"
 rand_distr = "0.6"
