@@ -40,6 +40,7 @@ struct TermsQueryForSerialization {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TermValue {
+    Bool(bool),
     I64(i64),
     U64(u64),
     Str(String),
@@ -48,6 +49,7 @@ enum TermValue {
 impl From<TermValue> for String {
     fn from(term_value: TermValue) -> String {
         match term_value {
+            TermValue::Bool(val) => val.to_string(),
             TermValue::I64(val) => val.to_string(),
             TermValue::U64(val) => val.to_string(),
             TermValue::Str(val) => val,
@@ -133,6 +135,17 @@ mod tests {
         let terms_query: TermsQuery = serde_json::from_str(terms_query_json).unwrap();
         assert_eq!(&terms_query.field, "user.id");
         assert_eq!(&terms_query.values[..], &["1".to_string(), "2".to_string()]);
+    }
+
+    #[test]
+    fn test_terms_query_boolean() {
+        let terms_query_json = r#"{ "is_error": [true, false] }"#;
+        let terms_query: TermsQuery = serde_json::from_str(terms_query_json).unwrap();
+        assert_eq!(&terms_query.field, "is_error");
+        assert_eq!(
+            &terms_query.values[..],
+            &["true".to_string(), "false".to_string()]
+        );
     }
 
     #[test]

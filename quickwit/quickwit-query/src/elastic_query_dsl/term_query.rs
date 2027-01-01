@@ -49,6 +49,7 @@ impl From<String> for TermQueryParams {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TermValue {
+    Bool(bool),
     I64(i64),
     U64(u64),
     Str(String),
@@ -58,6 +59,7 @@ fn deserialize_term_value<'de, D>(deserializer: D) -> Result<String, D::Error>
 where D: Deserializer<'de> {
     let term_value = TermValue::deserialize(deserializer)?;
     match term_value {
+        TermValue::Bool(bool) => Ok(bool.to_string()),
         TermValue::I64(i64) => Ok(i64.to_string()),
         TermValue::U64(u64) => Ok(u64.to_string()),
         TermValue::Str(str) => Ok(str),
@@ -130,6 +132,20 @@ mod tests {
             &term_query,
             &term_query_from_field_value("product_id", "61809")
         );
+    }
+
+    #[test]
+    fn test_term_query_boolean() {
+        for term_query_json in [
+            r#"{ "is_error": true }"#,
+            r#"{ "is_error": { "value": true } }"#,
+        ] {
+            let term_query: TermQuery = serde_json::from_str(term_query_json).unwrap();
+            assert_eq!(
+                &term_query,
+                &term_query_from_field_value("is_error", "true")
+            );
+        }
     }
 
     #[test]

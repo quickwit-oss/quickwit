@@ -26,7 +26,7 @@ use serde::{Deserialize, Deserializer, de};
 /// and the shorter.
 /// `{"field": "my query"}`
 ///
-/// If a integer is passed, we cast it to string. Floats are not supported.
+/// If an integer or a boolean is passed, we cast it to string. Floats are not supported.
 ///
 /// We don't use untagged enum to support this, in order to keep good errors.
 ///
@@ -66,6 +66,11 @@ where
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         let type_str = std::any::type_name::<T>();
         formatter.write_str(&format!("string or map to deserialize {type_str}."))
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+    where E: de::Error {
+        self.visit_str(&v.to_string())
     }
 
     fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
