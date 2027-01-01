@@ -130,7 +130,7 @@ lru = "0.19"
 matches = "0.1"
 md5 = "0.8"
 memchr = "2"
-metrics = "0.24"
+metrics = "0.25"
 metrics-opentelemetry = "=0.24033.1"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 metrics-util = "0.20"
