@@ -5199,6 +5199,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5211,7 +5221,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta 0.12.6",
  "thiserror 2.0.21",
@@ -5225,7 +5235,7 @@ version = "0.24033.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59b2d7d5b426258e1823259c27cfb69a1163ce2596f3a5aa38e17eee66ca2f15"
 dependencies = [
- "metrics",
+ "metrics 0.24.6",
  "opentelemetry",
  "parking_lot",
  "portable-atomic",
@@ -5242,7 +5252,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.16.1",
  "indexmap 2.14.2",
- "metrics",
+ "metrics 0.24.6",
  "ordered-float 5.5.0",
  "quanta 0.12.6",
  "radix_trie",
@@ -7520,7 +7530,7 @@ dependencies = [
  "hyper 1.13.0",
  "hyper-util",
  "itertools 0.15.0",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -8049,7 +8059,7 @@ dependencies = [
  "criterion",
  "dashmap 6.2.1",
  "inventory",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "metrics-util",
  "papaya",
@@ -8339,7 +8349,7 @@ dependencies = [
  "itertools 0.15.0",
  "lru 0.19.0",
  "md5",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "mini-moka",
  "mixtrics",
@@ -8381,7 +8391,7 @@ name = "quickwit-telemetry-exporters"
 version = "0.9.3"
 dependencies = [
  "anyhow",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "metrics-opentelemetry",
  "metrics-util",
