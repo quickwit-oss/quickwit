@@ -2054,7 +2054,7 @@ dependencies = [
  "regalloc2",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.8",
  "target-lexicon",
  "wasmtime-internal-core",
 ]
@@ -2105,7 +2105,7 @@ dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
  "log",
- "smallvec",
+ "smallvec 1.16.8",
  "target-lexicon",
 ]
 
@@ -2749,7 +2749,7 @@ dependencies = [
  "octseq",
  "rand 0.10.3",
  "serde",
- "smallvec",
+ "smallvec 1.16.8",
  "tokio",
  "tracing",
 ]
@@ -3128,7 +3128,7 @@ checksum = "1b8874945f036109c72242964c1174cf99434e30cfa45bf45fedc983f50046f8"
 dependencies = [
  "hashbag",
  "left-right",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -3773,7 +3773,7 @@ dependencies = [
  "portable-atomic",
  "quanta 0.12.6",
  "rand 0.9.5",
- "smallvec",
+ "smallvec 1.16.8",
  "spinning_top",
  "web-time",
 ]
@@ -4166,7 +4166,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.8",
  "tokio",
  "want",
 ]
@@ -4301,7 +4301,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.8",
  "zerovec",
 ]
 
@@ -4360,7 +4360,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.8",
  "utf8_iter",
 ]
 
@@ -4446,7 +4446,7 @@ dependencies = [
  "bytes",
  "log",
  "nom 7.1.3",
- "smallvec",
+ "smallvec 1.16.8",
  "snafu 0.7.5",
 ]
 
@@ -5289,7 +5289,7 @@ dependencies = [
  "crossbeam-utils",
  "dashmap 5.5.3",
  "skeptic",
- "smallvec",
+ "smallvec 1.16.8",
  "tagptr",
  "triomphe",
 ]
@@ -5435,7 +5435,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77a5d83df9f36fe23f0c3648c6bbb8b0298bb5f1939c8f2704431371f4b84d43"
 dependencies = [
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -5549,7 +5549,7 @@ dependencies = [
  "num-iter",
  "num-traits",
  "rand 0.8.8",
- "smallvec",
+ "smallvec 1.16.8",
  "zeroize",
 ]
 
@@ -5722,7 +5722,7 @@ checksum = "182eab3e1cd9cdc0ecf1ce3342d9844f3dc7d098f0694569bfdf327b612d69fd"
 dependencies = [
  "bytes",
  "serde",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -6276,7 +6276,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.8",
  "windows-link",
 ]
 
@@ -6785,7 +6785,7 @@ dependencies = [
  "log",
  "nix",
  "once_cell",
- "smallvec",
+ "smallvec 1.16.8",
  "spin 0.10.1",
  "symbolic-demangle",
  "tempfile",
@@ -7631,7 +7631,7 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "tokio",
  "tracing",
  "ulid 3.0.0",
@@ -7772,7 +7772,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "sqlx",
  "tantivy",
  "tempfile",
@@ -8782,7 +8782,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "rustc-hash",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -10095,12 +10095,18 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.3"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "snafu"
@@ -10264,7 +10270,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
+ "smallvec 1.16.8",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -10346,7 +10352,7 @@ dependencies = [
  "serde",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "smallvec",
+ "smallvec 1.16.8",
  "sqlx-core",
  "stringprep",
  "thiserror 2.0.21",
@@ -10384,7 +10390,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
+ "smallvec 1.16.8",
  "sqlx-core",
  "stringprep",
  "thiserror 2.0.21",
@@ -10682,7 +10688,7 @@ dependencies = [
  "serde-tuple-vec-map",
  "serde_json",
  "sketches-ddsketch 0.4.1",
- "smallvec",
+ "smallvec 1.16.8",
  "tantivy-bitpacker",
  "tantivy-columnar",
  "tantivy-common",
@@ -11450,7 +11456,7 @@ checksum = "0a904802a1b902f43638b677ff2a650847e3b4404101b6c586d648e8c1e3e8fe"
 dependencies = [
  "js-sys",
  "opentelemetry",
- "smallvec",
+ "smallvec 1.16.8",
  "tracing",
  "tracing-core",
  "tracing-log",
@@ -11481,7 +11487,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.8",
  "thread_local",
  "time",
  "tracing",
