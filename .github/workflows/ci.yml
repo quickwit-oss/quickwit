@@ -97,7 +97,7 @@ jobs:
           sudo apt-get -y --no-install-recommends install protobuf-compiler mold
       - name: Setup stable Rust Toolchain
         if: steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - name: Setup cache
@@ -112,7 +112,7 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Install nextest
         if: steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
         with:
           tool: cargo-nextest
       - name: cargo nextest (${{ matrix.partition }})
@@ -168,7 +168,7 @@ jobs:
           python-version: '3.11'
       - name: Setup stable Rust Toolchain
         if: steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - name: Setup cache (read-only)
@@ -249,7 +249,7 @@ jobs:
           sudo apt-get -y --no-install-recommends install protobuf-compiler libcurl4-openssl-dev mold
       - name: Setup stable Rust Toolchain
         if: steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - name: Setup cache
@@ -261,17 +261,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo deny
         if: steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-deny@0.19.4
       - name: Install cargo machete
         if: steps.modified.outputs.rust_src == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-machete
       - name: Install diesel-guard
         if: steps.modified.outputs.migrations == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: diesel-guard@0.10.0
       - name: cargo clippy
@@ -298,7 +298,7 @@ jobs:
       # not invalidate the clippy/doc Rust cache key.
       - name: Setup nightly Rust Toolchain (for rustfmt)
         if: always() && steps.modified.outputs.rust_src == 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
           components: rustfmt
@@ -334,13 +334,13 @@ jobs:
               - .github/workflows/ci.yml
       - name: Install Rust toolchain
         if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
       - name: Install dd-rust-license-tool
         if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.licenses == 'true'
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        uses: taiki-e/cache-cargo-install-action@ff732f58f8cb7e73ed886cac63425e7da167a519 # v3.0.9
         with:
           tool: dd-rust-license-tool
           git: https://github.com/DataDog/rust-license-tool
